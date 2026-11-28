@@ -5674,6 +5674,56 @@ impl TasteEngine {
         if !stored_for_id.is_empty() {
             combined_local.extend(stored_for_id);
         }
+        // When Deezer returned an authoritative discography for a short/ambiguous
+        // artist name, don't let unverified local/Soulseek strays (that lack a
+        // matching deezer_artist_id or carry a differently-cased self-titled album
+        // tag like artist="KAI", album="Kai") pollute the artist profile unless
+        // they match a song or album on the official discography.
+        let short_meta_name = !meta.name.trim().is_empty()
+            && !crate::models::allow_case_insensitive_artist_merge(&meta.name);
+        if had_hydrated && short_meta_name && (!dz_top_tracks.is_empty() || !dz_albums.is_empty()) {
+            let official_song_keys: HashSet<String> =
+                dz_top_tracks.iter().map(|t| t.song_key()).collect();
+            let official_alb_keys: HashSet<String> =
+                dz_albums.iter().map(|a| album_match_key(&a.name)).collect();
+            let want_dz_id = (!meta.deezer_id.is_empty()).then(|| meta.deezer_id.as_str());
+            combined_local.retain(|t| {
+                if t.source == "deezer" {
+                    return want_dz_id.map_or(true, |w| t.deezer_artist_id().as_deref() == Some(w));
+                }
+                if track_has_homonym_album_mismatch(t) {
+                    return false;
+                }
+                if official_song_keys.contains(&t.song_key()) {
+                    return true;
+                }
+                let alb_key = album_match_key(&t.album);
+                if !alb_key.is_empty() && official_alb_keys.contains(&alb_key) {
+                    return true;
+                }
+                want_dz_id.is_some() && t.deezer_artist_id().as_deref() == want_dz_id
+            });
+        } else if short_meta_name {
+            let want_dz_id = (!meta.deezer_id.is_empty()).then(|| meta.deezer_id.as_str());
+            let want_ytm_id = meta
+                .id
+                .strip_prefix("ar:ytm:")
+                .or_else(|| artist_id.strip_prefix("ar:ytm:"));
+            combined_local.retain(|t| {
+                if track_has_homonym_album_mismatch(t) {
+                    let exact_ext = (want_dz_id.is_some()
+                        && t.source == "deezer"
+                        && t.deezer_artist_id().as_deref() == want_dz_id)
+                        || (want_ytm_id.is_some()
+                            && t.source == "ytm"
+                            && t.ytm_artist_id().as_deref() == want_ytm_id);
+                    if !exact_ext {
+                        return false;
+                    }
+                }
+                true
+            });
+        }
         let mut merged_tracks = merge_tracks_dedup(dz_top_tracks, combined_local);
 
         // Deezer's artist/top endpoint caps at 50 tracks, so an artist page
@@ -5716,6 +5766,18 @@ impl TasteEngine {
         if merged_tracks.len() < 15 && !artist_name_for_search.trim().is_empty() {
             use crate::sources::MusicSource;
             let want_dz = (!meta.deezer_id.is_empty()).then(|| meta.deezer_id.as_str());
+            let want_ytm: Option<String> = meta
+                .id
+                .strip_prefix("ar:ytm:")
+                .or_else(|| artist_id.strip_prefix("ar:ytm:"))
+                .map(str::to_string)
+                .or_else(|| {
+                    let mut ids: HashSet<String> =
+                        merged_tracks.iter().filter_map(Track::ytm_artist_id).collect();
+                    (ids.len() == 1).then(|| ids.drain().next().unwrap())
+                });
+            let existing_song_keys: HashSet<String> =
+                merged_tracks.iter().map(|t| t.song_key()).collect();
             let songs_query = format!("{} songs", artist_name_for_search);
             let (ytm_hits, dz_hits, ytm_songs, dz_songs) = tokio::join!(
                 tokio::time::timeout(
@@ -5737,6 +5799,8 @@ impl TasteEngine {
             );
             let mut extra = Vec::new();
             let meta_pa = primary_artist(&meta.name);
+            let allow_ci_meta = !meta_pa.is_empty()
+                && crate::models::allow_case_insensitive_artist_merge(&meta_pa);
             for mut t in dz_hits
                 .unwrap_or_default()
                 .into_iter()
@@ -5744,16 +5808,24 @@ impl TasteEngine {
                 .chain(dz_songs.unwrap_or_default())
                 .chain(ytm_songs.unwrap_or_default())
             {
-                if !is_same_or_featured_artist(&t.artist, &artist_name_for_search) {
+                if !artist_supplement_candidate_matches(
+                    &t,
+                    &artist_name_for_search,
+                    want_dz,
+                    want_ytm.as_deref(),
+                    &existing_song_keys,
+                    merged_tracks.is_empty(),
+                ) {
                     continue;
                 }
-                if let (Some(want), Some(got)) = (want_dz, t.deezer_artist_id().as_deref()) {
-                    if want != got {
-                        continue;
-                    }
-                }
                 if let Some(want) = want_dz {
-                    if t.deezer_artist_id().is_none()
+                    let verified_same_artist = allow_ci_meta
+                        || want_ytm
+                            .as_deref()
+                            .is_some_and(|wy| t.ytm_artist_id().as_deref() == Some(wy))
+                        || existing_song_keys.contains(&t.song_key());
+                    if verified_same_artist
+                        && t.deezer_artist_id().is_none()
                         && !meta_pa.is_empty()
                         && primary_artist(&t.artist) == meta_pa
                     {
@@ -12666,6 +12738,78 @@ fn album_titles_match(want_album: &str, candidate_album: &str, require_exact_sho
     true
 }
 
+/// Returns true when a track has a short single-word primary artist name whose
+/// self-titled album name has the same slug but different casing (e.g.
+/// `artist = "KAI"`, `album = "Kai"`), which strongly indicates a homonym artist
+/// whose track tag happened to be capitalized differently from its own album.
+fn track_has_homonym_album_mismatch(t: &Track) -> bool {
+    let pa = primary_artist(&t.artist);
+    let art = if pa.is_empty() { t.artist.trim() } else { pa.as_str() };
+    if art.is_empty() || crate::models::allow_case_insensitive_artist_merge(art) {
+        return false;
+    }
+    let alb = crate::models::strip_release_tags(&t.album);
+    let alb_trimmed = alb.trim();
+    if alb_trimmed.is_empty() {
+        return false;
+    }
+    slug(alb_trimmed) == slug(art) && alb_trimmed != art
+}
+
+/// Filters candidate tracks from the supplemental YTM/Deezer search on artist
+/// profile pages so homonym artists on the same or another platform cannot slip in.
+fn artist_supplement_candidate_matches(
+    t: &Track,
+    anchor_artist_name: &str,
+    want_dz: Option<&str>,
+    want_ytm: Option<&str>,
+    existing_song_keys: &HashSet<String>,
+    anchor_tracks_empty: bool,
+) -> bool {
+    if !is_same_or_featured_artist(&t.artist, anchor_artist_name) {
+        return false;
+    }
+    let cand_dz = t.deezer_artist_id();
+    let cand_ytm = t.ytm_artist_id();
+    if let (Some(w), Some(ref g)) = (want_dz, &cand_dz) {
+        if w != g.as_str() {
+            return false;
+        }
+    }
+    if let (Some(w), Some(ref g)) = (want_ytm, &cand_ytm) {
+        if w != g.as_str() {
+            return false;
+        }
+    }
+
+    let same_ext_artist = want_dz.is_some_and(|w| cand_dz.as_deref() == Some(w))
+        || want_ytm.is_some_and(|w| cand_ytm.as_deref() == Some(w));
+
+    let short_artist = !anchor_artist_name.trim().is_empty()
+        && !crate::models::allow_case_insensitive_artist_merge(anchor_artist_name);
+
+    if short_artist && !same_ext_artist {
+        if track_has_homonym_album_mismatch(t) {
+            return false;
+        }
+        let unverified_cross_platform = (want_ytm.is_some()
+            && want_dz.is_none()
+            && cand_dz.is_some()
+            && cand_ytm.is_none())
+            || (want_dz.is_some()
+                && want_ytm.is_none()
+                && cand_ytm.is_some()
+                && cand_dz.is_none());
+        if unverified_cross_platform
+            && !anchor_tracks_empty
+            && !existing_song_keys.contains(&t.song_key())
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// Filters candidate tracks from the multi-source album fallback (`search_all`) so
 /// tracks from homonym artists on the same or another platform cannot leak into an album.
 fn album_fallback_candidate_matches(
@@ -17364,6 +17508,52 @@ mod tests {
             None,
             Some("uc-kai-1"),
             &existing_keys,
+            false,
+        ));
+
+        // Artist profile supplemental search rejects:
+        // 1) conflicting YTM artist ID
+        // 2) unverified Deezer track on a YTM-anchored short artist name
+        // 3) ID-less track with short-name self-titled album casing mismatch (artist="KAI", album="Kai")
+        let artist_existing: HashSet<String> = ["kai|song a".to_string()].into_iter().collect();
+        assert!(artist_supplement_candidate_matches(
+            &same_ytm,
+            "KAI",
+            None,
+            Some("UC_KAI_1"),
+            &artist_existing,
+            false,
+        ));
+        assert!(!artist_supplement_candidate_matches(
+            &other_ytm,
+            "KAI",
+            None,
+            Some("UC_KAI_1"),
+            &artist_existing,
+            false,
+        ));
+        assert!(!artist_supplement_candidate_matches(
+            &same_case_other_dz,
+            "KAI",
+            None,
+            Some("UC_KAI_1"),
+            &artist_existing,
+            false,
+        ));
+        let slsk_mismatch = Track {
+            id: "slsk:50".into(),
+            source: "soulseek".into(),
+            title: "Stray".into(),
+            artist: "KAI".into(),
+            album: "Kai".into(),
+            ..Default::default()
+        };
+        assert!(!artist_supplement_candidate_matches(
+            &slsk_mismatch,
+            "KAI",
+            None,
+            Some("UC_KAI_1"),
+            &artist_existing,
             false,
         ));
     }

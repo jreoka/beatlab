@@ -705,6 +705,7 @@ impl Store {
         migrate_artist_disambiguation_v2(&mut conn)?;
         migrate_artist_disambiguation_v3(&mut conn)?;
         migrate_artist_disambiguation_v4(&mut conn)?;
+        migrate_artist_disambiguation_v5(&mut conn)?;
 
         Ok(())
     }
@@ -3321,13 +3322,17 @@ impl Store {
                 canonical_id = resolver.resolve_track(t);
             }
         }
+        let resolved_to_canonical = canonical_id != artist_id;
         let mut tracks: Vec<Track> = all
             .into_iter()
             .filter(|t| {
-                t.matches_artist_id(artist_id)
-                    || t.matches_artist_id(&canonical_id)
-                    || resolver.resolve_track(t) == artist_id
-                    || resolver.resolve_track(t) == canonical_id
+                if resolved_to_canonical {
+                    t.matches_artist_id(&canonical_id)
+                        || resolver.resolve_track(t) == canonical_id
+                } else {
+                    t.matches_artist_id(artist_id)
+                        || resolver.resolve_track(t) == artist_id
+                }
             })
             .collect();
         if tracks.is_empty() {
@@ -7689,7 +7694,17 @@ impl ArtistResolver {
     }
 
     fn resolve_track(&self, t: &Track) -> String {
-        self.resolve(&t.artist_id(), &t.artist)
+        let raw_id = t.artist_id();
+        // When an ID-less track has a short single-word artist name whose self-titled
+        // album differs in case (e.g. artist="KAI", album="Kai"), avoid mapping it
+        // onto another artist's external ID by name alone.
+        if !raw_id.starts_with("ar:dz:")
+            && !raw_id.starts_with("ar:ytm:")
+            && track_has_homonym_album_mismatch(t)
+        {
+            return raw_id;
+        }
+        self.resolve(&raw_id, &t.artist)
     }
 
     fn resolve_meta(&self, id: &str, meta: &ArtistSummary) -> String {
@@ -8109,6 +8124,98 @@ fn migrate_artist_disambiguation_v4(conn: &mut Connection) -> AppResult<()> {
         tracing::info!(
             cleaned_tracks = updates.len(),
             "v4: scrubbed re-linked mismatched short-name deezer_artist_id links"
+        );
+    }
+    Ok(())
+}
+
+/// Returns true when a track has a short single-word primary artist name whose
+/// self-titled album shares the same slug with different casing (e.g.
+/// `artist = "KAI"`, `album = "Kai"`).
+fn track_has_homonym_album_mismatch(t: &Track) -> bool {
+    let pa = primary_artist(&t.artist);
+    let art = if pa.is_empty() { t.artist.trim() } else { pa.as_str() };
+    if art.is_empty() || allow_case_insensitive_artist_merge(art) {
+        return false;
+    }
+    let alb = crate::models::strip_release_tags(&t.album);
+    let alb_trimmed = alb.trim();
+    if alb_trimmed.is_empty() {
+        return false;
+    }
+    slug(alb_trimmed) == slug(art) && alb_trimmed != art
+}
+
+/// Scrubs `deezer_artist_id` previously stamped onto non-Deezer tracks (e.g.
+/// Soulseek/YTM) whose short single-word artist name disagrees in casing with
+/// their own self-titled album (e.g. `artist = "KAI"`, `album = "Kai"`).
+fn migrate_artist_disambiguation_v5(conn: &mut Connection) -> AppResult<()> {
+    let done: Option<String> = conn
+        .query_row(
+            "SELECT value FROM kv WHERE key = 'artist_disambig_v5'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if done.is_some() {
+        return Ok(());
+    }
+
+    let candidates: Vec<(String, String, String, String)> = {
+        let mut stmt = conn.prepare(
+            "SELECT id, artist, album, meta FROM tracks
+             WHERE source <> 'deezer' AND id NOT LIKE 'dz:%' AND meta LIKE '%deezer_artist_id%'",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        rows.flatten().collect()
+    };
+
+    let mut updates: Vec<(String, String)> = Vec::new();
+    for (tid, artist, album, meta_raw) in candidates {
+        let tmp = Track {
+            artist,
+            album,
+            ..Default::default()
+        };
+        if !track_has_homonym_album_mismatch(&tmp) {
+            continue;
+        }
+        let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&meta_raw) else {
+            continue;
+        };
+        let Some(obj) = val.as_object_mut() else {
+            continue;
+        };
+        if obj.remove("deezer_artist_id").is_some() {
+            if let Ok(cleaned) = serde_json::to_string(&val) {
+                updates.push((tid, cleaned));
+            }
+        }
+    }
+
+    let tx = conn.transaction()?;
+    for (tid, new_meta) in &updates {
+        tx.execute(
+            "UPDATE tracks SET meta = ?1 WHERE id = ?2",
+            params![new_meta, tid],
+        )?;
+    }
+    tx.execute(
+        "INSERT OR REPLACE INTO kv(key, value) VALUES ('artist_disambig_v5', '1')",
+        [],
+    )?;
+    tx.commit()?;
+    if !updates.is_empty() {
+        tracing::info!(
+            cleaned_tracks = updates.len(),
+            "v5: scrubbed deezer_artist_id on homonym self-titled album mismatches"
         );
     }
     Ok(())
@@ -10108,5 +10215,22 @@ mod tests {
         assert_eq!(ids.len(), 2, "only UC_KAI_1 tracks should belong to album: {:?}", ids);
         assert!(ids.contains(&"ytm:a1"));
         assert!(ids.contains(&"ytm:a2"));
+
+        // An ID-less Soulseek FLAC with artist="KAI", album="Kai" (short-name self-titled
+        // casing mismatch) must NOT resolve onto UC_KAI_1's artist profile.
+        let mut slsk_homonym = sample_track("slsk:homonym", "Stray FLAC", "KAI", "Kai");
+        slsk_homonym.source = "soulseek".into();
+        slsk_homonym.format = "flac".into();
+        store.upsert_tracks(&[slsk_homonym]).unwrap();
+
+        let artist_tracks = store.artist_tracks("ar:ytm:UC_KAI_1").unwrap();
+        let artist_ids: Vec<&str> = artist_tracks.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(
+            artist_ids.len(),
+            2,
+            "homonym FLAC with mismatched self-titled album casing must not appear on artist profile: {:?}",
+            artist_ids
+        );
+        assert!(!artist_ids.contains(&"slsk:homonym"));
     }
 }
