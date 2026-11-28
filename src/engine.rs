@@ -110,6 +110,7 @@ pub struct StreamEngine {
     /// Optional S3/R2 "cool" cache; local disk stays the hot tier.
     pub remote: Option<Arc<crate::remote_cache::RemoteCache>>,
     resolved_cache: Arc<RwLock<HashMap<String, CachedResolved>>>,
+    remote_head_cache: Arc<RwLock<HashMap<String, (crate::remote_cache::RemoteObject, i64)>>>,
     in_flight_resolutions: Arc<StdMutex<HashMap<String, Arc<Notify>>>>,
     in_flight_downloads: Arc<StdMutex<HashSet<String>>>,
     in_flight_warms: Arc<StdMutex<HashSet<String>>>,
@@ -235,6 +236,7 @@ impl StreamEngine {
             ffmpeg_available,
             remote,
             resolved_cache: Arc::new(RwLock::new(HashMap::new())),
+            remote_head_cache: Arc::new(RwLock::new(HashMap::new())),
             in_flight_resolutions: Arc::new(StdMutex::new(HashMap::new())),
             in_flight_downloads: Arc::new(StdMutex::new(HashSet::new())),
             in_flight_warms: Arc::new(StdMutex::new(HashSet::new())),
@@ -242,10 +244,10 @@ impl StreamEngine {
             in_flight_embeds: Arc::new(StdMutex::new(HashMap::new())),
             warm_sem: Arc::new(Semaphore::new(2)),
             light_warm_sem: Arc::new(Semaphore::new(1)),
-            cache_sem: Arc::new(Semaphore::new(3)),
+            cache_sem: Arc::new(Semaphore::new(2)),
             stream_proc_sem: Arc::new(Semaphore::new(8)),
             embed_sem: Arc::new(Semaphore::new(2)),
-            loudness_sem: Arc::new(Semaphore::new(2)),
+            loudness_sem: Arc::new(Semaphore::new(1)),
         }
     }
 
@@ -358,6 +360,42 @@ impl StreamEngine {
         Some((bytes, object.mime, object.src))
     }
 
+    /// Cached S3/R2 `HEAD` lookup (5-minute TTL) so consecutive browser `Range`
+    /// requests for a cool-cached track don't pay an extra HTTPS round-trip each.
+    async fn cached_remote_head(
+        &self,
+        remote: &crate::remote_cache::RemoteCache,
+        key: &str,
+    ) -> Option<crate::remote_cache::RemoteObject> {
+        let now = Utc::now().timestamp();
+        {
+            let guard = self.remote_head_cache.read().await;
+            if let Some((obj, exp)) = guard.get(key) {
+                if *exp > now {
+                    return Some(obj.clone());
+                }
+            }
+        }
+        match remote.head(key).await {
+            Ok(Some(obj)) => {
+                let mut guard = self.remote_head_cache.write().await;
+                if guard.len() >= 512 {
+                    guard.retain(|_, (_, exp)| *exp > now);
+                    if guard.len() >= 512 {
+                        guard.clear();
+                    }
+                }
+                guard.insert(key.to_string(), (obj.clone(), now + 300));
+                Some(obj)
+            }
+            Ok(None) => {
+                self.remote_head_cache.write().await.remove(key);
+                None
+            }
+            Err(_) => None,
+        }
+    }
+
     pub async fn resolve_target(&self, track: &Track) -> AppResult<PlayTarget> {
         // 1. Check disk cache for this exact track.
         if let Ok(Some(entry)) = self.store.get_cache_entry(&track.id) {
@@ -385,7 +423,7 @@ impl StreamEngine {
         // the background while playback begins immediately.
         if let Some(remote) = &self.remote {
             if let Ok(Some((key, _))) = self.store.get_remote_cache_entry(&track.id) {
-                if let Ok(Some(obj)) = remote.head(&key).await {
+                if let Some(obj) = self.cached_remote_head(remote, &key).await {
                     if obj.size > 4096 {
                         if let Ok((url, headers)) = remote.signed_get(&key) {
                             let _ = self.store.touch_remote_cache_entry(&track.id);
@@ -1187,22 +1225,31 @@ impl StreamEngine {
         // For an on-disk file that has never been measured yet, complete its fast
         // one-time EBU R128 scan (~250ms) before streaming the first audio bytes so
         // playback always starts at exact normalized loudness with zero mid-song shift.
-        if let PlayTarget::LocalFile { ref path, .. } = resolved {
-            if self
-                .store
-                .get_track_loudness(&track.id)
-                .ok()
-                .flatten()
-                .is_none()
-            {
-                let _ = self
-                    .ensure_local_file_loudness(
-                        &track.id,
-                        &track.id,
-                        path,
-                        Duration::from_millis(1500),
-                    )
-                    .await;
+        // Only do this inline wait on initial start (no Range or `bytes=0-`), never
+        // on mid-song Range chunks/seeks so playback never stalls on a slow scan.
+        let is_initial_range = req_headers
+            .get(header::RANGE)
+            .and_then(|v| v.to_str().ok())
+            .map(|r| r.trim().starts_with("bytes=0-"))
+            .unwrap_or(true);
+        if is_initial_range {
+            if let PlayTarget::LocalFile { ref path, .. } = resolved {
+                if self
+                    .store
+                    .get_track_loudness(&track.id)
+                    .ok()
+                    .flatten()
+                    .is_none()
+                {
+                    let _ = self
+                        .ensure_local_file_loudness(
+                            &track.id,
+                            &track.id,
+                            path,
+                            Duration::from_millis(1500),
+                        )
+                        .await;
+                }
             }
         }
 
@@ -1289,7 +1336,7 @@ impl StreamEngine {
                     let this = self.clone();
                     let tid = track.id.clone();
                     tokio::spawn(async move {
-                        tokio::time::sleep(Duration::from_millis(1500)).await;
+                        tokio::time::sleep(Duration::from_millis(3000)).await;
                         this.spawn_background_cache(&tid, &url, &headers, &ext, has_video);
                     });
                 }
@@ -1376,6 +1423,18 @@ impl StreamEngine {
             || webpage_url.contains("youtu.be")
             || track.stream_url.starts_with("resolve:")
             || track.stream_url.starts_with("ytm:");
+        // Bound open-ended or overly wide upstream Range requests to 2 MiB chunks
+        // (for seekable non-radio streams) so each transfer completes quickly instead
+        // of holding an idle upstream TCP socket open until YouTube throttling, CDN
+        // idle timeouts, or `stream_http`'s read timeout breaks playback mid-song.
+        // Subsequent Range requests also seamlessly upgrade to local disk once
+        // background caching finishes.
+        let capped_range = if track.source == "radio" {
+            range_hdr.map(|s| s.to_string())
+        } else {
+            cap_proxy_range_header(range_hdr, REMOTE_PROXY_CHUNK_BYTES)
+        };
+        let effective_range = capped_range.as_deref();
 
         for attempt in 0..2 {
             match self
@@ -1383,7 +1442,7 @@ impl StreamEngine {
                     &active_url,
                     &active_headers,
                     &active_ct,
-                    range_hdr,
+                    effective_range,
                     active_has_video,
                 )
                 .await
@@ -1460,7 +1519,13 @@ impl StreamEngine {
                 }
                 let ct = mime_for_audio_ext(&fresh.ext);
                 if let Ok(resp) = self
-                    .send_stream_proxy(&fresh.url, &fresh.headers, ct, range_hdr, fresh.has_video)
+                    .send_stream_proxy(
+                        &fresh.url,
+                        &fresh.headers,
+                        ct,
+                        effective_range,
+                        fresh.has_video,
+                    )
                     .await
                 {
                     return resp;
@@ -1532,7 +1597,19 @@ impl StreamEngine {
                 ..
             } => {
                 if *cacheable {
-                    self.spawn_background_cache(&track.id, url, headers, ext, *has_video);
+                    // Delay background disk caching so live ffmpeg transcoding gets
+                    // full upstream bandwidth to fill the browser's initial buffer
+                    // instead of double-downloading the same URL immediately.
+                    let this = self.clone();
+                    let tid = track.id.clone();
+                    let u = url.clone();
+                    let hdrs = headers.clone();
+                    let ext_s = ext.clone();
+                    let hv = *has_video;
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(4)).await;
+                        this.spawn_background_cache(&tid, &u, &hdrs, &ext_s, hv);
+                    });
                 }
                 (url.clone(), headers.clone(), mime_for_audio_ext(fmt))
             }
@@ -1545,7 +1622,24 @@ impl StreamEngine {
             cmd.args(["-ss", &format!("{:.2}", safe_offset)]);
         }
         if input_arg.starts_with("http://") || input_arg.starts_with("https://") {
-            cmd.args(["-probesize", "1048576", "-analyzeduration", "1500000"]);
+            cmd.args([
+                "-reconnect",
+                "1",
+                "-reconnect_streamed",
+                "1",
+                "-reconnect_on_network_error",
+                "1",
+                "-reconnect_on_http_error",
+                "5xx",
+                "-reconnect_delay_max",
+                "2",
+                "-rw_timeout",
+                "15000000",
+                "-probesize",
+                "1048576",
+                "-analyzeduration",
+                "1500000",
+            ]);
             let mut ua = String::new();
             let mut hdr_blob = String::new();
             for (k, v) in &custom_headers {
@@ -1767,6 +1861,8 @@ impl StreamEngine {
                     "-hide_banner",
                     "-loglevel",
                     "error",
+                    "-threads",
+                    "1",
                     "-i",
                     &part_path.to_string_lossy(),
                     "-vn",
@@ -2526,6 +2622,52 @@ async fn serve_local_file_range(
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
+/// Maximum byte span proxied per upstream HTTP Range request for `RemoteHttp`
+/// audio streams (2 MiB). Keeps each upstream transfer short and bursty so
+/// idle-socket timeouts, YouTube stream throttling, and mid-song TCP drops
+/// don't stall playback, while letting subsequent chunks hit the local cache.
+const REMOTE_PROXY_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Rewrites an open-ended (`bytes=START-`) or overly wide (`bytes=START-END`)
+/// HTTP `Range` header to at most `max_chunk` bytes. Leaves `None`, suffix
+/// ranges (`bytes=-N`), multi-ranges, and already-small bounded ranges untouched.
+pub(crate) fn cap_proxy_range_header(range_hdr: Option<&str>, max_chunk: u64) -> Option<String> {
+    let raw = range_hdr?.trim();
+    if max_chunk == 0 {
+        return Some(raw.to_string());
+    }
+    let Some(spec) = raw.strip_prefix("bytes=") else {
+        return Some(raw.to_string());
+    };
+    if spec.contains(',') {
+        return Some(raw.to_string());
+    }
+    let Some((s, e)) = spec.split_once('-') else {
+        return Some(raw.to_string());
+    };
+    let s = s.trim();
+    let e = e.trim();
+    if s.is_empty() {
+        // Suffix range (`bytes=-500`): leave untouched.
+        return Some(raw.to_string());
+    }
+    let Ok(start) = s.parse::<u64>() else {
+        return Some(raw.to_string());
+    };
+    let max_end = start.saturating_add(max_chunk.saturating_sub(1));
+    if e.is_empty() {
+        return Some(format!("bytes={}-{}", start, max_end));
+    }
+    let Ok(end) = e.parse::<u64>() else {
+        return Some(raw.to_string());
+    };
+    if end > max_end {
+        Some(format!("bytes={}-{}", start, max_end))
+    } else {
+        Some(raw.to_string())
+    }
+}
+
 pub fn parse_byte_range(header_val: &str, total: u64) -> Option<(u64, u64)> {
     let spec = header_val.trim().strip_prefix("bytes=")?;
     let first = spec.split(',').next()?.trim();
@@ -3262,6 +3404,118 @@ mod tests {
         assert_eq!(parse_byte_range("bytes=100-499", 1000), Some((100, 499)));
         assert_eq!(parse_byte_range("bytes=-200", 1000), Some((800, 999)));
         assert_eq!(parse_byte_range("bytes=1200-", 1000), None);
+    }
+
+    #[test]
+    fn cap_proxy_range_header_bounds_open_and_oversized_ranges() {
+        let chunk = 2 * 1024 * 1024;
+        assert_eq!(cap_proxy_range_header(None, chunk), None);
+        // Open-ended ranges are capped to `chunk` bytes.
+        assert_eq!(
+            cap_proxy_range_header(Some("bytes=0-"), chunk).as_deref(),
+            Some("bytes=0-2097151")
+        );
+        assert_eq!(
+            cap_proxy_range_header(Some("bytes=2097152-"), chunk).as_deref(),
+            Some("bytes=2097152-4194303")
+        );
+        // Small bounded ranges (e.g. Safari 2-byte probe) pass through untouched.
+        assert_eq!(
+            cap_proxy_range_header(Some("bytes=0-1"), chunk).as_deref(),
+            Some("bytes=0-1")
+        );
+        assert_eq!(
+            cap_proxy_range_header(Some("bytes=100-500"), chunk).as_deref(),
+            Some("bytes=100-500")
+        );
+        // Oversized bounded ranges are capped to `chunk` bytes.
+        assert_eq!(
+            cap_proxy_range_header(Some("bytes=0-10000000"), chunk).as_deref(),
+            Some("bytes=0-2097151")
+        );
+        // Suffix and multi-ranges pass through untouched.
+        assert_eq!(
+            cap_proxy_range_header(Some("bytes=-500"), chunk).as_deref(),
+            Some("bytes=-500")
+        );
+        assert_eq!(
+            cap_proxy_range_header(Some("bytes=0-100, 200-300"), chunk).as_deref(),
+            Some("bytes=0-100, 200-300")
+        );
+    }
+
+    #[tokio::test]
+    async fn serve_remote_http_range_caps_open_range_for_non_radio() {
+        use axum::routing::get;
+        use axum::Router;
+
+        let seen_range = Arc::new(StdMutex::new(None::<String>));
+        let seen_clone = Arc::clone(&seen_range);
+        let app = Router::new().route(
+            "/audio.m4a",
+            get(move |headers: HeaderMap| {
+                let seen = Arc::clone(&seen_clone);
+                async move {
+                    let r = headers
+                        .get(header::RANGE)
+                        .and_then(|v| v.to_str().ok())
+                        .map(|s| s.to_string());
+                    *seen.lock().unwrap() = r;
+                    Response::builder()
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header(header::CONTENT_TYPE, "audio/mp4")
+                        .header(header::CONTENT_RANGE, "bytes 0-15/100")
+                        .header(header::CONTENT_LENGTH, "16")
+                        .body(Body::from(vec![0xABu8; 16]))
+                        .unwrap()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!("beatlab_cap_range_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open_memory().unwrap();
+        let sources = crate::sources::SourceRegistry::new(
+            crate::sources::deezer::DeezerSource::new(),
+            crate::sources::ytm::YtmSource::new(),
+            crate::sources::archive::ArchiveSource::new(),
+            Arc::new(crate::sources::local::LocalSource::new(store.clone(), vec![])),
+            crate::sources::soulseek::SoulseekSource::new(store.clone(), dir.join("slsk")),
+        );
+        let engine = StreamEngine::new(store, sources, &dir, 1.0);
+        let track = Track {
+            id: "ytm:test-cap".into(),
+            source: "ytm".into(),
+            stream_url: "ytm:test-cap".into(),
+            format: "m4a".into(),
+            ..Default::default()
+        };
+
+        let url = format!("http://{}/audio.m4a", addr);
+        let resp = engine
+            .serve_remote_http_range(
+                &track,
+                &url,
+                &[],
+                "audio/mp4",
+                "https://www.youtube.com/watch?v=test-cap",
+                Some("bytes=0-"),
+                false,
+            )
+            .await;
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            seen_range.lock().unwrap().as_deref(),
+            Some("bytes=0-2097151")
+        );
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

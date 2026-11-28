@@ -128,6 +128,8 @@ async fn run_ffmpeg_ebur128(path: &Path, filter: &str) -> Option<TrackLoudness> 
         .args([
             "-hide_banner",
             "-nostats",
+            "-threads",
+            "1",
             "-i",
             &path.to_string_lossy(),
             "-vn",
