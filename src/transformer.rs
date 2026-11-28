@@ -1709,8 +1709,10 @@ impl TransformerNet {
         }
 
         let inv_batch = 1.0 / (batch.len() as f32);
+        // Leave at least one vCPU free for Tokio/HTTP (including /health) so
+        // background training never starves the server on small shared-CPU VMs.
         let n_threads = std::thread::available_parallelism()
-            .map_or(1, |n| n.get())
+            .map_or(1, |n| n.get().saturating_sub(1))
             .min(MAX_TRAIN_THREADS)
             .min(batch.len())
             .max(1);
@@ -3296,6 +3298,10 @@ impl TransformerEngine {
                 let lr = net.learning_rate();
                 net.train_step(&batch, &table, &users, lr);
                 steps_run += 1;
+                // Yield briefly between steps so shared-CPU VMs don't exhaust burst
+                // credits and starve the HTTP/health-check event loop.
+                #[cfg(not(test))]
+                std::thread::sleep(std::time::Duration::from_millis(8));
             }
         }
         net.steps_on_fingerprint += steps_run as u64;

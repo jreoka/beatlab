@@ -63,8 +63,20 @@ fn web_ui_routes<S: Clone + Send + Sync + 'static>() -> Router<S> {
         .route("/apple-touch-icon.png", get(webapp::serve_apple_touch_icon))
 }
 
-#[tokio::main]
-async fn main() -> models::AppResult<()> {
+fn main() -> models::AppResult<()> {
+    // Use at least 4 Tokio worker threads even on 2-vCPU VMs so short blocking
+    // SQLite mutex calls in HTTP handlers can never starve `/health` or other
+    // lightweight async routes.
+    let workers = std::thread::available_parallelism()
+        .map_or(4, |n| n.get().max(4));
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .enable_all()
+        .build()?
+        .block_on(async_main())
+}
+
+async fn async_main() -> models::AppResult<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env()

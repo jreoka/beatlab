@@ -2234,33 +2234,41 @@ impl TasteEngine {
         if user_id <= 0 {
             return;
         }
-        let mood = self.featured_mixed_for_you_mood(user_id);
-        let slug = mood.slug();
+        let prep_engine = self.clone();
+        let Ok((mood, slug, previous_ids)) = tokio::task::spawn_blocking(move || {
+            let mood = prep_engine.featured_mixed_for_you_mood(user_id);
+            let slug = mood.slug();
 
-        // If the user's dominant mood changed, drop the old theme's cards so a
-        // single rail never shows two different moods at once.
-        let previous = self.store.kv_get(&format!("mix4u:mood:{user_id}"));
-        let same_mood = previous.as_deref() == Some(slug);
-        if let Some(old) = previous {
-            if old != slug {
+            // If the user's dominant mood changed, drop the old theme's cards so a
+            // single rail never shows two different moods at once.
+            let previous = prep_engine.store.kv_get(&format!("mix4u:mood:{user_id}"));
+            let same_mood = previous.as_deref() == Some(slug);
+            if let Some(old) = previous {
+                if old != slug {
+                    for part in Self::MIXED_FOR_YOU_PARTS {
+                        let _ = prep_engine
+                            .store
+                            .delete_playlist(&Self::mixed_for_you_playlist_id(user_id, &old, part));
+                    }
+                }
+            }
+
+            // Yesterday's tracks, so today's mixes can lead with something new.
+            let mut previous_ids: HashSet<String> = HashSet::new();
+            if same_mood {
                 for part in Self::MIXED_FOR_YOU_PARTS {
-                    let _ = self
-                        .store
-                        .delete_playlist(&Self::mixed_for_you_playlist_id(user_id, &old, part));
+                    let pid = Self::mixed_for_you_playlist_id(user_id, slug, part);
+                    for t in prep_engine.store.playlist_tracks(&pid).unwrap_or_default() {
+                        previous_ids.insert(t.id);
+                    }
                 }
             }
-        }
-
-        // Yesterday's tracks, so today's mixes can lead with something new.
-        let mut previous_ids: HashSet<String> = HashSet::new();
-        if same_mood {
-            for part in Self::MIXED_FOR_YOU_PARTS {
-                let pid = Self::mixed_for_you_playlist_id(user_id, slug, part);
-                for t in self.store.playlist_tracks(&pid).unwrap_or_default() {
-                    previous_ids.insert(t.id);
-                }
-            }
-        }
+            (mood, slug, previous_ids)
+        })
+        .await
+        else {
+            return;
+        };
 
         // Ask for more than the mixes hold, so there is room to rotate tracks in.
         let mut pool = self.mood_mix_tracks(user_id, mood, 130).await;
@@ -2270,54 +2278,59 @@ impl TasteEngine {
         if pool.len() < 12 {
             return;
         }
-        let pool = self.personalize_mixed_for_you_pool(user_id, mood, pool);
-        let pool = rotate_out_recent_mix_tracks(pool, &previous_ids, MIX4U_KEEP_TOP);
-        let pool = dedup_and_interleave(pool, 96, 2);
-        if pool.len() < 12 {
-            return;
-        }
+        let save_engine = self.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let pool = save_engine.personalize_mixed_for_you_pool(user_id, mood, pool);
+            let pool = rotate_out_recent_mix_tracks(pool, &previous_ids, MIX4U_KEEP_TOP);
+            let pool = dedup_and_interleave(pool, 96, 2);
+            if pool.len() < 12 {
+                return;
+            }
 
-        // Three overlapping but distinct windows over the same ranked pool,
-        // plus a best-of "Supermix" — the shape listeners expect from a
-        // personalized mix rail.
-        let part_len = (pool.len() / 3).max(12).min(40);
-        for (idx, part) in ["1", "2", "3"].iter().enumerate() {
-            let start = (idx * part_len) % pool.len();
-            let ids: Vec<String> = (0..part_len)
-                .map(|i| pool[(start + i) % pool.len()].id.clone())
+            // Three overlapping but distinct windows over the same ranked pool,
+            // plus a best-of "Supermix" — the shape listeners expect from a
+            // personalized mix rail.
+            let part_len = (pool.len() / 3).max(12).min(40);
+            for (idx, part) in ["1", "2", "3"].iter().enumerate() {
+                let start = (idx * part_len) % pool.len();
+                let ids: Vec<String> = (0..part_len)
+                    .map(|i| pool[(start + i) % pool.len()].id.clone())
+                    .collect();
+                let _ = save_engine.store.upsert_auto_playlist(
+                    &Self::mixed_for_you_playlist_id(user_id, slug, part),
+                    user_id,
+                    &format!("Daily Mix {}", idx + 1),
+                    &format!("A {} mix picked for you", mood.label()),
+                    &Self::mixed_for_you_kind(slug, part),
+                    &ids,
+                );
+            }
+
+            let super_ids: Vec<String> = dedup_and_interleave(pool, 50, 2)
+                .into_iter()
+                .map(|t| t.id)
                 .collect();
-            let _ = self.store.upsert_auto_playlist(
-                &Self::mixed_for_you_playlist_id(user_id, slug, part),
+            let _ = save_engine.store.upsert_auto_playlist(
+                &Self::mixed_for_you_playlist_id(user_id, slug, "supermix"),
                 user_id,
-                &format!("Daily Mix {}", idx + 1),
-                &format!("A {} mix picked for you", mood.label()),
-                &Self::mixed_for_you_kind(slug, part),
-                &ids,
+                "Daily Supermix",
+                &format!(
+                    "The best of your {} mixes",
+                    mood.label()
+                ),
+                &Self::mixed_for_you_kind(slug, "supermix"),
+                &super_ids,
             );
-        }
 
-        let super_ids: Vec<String> = dedup_and_interleave(pool, 50, 2)
-            .into_iter()
-            .map(|t| t.id)
-            .collect();
-        let _ = self.store.upsert_auto_playlist(
-            &Self::mixed_for_you_playlist_id(user_id, slug, "supermix"),
-            user_id,
-            "Daily Supermix",
-            &format!(
-                "The best of your {} mixes",
-                mood.label()
-            ),
-            &Self::mixed_for_you_kind(slug, "supermix"),
-            &super_ids,
-        );
-
-        self.store
-            .kv_set(&format!("mix4u:mood:{user_id}"), slug);
-        self.store.kv_set(
-            &format!("mix4u:v4:rebuilt_at:{user_id}"),
-            &Utc::now().timestamp().to_string(),
-        );
+            save_engine
+                .store
+                .kv_set(&format!("mix4u:mood:{user_id}"), slug);
+            save_engine.store.kv_set(
+                &format!("mix4u:v4:rebuilt_at:{user_id}"),
+                &Utc::now().timestamp().to_string(),
+            );
+        })
+        .await;
     }
 
     /// Mixed for you is the listener's own rail, so their world leads and the global mood
@@ -2754,7 +2767,7 @@ impl TasteEngine {
         }
 
         let train_engine = self.clone();
-        let train_stats = tokio::task::spawn_blocking(move || train_engine.train_and_distill_background(48))
+        let train_stats = tokio::task::spawn_blocking(move || train_engine.train_and_distill_background(16))
             .await
             .unwrap_or_default();
 
@@ -2809,18 +2822,22 @@ impl TasteEngine {
                 dz.fetch_chart_albums(24),
                 dz.fetch_chart_artists(24),
             );
-            if !chart_tracks.is_empty() {
-                let _ = self.store.upsert_tracks(&chart_tracks);
-                let _ = self.store.record_chart_tracks(&chart_tracks, 1);
-            }
-            for alb in &chart_albums {
-                let _ = self.store.upsert_album_meta(alb);
-            }
-            self.store.record_chart_albums(&chart_albums);
-            for art in &chart_artists {
-                let _ = self.store.upsert_artist_meta(art);
-            }
-            self.store.record_chart_artists(&chart_artists);
+            let chart_store = self.store.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if !chart_tracks.is_empty() {
+                    let _ = chart_store.upsert_tracks(&chart_tracks);
+                    let _ = chart_store.record_chart_tracks(&chart_tracks, 1);
+                }
+                for alb in &chart_albums {
+                    let _ = chart_store.upsert_album_meta(alb);
+                }
+                chart_store.record_chart_albums(&chart_albums);
+                for art in &chart_artists {
+                    let _ = chart_store.upsert_artist_meta(art);
+                }
+                chart_store.record_chart_artists(&chart_artists);
+            })
+            .await;
         }
 
         // 2. Curate 2 moods per cycle, prioritizing missing/oldest pools first.
@@ -2878,7 +2895,11 @@ impl TasteEngine {
                         .fetch_genre_chart_tracks(g.id, &g.name, 25)
                         .await;
                     if !tracks.is_empty() {
-                        let _ = self.store.upsert_tracks(&tracks);
+                        let genre_store = self.store.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = genre_store.upsert_tracks(&tracks);
+                        })
+                        .await;
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(140)).await;
                 }
@@ -2888,9 +2909,11 @@ impl TasteEngine {
         // 5. Actively train the RoPE-QKVO + XSA + GEGLU Transformer across ALL users' histories &
         // playlists, distill personalized discoveries for every user (even inactive ones), and
         // expand taste graphs & auto-playlists in preparation.
+        // Keep per-tick step budget modest (16) so shared-CPU VMs don't stall on a single tick;
+        // `steps_on_fingerprint` carries progress across ticks to reach the full budget.
         let train_engine = self.clone();
         let train_stats =
-            tokio::task::spawn_blocking(move || train_engine.train_and_distill_background(48))
+            tokio::task::spawn_blocking(move || train_engine.train_and_distill_background(16))
                 .await
                 .unwrap_or_default();
         if train_stats.steps_run > 0 && !train_stats.skipped {
@@ -3271,33 +3294,41 @@ impl TasteEngine {
             }
         }
 
-        let mut to_upsert = raw_tracks.clone();
-        for (_, batch) in &curated_batches {
-            to_upsert.extend(batch.iter().cloned());
-        }
-        if !to_upsert.is_empty() {
-            let _ = self.store.upsert_tracks(&to_upsert);
-        }
+        let engine = self.clone();
+        let spec_query = spec.query.to_string();
+        let spec_key = spec.key.to_string();
+        let intent_norm = intent.normalized;
+        tokio::task::spawn_blocking(move || {
+            let mut to_upsert = raw_tracks.clone();
+            for (_, batch) in &curated_batches {
+                to_upsert.extend(batch.iter().cloned());
+            }
+            if !to_upsert.is_empty() {
+                let _ = engine.store.upsert_tracks(&to_upsert);
+            }
 
-        let has_curated = !curated_batches.is_empty();
-        let res = self.search_and_refine_with_context(
-            0,
-            spec.query,
-            raw_tracks,
-            curated_batches,
-            SearchMixContext::default(),
-        );
-        let mut tracks = res
-            .instant_mix
-            .map(|m| m.tracks)
-            .unwrap_or_else(|| res.tracks);
-        tracks.retain(|t| !is_mood_clutter_track(t));
-        if has_curated && tracks.len() >= 8 {
-            let ids: Vec<String> = tracks.iter().map(|t| t.id.clone()).collect();
-            self.save_curated_pool(&explore_cache_key(spec.key), &ids);
-            self.save_curated_pool(&query_cache_key(&intent.normalized), &ids);
-        }
-        tracks
+            let has_curated = !curated_batches.is_empty();
+            let res = engine.search_and_refine_with_context(
+                0,
+                &spec_query,
+                raw_tracks,
+                curated_batches,
+                SearchMixContext::default(),
+            );
+            let mut tracks = res
+                .instant_mix
+                .map(|m| m.tracks)
+                .unwrap_or_else(|| res.tracks);
+            tracks.retain(|t| !is_mood_clutter_track(t));
+            if has_curated && tracks.len() >= 8 {
+                let ids: Vec<String> = tracks.iter().map(|t| t.id.clone()).collect();
+                engine.save_curated_pool(&explore_cache_key(&spec_key), &ids);
+                engine.save_curated_pool(&query_cache_key(&intent_norm), &ids);
+            }
+            tracks
+        })
+        .await
+        .unwrap_or_default()
     }
 
     pub async fn get_curated_explore_mix_tracks(

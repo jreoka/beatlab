@@ -75,6 +75,9 @@ pub struct StoredInstantMix {
 #[derive(Clone)]
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
+    /// Dedicated read-only WAL connection for heavy background reads (e.g.
+    /// `load_transformer_corpus`) so they never contend with the writer mutex.
+    read_conn: Option<Arc<Mutex<Connection>>>,
 }
 
 /// A lightweight view of a persisted login session, safe to return to the
@@ -162,10 +165,20 @@ impl Store {
         }
         let conn = Connection::open(path).map_err(|e| err_msg(format!("open sqlite database: {}", e)))?;
         configure_conn(&conn)?;
-        let store = Self {
+        let mut store = Self {
             conn: Arc::new(Mutex::new(conn)),
+            read_conn: None,
         };
         store.init_schema()?;
+        store.read_conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .ok()
+        .map(|rc| {
+            let _ = rc.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA query_only = ON;");
+            Arc::new(Mutex::new(rc))
+        });
         Ok(store)
     }
 
@@ -175,6 +188,7 @@ impl Store {
         configure_conn(&conn)?;
         let store = Self {
             conn: Arc::new(Mutex::new(conn)),
+            read_conn: None,
         };
         store.init_schema()?;
         Ok(store)
@@ -182,6 +196,13 @@ impl Store {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn read_lock(&self) -> std::sync::MutexGuard<'_, Connection> {
+        match &self.read_conn {
+            Some(rc) => rc.lock().unwrap_or_else(|p| p.into_inner()),
+            None => self.lock(),
+        }
     }
 
     fn init_schema(&self) -> AppResult<()> {
@@ -2047,7 +2068,7 @@ impl Store {
         if user_id > 0 && !self.has_listening_history(user_id)? {
             return self.popular_chart_tracks_for_new_user(limit);
         }
-        let conn = self.lock();
+        let conn = self.read_lock();
         let tcols = prefixed_track_cols("t");
         let mut out = Vec::new();
         let mut seen = HashSet::new();
@@ -5006,7 +5027,7 @@ impl Store {
         max_events_per_user: usize,
         catalog_limit: usize,
     ) -> AppResult<NeuralTrainingCorpus> {
-        let conn = self.lock();
+        let conn = self.read_lock();
         let mut corpus = NeuralTrainingCorpus::default();
 
         let mut ustmt = conn.prepare("SELECT id FROM users ORDER BY id ASC")?;
