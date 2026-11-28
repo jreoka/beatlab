@@ -6,7 +6,7 @@ use chrono::Utc;
 use serde_json::Value;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tracing::{debug, warn};
 
@@ -26,6 +26,9 @@ pub struct YtmPlaylistHit {
     pub song_count: usize,
 }
 
+/// How long a harvested YouTube visitor ID is reused before fetching a new one.
+const VISITOR_DATA_TTL_SECS: i64 = 6 * 3600;
+
 #[derive(Debug, Clone)]
 pub struct ResolvedStream {
     pub url: String,
@@ -34,6 +37,17 @@ pub struct ResolvedStream {
     pub source_webpage_url: String,
     pub has_video: bool,
     pub loudness: Option<crate::loudness::TrackLoudness>,
+    /// Progressive (muxed, `has_video = true`) URL from the same `/player`
+    /// response, kept so a mid-song 403 on the adaptive URL can switch to it
+    /// without another `/player` call (which may hit LOGIN_REQUIRED on
+    /// datacenter IPs). Same client/IP, so `headers` apply to it as well.
+    pub fallback: Option<StreamFallback>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamFallback {
+    pub url: String,
+    pub ext: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -100,7 +114,7 @@ const INNERTUBE_PLAYER_CLIENTS: &[InnertubePlayerClient] = &[
 ];
 
 impl InnertubePlayerClient {
-    fn player_body(&self, video_id: &str) -> Value {
+    fn player_body(&self, video_id: &str, visitor_data: Option<&str>) -> Value {
         let mut client = serde_json::Map::new();
         client.insert("clientName".into(), Value::String(self.name.into()));
         client.insert("clientVersion".into(), Value::String(self.version.into()));
@@ -116,6 +130,9 @@ impl InnertubePlayerClient {
         }
         if let Some(sdk) = self.android_sdk_version {
             client.insert("androidSdkVersion".into(), Value::from(sdk));
+        }
+        if let Some(vd) = visitor_data {
+            client.insert("visitorData".into(), Value::String(vd.into()));
         }
         serde_json::json!({
             "context": { "client": Value::Object(client) },
@@ -137,6 +154,11 @@ pub struct YtmSource {
     /// YouTube's CDN returned 403 past the init segment (PO-token gating on
     /// datacenter IPs). Re-checked automatically after the cooldown expires.
     adaptive_blocked_until: Arc<AtomicI64>,
+    /// YouTube visitor ID (`visitorData`) plus the epoch second it was obtained.
+    /// Sending one makes player requests look like a returning app session,
+    /// which reduces "Sign in to confirm you're not a bot" on datacenter IPs.
+    visitor_data: Arc<RwLock<Option<(String, i64)>>>,
+    visitor_endpoint: String,
 }
 
 impl Default for YtmSource {
@@ -159,12 +181,85 @@ impl YtmSource {
             .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
             .build()
             .unwrap_or_default();
+        let visitor_endpoint = player_endpoint.replacen("/player", "/visitor_id", 1);
         Self {
             http,
             player_endpoint,
             preferred_client: Arc::new(AtomicUsize::new(0)),
             adaptive_blocked_until: Arc::new(AtomicI64::new(0)),
+            visitor_data: Arc::new(RwLock::new(None)),
+            visitor_endpoint,
         }
+    }
+
+    fn cached_visitor_data(&self, now: i64) -> Option<String> {
+        let guard = self.visitor_data.read().unwrap_or_else(|p| p.into_inner());
+        guard
+            .as_ref()
+            .filter(|(_, at)| now - at < VISITOR_DATA_TTL_SECS)
+            .map(|(v, _)| v.clone())
+    }
+
+    fn store_visitor_data(&self, value: &str, now: i64) {
+        let value = value.trim();
+        if value.is_empty() || value.len() > 512 {
+            return;
+        }
+        let mut guard = self.visitor_data.write().unwrap_or_else(|p| p.into_inner());
+        // Keep the original timestamp when YouTube echoes the same ID back so
+        // the TTL still forces a periodic rotation.
+        if guard.as_ref().is_some_and(|(v, _)| v == value) {
+            return;
+        }
+        *guard = Some((value.to_string(), now));
+    }
+
+    /// Forgets the visitor ID so the next resolution starts a fresh session
+    /// (used when every client was refused, in case the ID itself got flagged).
+    fn clear_visitor_data(&self) {
+        *self.visitor_data.write().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
+    /// Returns a usable visitor ID, fetching one from Innertube's `visitor_id`
+    /// endpoint when none is cached. Failures are silent: requests simply go
+    /// out without one, exactly as before.
+    async fn ensure_visitor_data(&self) -> Option<String> {
+        let now = Utc::now().timestamp();
+        if let Some(v) = self.cached_visitor_data(now) {
+            return Some(v);
+        }
+        let body = serde_json::json!({
+            "context": {
+                "client": {
+                    "clientName": "WEB",
+                    "clientVersion": "2.20250115.01.00",
+                    "hl": "en",
+                    "gl": "US"
+                }
+            }
+        });
+        let resp = tokio::time::timeout(
+            Duration::from_secs(3),
+            self.http
+                .post(&self.visitor_endpoint)
+                .header("Content-Type", "application/json")
+                .header("Origin", "https://www.youtube.com")
+                .json(&body)
+                .send(),
+        )
+        .await
+        .ok()?
+        .ok()
+        .filter(|r| r.status().is_success())?;
+        let val: Value = tokio::time::timeout(Duration::from_secs(3), resp.json())
+            .await
+            .ok()?
+            .ok()?;
+        let vd = val
+            .pointer("/responseContext/visitorData")
+            .and_then(|v| v.as_str())?;
+        self.store_visitor_data(vd, now);
+        self.cached_visitor_data(now)
     }
 
     /// Fetches YouTube's pre-computed ITU-R BS.1770 integrated loudness (LKFS/LUFS)
@@ -407,10 +502,14 @@ impl YtmSource {
             INNERTUBE_PLAYER_CLIENTS.len(),
         );
 
+        let visitor_data = self.ensure_visitor_data().await;
         let mut first_muxed: Option<(usize, ResolvedStream)> = None;
         for &idx in &order {
             let client = &INNERTUBE_PLAYER_CLIENTS[idx];
-            match self.fetch_player_stream(client, &video_id, &watch_url).await {
+            match self
+                .fetch_player_stream(client, &video_id, &watch_url, visitor_data.as_deref())
+                .await
+            {
                 Ok(res) if !res.has_video => {
                     self.preferred_client.store(idx, Ordering::Relaxed);
                     return Ok(res);
@@ -435,6 +534,8 @@ impl YtmSource {
             self.preferred_client.store(idx, Ordering::Relaxed);
             return Ok(res);
         }
+        // Every client was refused: start the next attempt with a new visitor ID.
+        self.clear_visitor_data();
         Err(err_msg(format!(
             "Innertube player resolution failed: {}",
             last_err
@@ -446,19 +547,20 @@ impl YtmSource {
         client: &InnertubePlayerClient,
         video_id: &str,
         watch_url: &str,
+        visitor_data: Option<&str>,
     ) -> AppResult<ResolvedStream> {
-        let body = client.player_body(video_id);
-        let resp = tokio::time::timeout(
-            Duration::from_secs(10),
-            self.http
-                .post(&self.player_endpoint)
-                .header("Content-Type", "application/json")
-                .header("User-Agent", client.user_agent)
-                .header("X-YouTube-Client-Name", client.client_id)
-                .header("X-YouTube-Client-Version", client.version)
-                .json(&body)
-                .send(),
-        )
+        let body = client.player_body(video_id, visitor_data);
+        let mut req = self
+            .http
+            .post(&self.player_endpoint)
+            .header("Content-Type", "application/json")
+            .header("User-Agent", client.user_agent)
+            .header("X-YouTube-Client-Name", client.client_id)
+            .header("X-YouTube-Client-Version", client.version);
+        if let Some(vd) = visitor_data {
+            req = req.header("X-Goog-Visitor-Id", vd);
+        }
+        let resp = tokio::time::timeout(Duration::from_secs(10), req.json(&body).send())
         .await
         .map_err(|_| err_msg(format!("{} player request timed out", client.name)))?
         .map_err(|e| err_msg(format!("{} player request error: {}", client.name, e)))?;
@@ -475,6 +577,13 @@ impl YtmSource {
             .await
             .map_err(|_| err_msg(format!("{} player response read timed out", client.name)))?
             .map_err(|e| err_msg(format!("{} player invalid JSON: {}", client.name, e)))?;
+
+        if let Some(vd) = val
+            .pointer("/responseContext/visitorData")
+            .and_then(|v| v.as_str())
+        {
+            self.store_visitor_data(vd, Utc::now().timestamp());
+        }
 
         let status = val
             .pointer("/playabilityStatus/status")
@@ -502,6 +611,15 @@ impl YtmSource {
 
         let now = Utc::now().timestamp();
         let skip_adaptive = self.adaptive_blocked_until.load(Ordering::Relaxed) > now;
+        // The muxed candidate (if any) doubles as the unprobed backup for an
+        // adaptive pick; probing it too would cost a request on every play.
+        let muxed_fallback = candidates
+            .iter()
+            .find(|c| c.has_video)
+            .map(|c| StreamFallback {
+                url: c.url.clone(),
+                ext: c.ext.clone(),
+            });
         let mut last_probe_err = "stream URL rejected by upstream CDN";
         for cand in candidates {
             if !cand.has_video && skip_adaptive {
@@ -509,6 +627,11 @@ impl YtmSource {
             }
             match self.probe_stream_playable(&cand.url, client.user_agent).await {
                 Ok(()) => {
+                    let fallback = if cand.has_video {
+                        None
+                    } else {
+                        muxed_fallback.clone()
+                    };
                     return Ok(ResolvedStream {
                         url: cand.url,
                         headers: vec![("User-Agent".to_string(), client.user_agent.to_string())],
@@ -516,6 +639,7 @@ impl YtmSource {
                         source_webpage_url: watch_url.to_string(),
                         has_video: cand.has_video,
                         loudness,
+                        fallback,
                     });
                 }
                 Err(status) => {
@@ -1793,5 +1917,103 @@ mod tests {
         assert!(ytm.adaptive_blocked_until.load(Ordering::Relaxed) > Utc::now().timestamp());
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn adaptive_pick_keeps_muxed_fallback_and_reuses_visitor_data() {
+        use axum::extract::State;
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::routing::{get, post};
+        use axum::{Json, Router};
+        use std::sync::Mutex;
+
+        type Seen = Arc<Mutex<Vec<(Option<String>, Option<String>)>>>;
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{}", addr);
+
+        let app = Router::new()
+            .route(
+                "/youtubei/v1/player",
+                post(
+                    |State((base_url, seen)): State<(String, Seen)>,
+                     headers: HeaderMap,
+                     Json(body): Json<Value>| async move {
+                        let header_vd = headers
+                            .get("X-Goog-Visitor-Id")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        let body_vd = body
+                            .pointer("/context/client/visitorData")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string);
+                        seen.lock().unwrap().push((header_vd, body_vd));
+                        Json(serde_json::json!({
+                            "responseContext": { "visitorData": "VD_FROM_PLAYER" },
+                            "playabilityStatus": { "status": "OK" },
+                            "streamingData": {
+                                "adaptiveFormats": [{
+                                    "itag": 251,
+                                    "url": format!("{}/stream/adaptive?expire=1900000000", base_url),
+                                    "mimeType": "audio/webm; codecs=\"opus\"",
+                                    "bitrate": 155000
+                                }],
+                                "formats": [{
+                                    "itag": 18,
+                                    "url": format!("{}/stream/muxed?expire=1900000000", base_url),
+                                    "mimeType": "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"",
+                                    "bitrate": 500000
+                                }]
+                            }
+                        }))
+                    },
+                ),
+            )
+            // No `/youtubei/v1/visitor_id` route: bootstrap fails (404) and the
+            // first request goes out without an ID, as before this feature.
+            .route("/stream/adaptive", get(|| async { (StatusCode::PARTIAL_CONTENT, "ok") }))
+            .with_state((base.clone(), Arc::clone(&seen)));
+
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let ytm = YtmSource::with_player_endpoint(format!("{}/youtubei/v1/player", base));
+        let first = ytm.resolve_stream("FGBhQbmPwH8").await.unwrap();
+        assert!(!first.has_video);
+        assert_eq!(first.url, format!("{}/stream/adaptive?expire=1900000000", base));
+        assert_eq!(
+            first.fallback,
+            Some(StreamFallback {
+                url: format!("{}/stream/muxed?expire=1900000000", base),
+                ext: "mp4".to_string(),
+            })
+        );
+
+        let _ = ytm.resolve_stream("FGBhQbmPwH8").await.unwrap();
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0], (None, None));
+        assert_eq!(
+            seen[1],
+            (Some("VD_FROM_PLAYER".to_string()), Some("VD_FROM_PLAYER".to_string()))
+        );
+
+        server.abort();
+    }
+
+    #[test]
+    fn visitor_data_expires_and_clears() {
+        let ytm = YtmSource::new();
+        ytm.store_visitor_data("abc", 1_000);
+        assert_eq!(ytm.cached_visitor_data(1_000 + 60).as_deref(), Some("abc"));
+        // Echoing the same ID must not extend its lifetime.
+        ytm.store_visitor_data("abc", 1_000 + 100);
+        assert_eq!(ytm.cached_visitor_data(1_000 + VISITOR_DATA_TTL_SECS), None);
+        ytm.store_visitor_data("def", 5_000);
+        ytm.clear_visitor_data();
+        assert_eq!(ytm.cached_visitor_data(5_001), None);
     }
 }

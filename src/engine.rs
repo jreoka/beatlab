@@ -61,6 +61,8 @@ pub struct CachedResolved {
     pub webpage_url: String,
     pub has_video: bool,
     pub expires_at: i64,
+    /// Progressive (muxed) backup URL from the same YouTube `/player` response.
+    pub fallback: Option<crate::sources::ytm::StreamFallback>,
 }
 
 pub enum PlayTarget {
@@ -1100,10 +1102,45 @@ impl StreamEngine {
             ext: resolved.ext,
             webpage_url: resolved.source_webpage_url,
             has_video: resolved.has_video,
+            fallback: resolved.fallback,
         };
         let mut guard = self.resolved_cache.write().await;
         guard.insert(track.id.clone(), item.clone());
         item
+    }
+
+    /// Swaps a cached adaptive stream for the progressive backup URL that came
+    /// with it, without another YouTube `/player` call. Returns the promoted
+    /// entry, or `None` when there is no unexpired backup for `failed_url`.
+    async fn promote_cached_fallback(&self, track_id: &str, failed_url: &str) -> Option<CachedResolved> {
+        let now = Utc::now().timestamp();
+        let mut guard = self.resolved_cache.write().await;
+        let entry = guard.get_mut(track_id)?;
+        if entry.url != failed_url {
+            // Another request already replaced the URL; use whatever is there now.
+            return (entry.expires_at > now + 30).then(|| entry.clone());
+        }
+        let fb = entry.fallback.take()?;
+        let expires_at = resolved_expiry(&fb.url, now);
+        if expires_at <= now + 30 {
+            return None;
+        }
+        entry.url = fb.url;
+        entry.ext = fb.ext;
+        entry.has_video = true;
+        entry.expires_at = expires_at;
+        Some(entry.clone())
+    }
+
+    /// Unexpired progressive backup for a cached stream URL, if one exists.
+    async fn cached_fallback_for(&self, track_id: &str, url: &str) -> Option<crate::sources::ytm::StreamFallback> {
+        let now = Utc::now().timestamp();
+        let guard = self.resolved_cache.read().await;
+        let entry = guard.get(track_id).filter(|e| e.url == url)?;
+        entry
+            .fallback
+            .clone()
+            .filter(|fb| resolved_expiry(&fb.url, now) > now + 30)
     }
 
     /// Cheap pre-resolve for tracks the user is likely about to click (hover):
@@ -1454,12 +1491,27 @@ impl StreamEngine {
                         && (status == reqwest::StatusCode::FORBIDDEN
                             || status == reqwest::StatusCode::GONE) =>
                 {
-                    // Cached upstream signed URL expired, IP-shifted, or hit PO-token 403; re-resolve cleanly.
+                    // Cached upstream signed URL expired, IP-shifted, or hit PO-token 403.
+                    // Prefer the progressive backup from the original `/player` response:
+                    // a fresh `/player` call is exactly what datacenter IPs get
+                    // LOGIN_REQUIRED on, which used to stall playback mid-song.
                     debug!(track_id = %track.id, status = %status, "refreshing expired stream URL");
                     if status == reqwest::StatusCode::FORBIDDEN && !active_has_video {
                         self.sources.ytm.mark_adaptive_blocked();
                     }
-                    if let Ok(fresh) = self.resolve_ytm_singleflight(track, true).await {
+                    let promoted = if active_has_video {
+                        None
+                    } else {
+                        self.promote_cached_fallback(&track.id, &active_url).await
+                    };
+                    let fresh = match promoted {
+                        Some(p) => {
+                            debug!(track_id = %track.id, "switching to cached progressive fallback");
+                            Ok(p)
+                        }
+                        None => self.resolve_ytm_singleflight(track, true).await,
+                    };
+                    if let Ok(fresh) = fresh {
                         if fresh.has_video && self.ffmpeg_available {
                             let target = PlayTarget::RemoteHttp {
                                 url: fresh.url,
@@ -1783,9 +1835,28 @@ impl StreamEngine {
                 }
             }
             let _permit = permit;
-            let _ = this
+            // Look the backup up before downloading: a mid-song 403 can promote
+            // (and so consume) it from the resolved cache while this runs.
+            let fallback = if has_video {
+                None
+            } else {
+                this.cached_fallback_for(&tid, &u).await
+            };
+            if let Err(e) = this
                 .download_to_disk_cache(&tid, &u, &hdrs, &ext_s, has_video)
-                .await;
+                .await
+            {
+                // Adaptive URLs are often refused for full-file GETs on datacenter
+                // IPs (PO-token gating). The progressive backup is stripped to
+                // audio-only on the way into the cache, so retry with it; once the
+                // file is on disk, later range requests never touch YouTube.
+                if let Some(fb) = fallback {
+                    debug!(track_id = %tid, error = %e, "cache download failed; retrying with progressive fallback");
+                    let _ = this
+                        .download_to_disk_cache(&tid, &fb.url, &hdrs, &fb.ext, true)
+                        .await;
+                }
+            }
         });
     }
 
