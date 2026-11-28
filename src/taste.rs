@@ -4938,7 +4938,16 @@ impl TasteEngine {
         &self,
         hint_pairs: &[(String, String)],
         titles: &[String],
+        want_dz_artist_id: Option<&str>,
     ) -> Option<String> {
+        let dz_artist_ok = |cand_dz_aid: Option<&str>| -> bool {
+            match (want_dz_artist_id, cand_dz_aid) {
+                (Some(w), Some(g)) => w == g,
+                (Some(_), None) => false,
+                _ => true,
+            }
+        };
+
         for (artist, album) in hint_pairs.iter().take(3) {
             let pa = primary_artist(artist);
             let alb_clean = album.trim();
@@ -4949,6 +4958,8 @@ impl TasteEngine {
             };
             let want_alb = album_match_key(alb_clean);
             let want_inst = alb_clean.to_lowercase().contains("instrumental");
+            let short_artist = !pa.trim().is_empty()
+                && !crate::models::allow_case_insensitive_artist_merge(&pa);
             let found = self
                 .sources
                 .deezer
@@ -4956,8 +4967,11 @@ impl TasteEngine {
                 .await
                 .into_iter()
                 .find(|a| {
+                    let cand_dz = a.artist_id.strip_prefix("ar:dz:");
                     !a.deezer_id.is_empty()
+                        && dz_artist_ok(cand_dz)
                         && a.name.to_lowercase().contains("instrumental") == want_inst
+                        && album_titles_match(alb_clean, &a.name, short_artist && want_dz_artist_id.is_none())
                         && album_match_key(&a.name) == want_alb
                         && album_artists_match(&pa, &a.artist)
                 });
@@ -4968,7 +4982,9 @@ impl TasteEngine {
 
         let (artist, _) = hint_pairs.first()?;
         let pa = primary_artist(artist);
-        let want_albs: HashSet<String> = hint_pairs.iter().map(|(_, alb)| album_match_key(alb)).collect();
+        let short_artist = !pa.trim().is_empty()
+            && !crate::models::allow_case_insensitive_artist_merge(&pa);
+        let want_albs: Vec<&str> = hint_pairs.iter().map(|(_, alb)| alb.as_str()).collect();
         let mut seen_titles = HashSet::new();
         for title in titles {
             let core = crate::models::core_song_title(title);
@@ -4987,8 +5003,15 @@ impl TasteEngine {
                 .await
                 .into_iter()
                 .find(|t| {
-                    album_artists_match(&pa, &t.artist)
-                        && want_albs.contains(&album_match_key(&t.album))
+                    dz_artist_ok(t.deezer_artist_id().as_deref())
+                        && album_artists_match(&pa, &t.artist)
+                        && want_albs.iter().any(|wa| {
+                            album_titles_match(
+                                wa,
+                                &t.album,
+                                short_artist && want_dz_artist_id.is_none(),
+                            )
+                        })
                         && t.deezer_album_id().is_some()
                 });
             if let Some(t) = hit {
@@ -5140,13 +5163,63 @@ impl TasteEngine {
         }
         let hint_pair = hint_pairs.first().cloned();
 
+        let want_dz_artist_id: Option<String> = album_id
+            .strip_prefix("al:dz-")
+            .and_then(|rest| rest.split_once('-').map(|(aid, _)| aid.to_string()))
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                existing_meta
+                    .as_ref()
+                    .and_then(|m| m.artist_id.strip_prefix("ar:dz:").map(str::to_string))
+            })
+            .or_else(|| existing_tracks.iter().find_map(Track::deezer_artist_id));
+
+        let want_ytm_artist_slug: Option<String> = album_id
+            .strip_prefix("al:ytm-")
+            .and_then(|rest| {
+                // `al:ytm-<slug(ytm_aid)>-<slug(album)>`; prefer the exact ID from tracks/meta when available.
+                existing_tracks
+                    .iter()
+                    .find_map(Track::ytm_artist_id)
+                    .map(|y| slug(&y))
+                    .or_else(|| {
+                        existing_meta
+                            .as_ref()
+                            .and_then(|m| m.artist_id.strip_prefix("ar:ytm:"))
+                            .map(slug)
+                    })
+                    .or_else(|| {
+                        hint_pair
+                            .as_ref()
+                            .map(|(_, alb)| slug(alb))
+                            .filter(|s| !s.is_empty())
+                            .and_then(|alb_sl| rest.strip_suffix(&format!("-{}", alb_sl)))
+                            .map(str::to_string)
+                    })
+            })
+            .or_else(|| {
+                existing_tracks
+                    .iter()
+                    .find_map(Track::ytm_artist_id)
+                    .map(|y| slug(&y))
+            })
+            .or_else(|| {
+                existing_meta
+                    .as_ref()
+                    .and_then(|m| m.artist_id.strip_prefix("ar:ytm:"))
+                    .map(slug)
+            })
+            .filter(|s| !s.is_empty());
+
         if dz_album_id.is_none() {
             let mut titles: Vec<String> = Vec::new();
             if let Some(th) = track_hint.map(str::trim).filter(|s| !s.is_empty()) {
                 titles.push(th.to_string());
             }
             titles.extend(existing_tracks.iter().take(3).map(|t| t.title.clone()));
-            dz_album_id = self.find_deezer_album(&hint_pairs, &titles).await;
+            dz_album_id = self
+                .find_deezer_album(&hint_pairs, &titles, want_dz_artist_id.as_deref())
+                .await;
         }
         if dz_album_id.is_none() {
             if let Some(rest) = album_id.strip_prefix("al:dz-") {
@@ -5167,21 +5240,25 @@ impl TasteEngine {
             if let Some((mut meta, dz_tracks)) = self.sources.deezer.fetch_album(dz_id).await {
                 let _ = self.store.upsert_album_meta(&meta);
                 let _ = self.store.upsert_tracks(&dz_tracks);
+                // Official tracklist keys come strictly from Deezer's authoritative
+                // album response so stray local tracks from homonym artists never
+                // become part of the album.
+                let official_keys: HashSet<String> =
+                    dz_tracks.iter().map(|t| t.album_track_key()).collect();
+                let dz_anchor = dz_tracks.first();
                 let stored = self
                     .store
                     .album_tracks(&meta.id)
-                    .ok()
-                    .filter(|v| !v.is_empty())
-                    .unwrap_or(dz_tracks);
-                // Fold in local copies (e.g. the version being played) of songs on
-                // the official tracklist; don't append unrelated local strays.
-                let official_keys: HashSet<String> =
-                    stored.iter().map(|t| t.album_track_key()).collect();
-                let local_same: Vec<Track> = existing_tracks
+                    .unwrap_or_default();
+                let local_same: Vec<Track> = stored
                     .into_iter()
-                    .filter(|t| official_keys.contains(&t.album_track_key()))
+                    .chain(existing_tracks)
+                    .filter(|t| {
+                        official_keys.contains(&t.album_track_key())
+                            && dz_anchor.map_or(true, |a| !crate::models::tracks_conflict_artist(a, t))
+                    })
                     .collect();
-                let merged = merge_album_tracks(stored, local_same);
+                let merged = merge_album_tracks(dz_tracks, local_same);
                 let final_tracks = if fast {
                     merged
                 } else {
@@ -5209,17 +5286,23 @@ impl TasteEngine {
             } else {
                 format!("{} {}", pa, alb_clean)
             };
-            let want_alb = album_match_key(alb_clean);
+            let existing_keys: HashSet<String> =
+                tracks.iter().map(|t| t.album_track_key()).collect();
             let found: Vec<Track> = self
                 .sources
                 .search_all(&q, 25)
                 .await
                 .into_iter()
                 .filter(|t| {
-                    album_artists_match(&pa, &t.artist)
-                        && (album_match_key(&t.album) == want_alb
-                            || (tracks.is_empty()
-                                && slug(&crate::models::core_song_title(&t.title)) == want_alb))
+                    album_fallback_candidate_matches(
+                        t,
+                        &pa,
+                        alb_clean,
+                        want_dz_artist_id.as_deref(),
+                        want_ytm_artist_slug.as_deref(),
+                        &existing_keys,
+                        tracks.is_empty(),
+                    )
                 })
                 .collect();
             if !found.is_empty() {
@@ -10921,11 +11004,28 @@ pub(crate) fn has_genre_clash(t: &Track, artist_genres: &str, wanted_genres: &[S
 }
 
 fn is_same_or_featured_artist(track_artist: &str, anchor_artist: &str) -> bool {
-    let anchor_slug = slug(&primary_artist(anchor_artist));
+    let anchor_pa = primary_artist(anchor_artist);
+    let anchor_trimmed = if anchor_pa.is_empty() {
+        anchor_artist.trim()
+    } else {
+        anchor_pa.as_str()
+    };
+    let anchor_slug = slug(anchor_trimmed);
     if anchor_slug.is_empty() {
         return false;
     }
-    if slug(&primary_artist(track_artist)) == anchor_slug {
+    let allow_ci = crate::models::allow_case_insensitive_artist_merge(anchor_trimmed);
+    let track_pa = primary_artist(track_artist);
+    let track_pa_trimmed = if track_pa.is_empty() {
+        track_artist.trim()
+    } else {
+        track_pa.as_str()
+    };
+    if allow_ci {
+        if slug(track_pa_trimmed) == anchor_slug {
+            return true;
+        }
+    } else if track_pa_trimmed == anchor_trimmed {
         return true;
     }
     let low = track_artist.to_lowercase();
@@ -10944,8 +11044,24 @@ fn is_same_or_featured_artist(track_artist: &str, anchor_artist: &str) -> bool {
         " & ",
     ] {
         if low.contains(sep) {
-            for part in low.split(sep) {
-                if slug(part.trim()) == anchor_slug {
+            if allow_ci {
+                for part in low.split(sep) {
+                    if slug(part.trim()) == anchor_slug {
+                        return true;
+                    }
+                }
+            } else {
+                // Split case-insensitively on the separator while preserving original
+                // casing of each artist segment so short homonyms stay distinct.
+                let mut rest = track_artist;
+                while let Some(pos) = rest.to_lowercase().find(sep) {
+                    let part = rest[..pos].trim();
+                    if part == anchor_trimmed {
+                        return true;
+                    }
+                    rest = &rest[pos + sep.len()..];
+                }
+                if rest.trim() == anchor_trimmed {
                     return true;
                 }
             }
@@ -12475,13 +12591,116 @@ fn album_match_key(name: &str) -> String {
 }
 
 /// Loose artist comparison across sources (handles "Artist - Topic", features, etc).
+/// For short single-word names where casing distinguishes unrelated homonym artists
+/// (e.g. `"ASU"` vs `"Asu"`, `"LISA"` vs `"LiSA"`), requires an exact-case primary
+/// artist match and never falls back to substring matching.
 fn album_artists_match(want_primary: &str, candidate: &str) -> bool {
-    if want_primary.trim().is_empty() {
+    let want_pa = primary_artist(want_primary);
+    let want_trimmed = if want_pa.is_empty() {
+        want_primary.trim()
+    } else {
+        want_pa.as_str()
+    };
+    if want_trimmed.is_empty() {
         return true;
     }
-    let a = slug(want_primary);
-    let b = slug(&primary_artist(candidate));
-    a == b || (a.len() >= 3 && b.len() >= 3 && (a.contains(&b) || b.contains(&a)))
+    let cand_pa = primary_artist(candidate);
+    let cand_trimmed = if cand_pa.is_empty() {
+        candidate.trim()
+    } else {
+        cand_pa.as_str()
+    };
+    if !crate::models::allow_case_insensitive_artist_merge(want_trimmed) {
+        return want_trimmed == cand_trimmed;
+    }
+    let a = slug(want_trimmed);
+    let b = slug(cand_trimmed);
+    a == b || (a.len() >= 6 && b.len() >= 6 && (a.contains(&b) || b.contains(&a)))
+}
+
+/// Compares album titles across sources. When `require_exact_short_case` is true
+/// (e.g. matching an album of a short/ambiguous artist without a shared external
+/// artist ID), short single-word album titles must also match in case so a
+/// differently-cased homonym release (`"Asu"` vs `"ASU"`) cannot collide.
+fn album_titles_match(want_album: &str, candidate_album: &str, require_exact_short_case: bool) -> bool {
+    let want_key = album_match_key(want_album);
+    if want_key.is_empty() || album_match_key(candidate_album) != want_key {
+        return false;
+    }
+    if require_exact_short_case && !crate::models::allow_case_insensitive_artist_merge(want_album) {
+        let w = crate::models::strip_release_tags(want_album).trim().to_string();
+        let c = crate::models::strip_release_tags(candidate_album).trim().to_string();
+        return w == c;
+    }
+    true
+}
+
+/// Filters candidate tracks from the multi-source album fallback (`search_all`) so
+/// tracks from homonym artists on the same or another platform cannot leak into an album.
+fn album_fallback_candidate_matches(
+    t: &Track,
+    want_primary_artist: &str,
+    want_album: &str,
+    want_dz_artist_id: Option<&str>,
+    want_ytm_artist_slug: Option<&str>,
+    existing_keys: &HashSet<String>,
+    tracks_empty: bool,
+) -> bool {
+    let cand_dz = t.deezer_artist_id();
+    let cand_ytm_slug = t.ytm_artist_id().map(|y| slug(&y));
+
+    if let (Some(w), Some(ref g)) = (want_dz_artist_id, &cand_dz) {
+        if w != g.as_str() {
+            return false;
+        }
+    }
+    if let (Some(w), Some(ref g)) = (want_ytm_artist_slug, &cand_ytm_slug) {
+        if w != g.as_str() {
+            return false;
+        }
+    }
+
+    let same_external_artist = want_dz_artist_id.is_some_and(|w| cand_dz.as_deref() == Some(w))
+        || want_ytm_artist_slug.is_some_and(|w| cand_ytm_slug.as_deref() == Some(w));
+
+    if !same_external_artist && !album_artists_match(want_primary_artist, &t.artist) {
+        return false;
+    }
+
+    let short_artist = !want_primary_artist.trim().is_empty()
+        && !crate::models::allow_case_insensitive_artist_merge(want_primary_artist);
+
+    // For short ambiguous artist names anchored on one platform's artist ID, do not
+    // append brand-new tracks from an unverified external artist ID on a different
+    // platform unless the song itself matches a track already known to be on the album.
+    if short_artist && !same_external_artist {
+        let unverified_cross_platform = (want_ytm_artist_slug.is_some()
+            && want_dz_artist_id.is_none()
+            && cand_dz.is_some()
+            && cand_ytm_slug.is_none())
+            || (want_dz_artist_id.is_some()
+                && want_ytm_artist_slug.is_none()
+                && cand_ytm_slug.is_some()
+                && cand_dz.is_none());
+        if unverified_cross_platform && !existing_keys.contains(&t.album_track_key()) {
+            return false;
+        }
+    }
+
+    let require_exact_short_alb = short_artist && !same_external_artist;
+    if album_titles_match(want_album, &t.album, require_exact_short_alb) {
+        return true;
+    }
+    if tracks_empty {
+        let want_key = album_match_key(want_album);
+        if !want_key.is_empty() && slug(&crate::models::core_song_title(&t.title)) == want_key {
+            return !require_exact_short_alb
+                || crate::models::allow_case_insensitive_artist_merge(want_album)
+                || crate::models::strip_release_tags(&t.title).trim()
+                    == crate::models::strip_release_tags(want_album).trim();
+        }
+    }
+    false
 }
 
 fn merge_tracks_dedup(primary: Vec<Track>, secondary: Vec<Track>) -> Vec<Track> {
@@ -17016,5 +17235,105 @@ mod tests {
             "expected only Japanese jazz-fusion artists, got: {:?}",
             tracks.iter().map(|t| (&t.title, &t.artist)).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn album_matching_keeps_short_homonym_artists_separate() {
+        // Short single-word names require exact-case match and no substring match.
+        assert!(album_artists_match("KAI", "KAI"));
+        assert!(!album_artists_match("KAI", "Kai"));
+        assert!(!album_artists_match("KAI", "Kaito"));
+        assert!(!is_same_or_featured_artist("Kai", "KAI"));
+        assert!(!is_same_or_featured_artist("Kai feat. Guest", "KAI"));
+        assert!(is_same_or_featured_artist("KAI feat. Guest", "KAI"));
+
+        // Multi-word / distinctive names still match across casing differences.
+        assert!(album_artists_match("BLUE ENCOUNT", "Blue Encount"));
+        assert!(is_same_or_featured_artist("Blue Encount", "BLUE ENCOUNT"));
+
+        // Multi-source album fallback rejects:
+        // 1) differently-cased short homonym artist
+        // 2) conflicting external artist ID on the same platform
+        // 3) unverified cross-platform artist ID on a short name (even if artist casing matches!)
+        // 4) differently-cased short self-titled album when external artist ID is not shared
+        let existing_keys: HashSet<String> = ["kai|song-a".to_string()].into_iter().collect();
+
+        let same_ytm = Track {
+            id: "ytm:2".into(),
+            source: "ytm".into(),
+            title: "Song B".into(),
+            artist: "KAI".into(),
+            album: "KAI".into(),
+            meta: r#"{"ytm_artist_id":"UC_KAI_1"}"#.into(),
+            ..Default::default()
+        };
+        assert!(album_fallback_candidate_matches(
+            &same_ytm,
+            "KAI",
+            "KAI",
+            None,
+            Some("uc-kai-1"),
+            &existing_keys,
+            false,
+        ));
+
+        let other_case_homonym = Track {
+            id: "dz:10".into(),
+            source: "deezer".into(),
+            title: "Unrelated Track 1".into(),
+            artist: "Kai".into(),
+            album: "Kai".into(),
+            meta: r#"{"deezer_artist_id":999111}"#.into(),
+            ..Default::default()
+        };
+        assert!(!album_fallback_candidate_matches(
+            &other_case_homonym,
+            "KAI",
+            "KAI",
+            None,
+            Some("uc-kai-1"),
+            &existing_keys,
+            false,
+        ));
+
+        // Same uppercase artist tag, but different platform's unverified artist ID + mixed-case album.
+        let same_case_other_dz = Track {
+            id: "dz:11".into(),
+            source: "deezer".into(),
+            title: "Unrelated Track 2".into(),
+            artist: "KAI".into(),
+            album: "Kai".into(),
+            meta: r#"{"deezer_artist_id":999111}"#.into(),
+            ..Default::default()
+        };
+        assert!(!album_fallback_candidate_matches(
+            &same_case_other_dz,
+            "KAI",
+            "KAI",
+            None,
+            Some("uc-kai-1"),
+            &existing_keys,
+            false,
+        ));
+
+        // Conflicting YTM artist ID even with identical artist and album strings.
+        let other_ytm = Track {
+            id: "ytm:99".into(),
+            source: "ytm".into(),
+            title: "Unrelated Track 3".into(),
+            artist: "KAI".into(),
+            album: "KAI".into(),
+            meta: r#"{"ytm_artist_id":"UC_KAI_OTHER"}"#.into(),
+            ..Default::default()
+        };
+        assert!(!album_fallback_candidate_matches(
+            &other_ytm,
+            "KAI",
+            "KAI",
+            None,
+            Some("uc-kai-1"),
+            &existing_keys,
+            false,
+        ));
     }
 }

@@ -683,6 +683,7 @@ impl Store {
         migrate_artist_disambiguation(&mut conn)?;
         migrate_artist_disambiguation_v2(&mut conn)?;
         migrate_artist_disambiguation_v3(&mut conn)?;
+        migrate_artist_disambiguation_v4(&mut conn)?;
 
         Ok(())
     }
@@ -2774,12 +2775,48 @@ impl Store {
                 &first.album
             };
             let alb_slug = slug(alb_name);
-            let pa_slug = slug(&primary_artist(&first.artist));
+            let first_pa = primary_artist(&first.artist);
+            let first_pa_trimmed = if first_pa.is_empty() {
+                first.artist.trim()
+            } else {
+                first_pa.as_str()
+            };
+            let pa_slug = slug(first_pa_trimmed);
+            let allow_ci = allow_case_insensitive_artist_merge(first_pa_trimmed);
+            let first_dz_aid = first.deezer_artist_id();
+            let first_ytm_aid = first.ytm_artist_id();
             if let Some(found) = summaries.into_iter().find(|a| {
-                a.id == canon_alb_id
-                    || (slug(&a.name) == alb_slug
-                        && !pa_slug.is_empty()
-                        && slug(&primary_artist(&a.artist)) == pa_slug)
+                if a.id == canon_alb_id {
+                    return true;
+                }
+                if let (Some(ref fdz), Some(adz)) =
+                    (&first_dz_aid, a.artist_id.strip_prefix("ar:dz:"))
+                {
+                    if fdz != adz {
+                        return false;
+                    }
+                }
+                if let (Some(ref fytm), Some(aytm)) =
+                    (&first_ytm_aid, a.artist_id.strip_prefix("ar:ytm:"))
+                {
+                    if fytm != aytm {
+                        return false;
+                    }
+                }
+                if slug(&a.name) != alb_slug || pa_slug.is_empty() {
+                    return false;
+                }
+                let cand_pa = primary_artist(&a.artist);
+                let cand_pa_trimmed = if cand_pa.is_empty() {
+                    a.artist.trim()
+                } else {
+                    cand_pa.as_str()
+                };
+                if allow_ci {
+                    slug(cand_pa_trimmed) == pa_slug
+                } else {
+                    cand_pa_trimmed == first_pa_trimmed
+                }
             }) {
                 return Ok(Some(found));
             }
@@ -2788,14 +2825,26 @@ impl Store {
     }
 
     pub fn album_tracks(&self, album_id: &str) -> AppResult<Vec<Track>> {
-        let dz_album_id = self
-            .get_album_meta(album_id)
-            .ok()
-            .flatten()
-            .map(|m| m.deezer_id)
+        let album_meta = self.get_album_meta(album_id).ok().flatten();
+        let dz_album_id = album_meta
+            .as_ref()
+            .map(|m| m.deezer_id.clone())
             .filter(|s| !s.is_empty());
         let artist_metas = self.all_artist_metas_map()?;
         let is_dz_album_key = album_id.starts_with("al:dz-");
+        let want_dz_aid: Option<String> = album_id
+            .strip_prefix("al:dz-")
+            .and_then(|rest| rest.split_once('-').map(|(aid, _)| aid.to_string()))
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                album_meta
+                    .as_ref()
+                    .and_then(|m| m.artist_id.strip_prefix("ar:dz:").map(str::to_string))
+            });
+        let want_ytm_aid_from_meta: Option<String> = album_meta
+            .as_ref()
+            .and_then(|m| m.artist_id.strip_prefix("ar:ytm:").map(str::to_string))
+            .filter(|s| !s.is_empty());
 
         // Stream lightweight columns instead of loading the entire catalog into a
         // Vec<Track>, so concurrent album / cover lookups don't blow up VM memory.
@@ -2803,10 +2852,108 @@ impl Store {
             let conn = self.lock();
             let resolver = ArtistResolver::build_from_conn(&conn, &artist_metas);
 
-            let mut matched_artist_album: Option<(String, String)> = None;
+            // (resolved_artist_id, album_slug, anchor_primary_artist_name, anchor_album_name, anchor_dz_aid, anchor_ytm_aid)
+            let mut matched_anchor: Option<(
+                String,
+                String,
+                String,
+                String,
+                Option<String>,
+                Option<String>,
+            )> = album_meta.as_ref().and_then(|m| {
+                let alb_sl = slug(&m.name);
+                if alb_sl.is_empty() {
+                    return None;
+                }
+                let pa = primary_artist(&m.artist);
+                let art_name = if pa.is_empty() {
+                    m.artist.trim().to_string()
+                } else {
+                    pa
+                };
+                let res_art = resolver.resolve(&m.artist_id, &m.artist);
+                Some((
+                    res_art,
+                    alb_sl,
+                    art_name,
+                    m.name.trim().to_string(),
+                    want_dz_aid.clone(),
+                    want_ytm_aid_from_meta.clone(),
+                ))
+            });
             let mut first_direct_idx: Option<usize> = None;
             let mut ids: Vec<String> = Vec::new();
             let mut seen: HashSet<String> = HashSet::new();
+
+            let track_conflicts_anchor = |tmp: &Track,
+                                          anchor: Option<&(
+                String,
+                String,
+                String,
+                String,
+                Option<String>,
+                Option<String>,
+            )>|
+             -> bool {
+                if let (Some(ref want_dz_alb), Some(got_dz_alb)) =
+                    (&dz_album_id, tmp.deezer_album_id())
+                {
+                    if got_dz_alb != *want_dz_alb {
+                        return true;
+                    }
+                }
+                if let (Some(ref want_dz), Some(got_dz)) = (&want_dz_aid, tmp.deezer_artist_id()) {
+                    if got_dz != *want_dz {
+                        return true;
+                    }
+                }
+                if let Some((_, _, ref anchor_art_name, ref anchor_alb_name, ref a_dz, ref a_ytm)) =
+                    anchor
+                {
+                    let got_dz = tmp.deezer_artist_id();
+                    let got_ytm = tmp.ytm_artist_id();
+                    if let (Some(w), Some(ref g)) = (a_dz.as_deref(), &got_dz) {
+                        if w != g.as_str() {
+                            return true;
+                        }
+                    }
+                    if let (Some(w), Some(ref g)) = (a_ytm.as_deref(), &got_ytm) {
+                        if w != g.as_str() {
+                            return true;
+                        }
+                    }
+                    let same_ext_artist = (a_dz.is_some() && a_dz == &got_dz)
+                        || (a_ytm.is_some() && a_ytm == &got_ytm)
+                        || (dz_album_id.is_some() && tmp.deezer_album_id() == dz_album_id);
+                    if !same_ext_artist
+                        && !anchor_art_name.is_empty()
+                        && !allow_case_insensitive_artist_merge(anchor_art_name)
+                    {
+                        let pa = primary_artist(&tmp.artist);
+                        let cand_art = if pa.is_empty() {
+                            tmp.artist.trim()
+                        } else {
+                            pa.as_str()
+                        };
+                        if cand_art != anchor_art_name.as_str() {
+                            return true;
+                        }
+                        let cand_alb = if tmp.album.trim().is_empty() {
+                            tmp.title.trim()
+                        } else {
+                            tmp.album.trim()
+                        };
+                        if !anchor_alb_name.is_empty()
+                            && !allow_case_insensitive_artist_merge(anchor_alb_name)
+                            && crate::models::strip_release_tags(cand_alb).trim()
+                                != crate::models::strip_release_tags(anchor_alb_name).trim()
+                        {
+                            return true;
+                        }
+                    }
+                }
+                false
+            };
 
             {
                 let mut stmt = conn.prepare(
@@ -2823,17 +2970,33 @@ impl Store {
                         meta: r.get(4)?,
                         ..Default::default()
                     };
+                    if track_conflicts_anchor(&tmp, matched_anchor.as_ref()) {
+                        row_idx += 1;
+                        continue;
+                    }
                     let direct = tmp.matches_album_id(album_id)
                         || (dz_album_id.is_some() && tmp.deezer_album_id() == dz_album_id);
                     if direct {
-                        if matched_artist_album.is_none() {
+                        if matched_anchor.is_none() {
                             let alb_name = if tmp.album.trim().is_empty() {
-                                &tmp.title
+                                tmp.title.trim()
                             } else {
-                                &tmp.album
+                                tmp.album.trim()
                             };
-                            matched_artist_album =
-                                Some((resolver.resolve_track(&tmp), slug(alb_name)));
+                            let pa = primary_artist(&tmp.artist);
+                            let art_name = if pa.is_empty() {
+                                tmp.artist.trim().to_string()
+                            } else {
+                                pa
+                            };
+                            matched_anchor = Some((
+                                resolver.resolve_track(&tmp),
+                                slug(alb_name),
+                                art_name,
+                                alb_name.to_string(),
+                                tmp.deezer_artist_id(),
+                                tmp.ytm_artist_id(),
+                            ));
                             first_direct_idx = Some(row_idx);
                         }
                         if seen.insert(tmp.id.clone()) {
@@ -2859,7 +3022,7 @@ impl Store {
                             }
                         }
                         if !matched {
-                            if let Some((ref want_art, ref want_alb)) = matched_artist_album {
+                            if let Some((ref want_art, ref want_alb, _, _, _, _)) = matched_anchor {
                                 if !want_alb.is_empty()
                                     && &alb_slug == want_alb
                                     && &res_art == want_art
@@ -2871,7 +3034,7 @@ impl Store {
                         cached_res_art = Some(res_art);
                     }
                     if !matched && cached_res_art.is_none() {
-                        if let Some((ref want_art, ref want_alb)) = matched_artist_album {
+                        if let Some((ref want_art, ref want_alb, _, _, _, _)) = matched_anchor {
                             if !want_alb.is_empty() && slug(alb_name) == *want_alb {
                                 if &resolver.resolve_track(&tmp) == want_art {
                                     matched = true;
@@ -2888,8 +3051,8 @@ impl Store {
 
             // If the first direct match occurred after row 0, scan the prefix
             // rows to catch any sibling tracks sharing (resolved_artist, album_slug).
-            if let (Some((ref want_art, ref want_alb)), Some(prefix_len)) =
-                (&matched_artist_album, first_direct_idx)
+            if let (Some((ref want_art, ref want_alb, _, _, _, _)), Some(prefix_len)) =
+                (&matched_anchor, first_direct_idx)
             {
                 if prefix_len > 0 && !want_alb.is_empty() {
                     let mut stmt = conn.prepare(
@@ -2909,6 +3072,9 @@ impl Store {
                             meta: r.get(4)?,
                             ..Default::default()
                         };
+                        if track_conflicts_anchor(&tmp, matched_anchor.as_ref()) {
+                            continue;
+                        }
                         let alb_name = if tmp.album.trim().is_empty() {
                             &tmp.title
                         } else {
@@ -3701,6 +3867,7 @@ impl Store {
         }
 
         let mut song_meta: HashMap<String, (String, i32, String, Option<String>)> = HashMap::new();
+        let mut artist_dz_by_exact: HashMap<String, Option<String>> = HashMap::new();
         let mut artist_dz_by_slug: HashMap<String, Option<String>> = HashMap::new();
         if !needed_song_keys.is_empty()
             || !needed_artist_slugs.is_empty()
@@ -3720,9 +3887,13 @@ impl Store {
                         let meta: String = r.get(6).unwrap_or_default();
 
                         let pa = primary_artist(&artist);
-                        let art_key = if pa.is_empty() { artist.trim() } else { pa.as_str() };
+                        let art_key: String = if pa.is_empty() {
+                            artist.trim().to_string()
+                        } else {
+                            pa
+                        };
                         let art_slug = if !needed_artist_slugs.is_empty() {
-                            let sl = slug(art_key);
+                            let sl = slug(&art_key);
                             if needed_artist_slugs.contains(&sl) {
                                 Some(sl)
                             } else {
@@ -3772,14 +3943,26 @@ impl Store {
                             None
                         };
                         if let (Some(sl), Some(ref dz)) = (art_slug, &dz_aid) {
-                            artist_dz_by_slug
-                                .entry(sl)
-                                .and_modify(|cur| {
-                                    if cur.as_deref() != Some(dz.as_str()) {
-                                        *cur = None;
-                                    }
-                                })
-                                .or_insert_with(|| Some(dz.clone()));
+                            if !art_key.is_empty() {
+                                artist_dz_by_exact
+                                    .entry(art_key.clone())
+                                    .and_modify(|cur| {
+                                        if cur.as_deref() != Some(dz.as_str()) {
+                                            *cur = None;
+                                        }
+                                    })
+                                    .or_insert_with(|| Some(dz.clone()));
+                            }
+                            if allow_case_insensitive_artist_merge(&art_key) {
+                                artist_dz_by_slug
+                                    .entry(sl)
+                                    .and_modify(|cur| {
+                                        if cur.as_deref() != Some(dz.as_str()) {
+                                            *cur = None;
+                                        }
+                                    })
+                                    .or_insert_with(|| Some(dz.clone()));
+                            }
                         }
                         if let Some(alb_sl) = alb_slug {
                             album_by_slug
@@ -3841,9 +4024,14 @@ impl Store {
             }
             if t.deezer_artist_id().is_none() {
                 let pa = primary_artist(&t.artist);
-                let sl = slug(if pa.is_empty() { t.artist.trim() } else { pa.as_str() });
-                if let Some(Some(dz)) = artist_dz_by_slug.get(&sl) {
+                let art_key = if pa.is_empty() { t.artist.trim() } else { pa.as_str() };
+                if let Some(Some(dz)) = artist_dz_by_exact.get(art_key) {
                     t.set_deezer_artist_id(dz);
+                } else if allow_case_insensitive_artist_merge(art_key) {
+                    let sl = slug(art_key);
+                    if let Some(Some(dz)) = artist_dz_by_slug.get(&sl) {
+                        t.set_deezer_artist_id(dz);
+                    }
                 }
             }
             if t.genre.trim().is_empty() || t.year <= 0 {
@@ -7782,6 +7970,129 @@ fn migrate_artist_disambiguation_v3(conn: &mut Connection) -> AppResult<()> {
     Ok(())
 }
 
+/// Re-runs the generic short-name `deezer_artist_id` scrub once after tightening
+/// Deezer album enrichment and `enrich_events_with_tracks`, so any tracks that
+/// were re-linked to a differently-cased short-name homonym before this fix are
+/// cleaned automatically on startup.
+fn migrate_artist_disambiguation_v4(conn: &mut Connection) -> AppResult<()> {
+    let done: Option<String> = conn
+        .query_row(
+            "SELECT value FROM kv WHERE key = 'artist_disambig_v4'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if done.is_some() {
+        return Ok(());
+    }
+
+    let dz_names: HashMap<String, String> = {
+        let mut map = HashMap::new();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, deezer_id FROM artists_meta WHERE name <> ''",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows.flatten() {
+            let (id, name, dz_col) = row;
+            let dz_id = id
+                .strip_prefix("ar:dz:")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    let c = dz_col.trim();
+                    (!c.is_empty() && c != "0").then_some(c)
+                });
+            if let Some(dz_id) = dz_id {
+                let pa = primary_artist(&name);
+                let clean = if pa.is_empty() { name.trim().to_string() } else { pa };
+                if !clean.is_empty() {
+                    map.insert(dz_id.to_string(), clean);
+                }
+            }
+        }
+        map
+    };
+
+    let candidates: Vec<(String, String, String)> = {
+        let mut stmt = conn.prepare(
+            "SELECT id, artist, meta FROM tracks
+             WHERE source <> 'deezer' AND id NOT LIKE 'dz:%' AND meta LIKE '%deezer_artist_id%'",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        rows.flatten().collect()
+    };
+
+    let mut updates: Vec<(String, String)> = Vec::new();
+    for (tid, artist, meta_raw) in candidates {
+        let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&meta_raw) else {
+            continue;
+        };
+        let Some(obj) = val.as_object_mut() else {
+            continue;
+        };
+        let dz_id = obj.get("deezer_artist_id").and_then(|v| {
+            v.as_i64()
+                .filter(|n| *n > 0)
+                .map(|n| n.to_string())
+                .or_else(|| {
+                    v.as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && *s != "0")
+                        .map(str::to_string)
+                })
+        });
+        let Some(dz_id) = dz_id else {
+            continue;
+        };
+        let Some(dz_name) = dz_names.get(&dz_id) else {
+            continue;
+        };
+        let pa = primary_artist(&artist);
+        let track_artist = if pa.is_empty() { artist.trim() } else { pa.as_str() };
+        if track_artist.is_empty() || allow_case_insensitive_artist_merge(track_artist) {
+            continue;
+        }
+        if track_artist != dz_name.as_str() && slug(track_artist) == slug(dz_name) {
+            obj.remove("deezer_artist_id");
+            if let Ok(cleaned) = serde_json::to_string(&val) {
+                updates.push((tid, cleaned));
+            }
+        }
+    }
+
+    let tx = conn.transaction()?;
+    for (tid, new_meta) in &updates {
+        tx.execute(
+            "UPDATE tracks SET meta = ?1 WHERE id = ?2",
+            params![new_meta, tid],
+        )?;
+    }
+    tx.execute(
+        "INSERT OR REPLACE INTO kv(key, value) VALUES ('artist_disambig_v4', '1')",
+        [],
+    )?;
+    tx.commit()?;
+    if !updates.is_empty() {
+        tracing::info!(
+            cleaned_tracks = updates.len(),
+            "v4: scrubbed re-linked mismatched short-name deezer_artist_id links"
+        );
+    }
+    Ok(())
+}
+
 /// Retention score for hot (local disk) audio cache entries.
 /// Higher score = more valuable to keep; lowest scores are evicted first.
 /// Combines exponential recency decay (3-day half-life), logarithmic hit
@@ -9741,5 +10052,40 @@ mod tests {
         // Delete removes the mix.
         assert!(store.delete_instant_mix(&created.id, user.id).unwrap());
         assert!(store.get_instant_mix(&created.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn album_tracks_isolates_short_homonym_artists_and_conflicting_album_ids() {
+        let store = Store::open_memory().unwrap();
+
+        let mut a1 = sample_track("ytm:a1", "Alpha", "KAI", "KAI");
+        a1.source = "ytm".into();
+        a1.meta = r#"{"ytm_artist_id":"UC_KAI_1"}"#.into();
+
+        let mut a2 = sample_track("ytm:a2", "Beta", "KAI", "KAI");
+        a2.source = "ytm".into();
+        a2.meta = r#"{"ytm_artist_id":"UC_KAI_1"}"#.into();
+
+        // Differently-cased homonym artist with same slugged album name.
+        let mut b1 = sample_track("dz:b1", "Stray One", "Kai", "Kai");
+        b1.source = "deezer".into();
+        b1.meta = r#"{"deezer_artist_id":777001,"deezer_album_id":888001}"#.into();
+
+        // Same uppercase artist tag, but different YTM artist ID.
+        let mut b2 = sample_track("ytm:b2", "Stray Two", "KAI", "Kai");
+        b2.source = "ytm".into();
+        b2.meta = r#"{"ytm_artist_id":"UC_KAI_OTHER"}"#.into();
+
+        // ID-less local/slsk track from the differently-cased homonym.
+        let mut b3 = sample_track("slsk:b3", "Stray Three", "Kai", "Kai");
+        b3.source = "soulseek".into();
+
+        store.upsert_tracks(&[a1.clone(), a2, b1, b2, b3]).unwrap();
+
+        let kai_tracks = store.album_tracks(&a1.album_id()).unwrap();
+        let ids: Vec<&str> = kai_tracks.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids.len(), 2, "only UC_KAI_1 tracks should belong to album: {:?}", ids);
+        assert!(ids.contains(&"ytm:a1"));
+        assert!(ids.contains(&"ytm:a2"));
     }
 }

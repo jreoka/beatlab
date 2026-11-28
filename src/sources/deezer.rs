@@ -912,14 +912,34 @@ impl DeezerSource {
                 if !needs_genre && !needs_year {
                     continue;
                 }
-                let art_slug = slug(&crate::models::primary_artist(&t.artist));
+                let pa = crate::models::primary_artist(&t.artist);
+                let pa_trimmed = if pa.is_empty() { t.artist.trim() } else { pa.as_str() };
+                let art_slug = slug(pa_trimmed);
                 let Some(albs) = by_artist.get(&art_slug) else {
                     continue;
                 };
+                let allow_ci = crate::models::allow_case_insensitive_artist_merge(pa_trimmed);
                 let matching: Vec<&AlbumSummary> = albs
                     .iter()
-                    .filter(|a| slug(&crate::models::primary_artist(&a.artist)) == art_slug)
+                    .filter(|a| {
+                        let cand_pa = crate::models::primary_artist(&a.artist);
+                        let cand_trimmed = if cand_pa.is_empty() {
+                            a.artist.trim()
+                        } else {
+                            cand_pa.as_str()
+                        };
+                        if allow_ci {
+                            slug(cand_trimmed) == art_slug
+                        } else {
+                            cand_trimmed == pa_trimmed
+                        }
+                    })
                     .collect();
+                if matching.is_empty() && !allow_ci {
+                    // Never fall back to a differently-cased homonym artist's albums
+                    // (e.g. "ASU" <- "Asu") for genre, year, or deezer_artist_id.
+                    continue;
+                }
                 let pool: Vec<&AlbumSummary> = if matching.is_empty() {
                     albs.iter().collect()
                 } else {
@@ -927,7 +947,15 @@ impl DeezerSource {
                 };
                 let want_alb_slug = slug(&t.album);
                 let exact_alb = (!want_alb_slug.is_empty())
-                    .then(|| pool.iter().copied().find(|a| slug(&a.name) == want_alb_slug))
+                    .then(|| {
+                        pool.iter().copied().find(|a| {
+                            slug(&a.name) == want_alb_slug
+                                && (allow_ci
+                                    || crate::models::allow_case_insensitive_artist_merge(&t.album)
+                                    || crate::models::strip_release_tags(&a.name).trim()
+                                        == crate::models::strip_release_tags(&t.album).trim())
+                        })
+                    })
                     .flatten();
                 if let Some(alb) = exact_alb {
                     if needs_genre && !alb.genre.trim().is_empty() {
@@ -958,12 +986,33 @@ impl DeezerSource {
                     }
                 }
                 if t.deezer_artist_id().is_none() {
-                    if let Some(dz_aid) = pool
-                        .iter()
-                        .filter(|a| slug(&crate::models::primary_artist(&a.artist)) == art_slug)
-                        .find_map(|a| a.artist_id.strip_prefix("ar:dz:"))
-                    {
-                        t.set_deezer_artist_id(dz_aid);
+                    // Only stamp deezer_artist_id when all matching albums agree on a
+                    // single unambiguous Deezer artist ID (and for short names, require
+                    // an exact album match as well so homonyms never cross-link).
+                    if allow_ci || exact_alb.is_some() {
+                        let distinct_dz_aids: HashSet<&str> = pool
+                            .iter()
+                            .filter(|a| {
+                                let cand_pa = crate::models::primary_artist(&a.artist);
+                                let cand_trimmed = if cand_pa.is_empty() {
+                                    a.artist.trim()
+                                } else {
+                                    cand_pa.as_str()
+                                };
+                                if allow_ci {
+                                    slug(cand_trimmed) == art_slug
+                                } else {
+                                    cand_trimmed == pa_trimmed
+                                }
+                            })
+                            .filter_map(|a| a.artist_id.strip_prefix("ar:dz:"))
+                            .filter(|s| !s.is_empty() && *s != "0")
+                            .collect();
+                        if distinct_dz_aids.len() == 1 {
+                            if let Some(&dz_aid) = distinct_dz_aids.iter().next() {
+                                t.set_deezer_artist_id(dz_aid);
+                            }
+                        }
                     }
                 }
             }
