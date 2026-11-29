@@ -5730,29 +5730,87 @@ impl TasteEngine {
         // would only show a handful of songs until the user happened to search
         // for the rest (which is how they entered the local catalog). Walk the
         // artist's albums and collect their tracks so the full discography is
-        // present on the first visit. Results are persisted below, making
-        // subsequent loads instant.
+        // present on the first visit.
+        //
+        // Albums already walked are read back from SQLite instead of being
+        // fetched again, and the remaining fetches get a time budget: each task
+        // persists its own result, so anything that misses the budget still
+        // lands in the store for the next visit without holding up this one.
         let album_ids = artist_album_ids(&dz_albums, 60);
         if !album_ids.is_empty() {
-            let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
-            let mut tasks = Vec::with_capacity(album_ids.len());
-            for id in album_ids {
-                let dz = self.sources.deezer.clone();
-                let sem = sem.clone();
-                tasks.push(tokio::spawn(async move {
-                    let _permit = sem.acquire().await.ok()?;
-                    let (_album, tracks) = dz.fetch_album(&id).await?;
-                    Some(tracks)
-                }));
+            // Only Deezer's own copies, matching what a fresh fetch would merge.
+            let stored: Vec<Track> = self
+                .store
+                .tracks_by_deezer_album_ids(&album_ids)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|t| t.source == "deezer")
+                .collect();
+            let mut stored_count: HashMap<String, usize> = HashMap::new();
+            for t in &stored {
+                if let Some(id) = t.deezer_album_id() {
+                    *stored_count.entry(id).or_insert(0) += 1;
+                }
             }
-            let mut album_tracks = Vec::new();
-            for task in tasks {
-                if let Ok(Some(tracks)) = task.await {
-                    album_tracks.extend(tracks);
+            let expected: HashMap<&str, usize> = dz_albums
+                .iter()
+                .map(|a| (a.deezer_id.trim(), a.song_count))
+                .collect();
+            let now = Utc::now().timestamp();
+            let to_fetch: Vec<String> = album_ids
+                .into_iter()
+                .filter(|id| {
+                    let have = stored_count.get(id).copied().unwrap_or(0);
+                    if have == 0 {
+                        return true;
+                    }
+                    let want = expected.get(id.as_str()).copied().unwrap_or(0);
+                    if want > 0 && have >= want {
+                        return false;
+                    }
+                    !album_walk_is_fresh(&self.store, id, now)
+                })
+                .collect();
+            let mut album_tracks = stored;
+            if !to_fetch.is_empty() {
+                let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<Track>>();
+                let pending = to_fetch.len();
+                for id in to_fetch {
+                    let dz = self.sources.deezer.clone();
+                    let store = self.store.clone();
+                    let sem = sem.clone();
+                    let tx = tx.clone();
+                    tokio::spawn(async move {
+                        let Ok(_permit) = sem.acquire().await else {
+                            return;
+                        };
+                        let Some((_album, tracks)) = dz.fetch_album(&id).await else {
+                            return;
+                        };
+                        if tracks.is_empty() {
+                            return;
+                        }
+                        let _ = store.upsert_tracks(&tracks);
+                        mark_album_walked(&store, &id);
+                        let _ = tx.send(tracks);
+                    });
+                }
+                drop(tx);
+                let deadline = tokio::time::Instant::now() + ARTIST_ALBUM_WALK_BUDGET;
+                let mut received = 0;
+                while received < pending {
+                    match tokio::time::timeout_at(deadline, rx.recv()).await {
+                        Ok(Some(tracks)) => {
+                            received += 1;
+                            album_tracks.extend(tracks);
+                        }
+                        // All senders finished (some fetches failed), or out of time.
+                        Ok(None) | Err(_) => break,
+                    }
                 }
             }
             if !album_tracks.is_empty() {
-                let _ = self.store.upsert_tracks(&album_tracks);
                 merged_tracks = merge_tracks_dedup(merged_tracks, album_tracks);
             }
         }
@@ -5882,8 +5940,8 @@ impl TasteEngine {
         let anchor_slug = slug(&primary_artist(&anchor.name));
         let mut pool: Vec<Track> = Vec::new();
 
-        for rel in related_artists.iter().take(6) {
-            let local_rel = self.store.artist_tracks(&rel.id).unwrap_or_default();
+        let rel_ids: Vec<&str> = related_artists.iter().take(6).map(|r| r.id.as_str()).collect();
+        for local_rel in self.store.artist_tracks_many(&rel_ids).unwrap_or_default() {
             pool.extend(local_rel.into_iter().take(4));
         }
 
@@ -12936,6 +12994,32 @@ fn parse_rank_bonus(meta: &str) -> f64 {
 
 /// Deezer album IDs worth fetching full track lists for, deduplicated and
 /// bounded so a large discography cannot spawn unbounded requests.
+/// How long an artist page waits on Deezer album fetches before answering with
+/// what it has; fetches still running finish and persist in the background.
+const ARTIST_ALBUM_WALK_BUDGET: std::time::Duration = std::time::Duration::from_millis(2500);
+
+/// Walked albums are re-fetched after this long, to pick up catalogue changes.
+const ALBUM_WALK_TTL_SECS: i64 = 14 * 24 * 60 * 60;
+
+fn album_walk_key(deezer_album_id: &str) -> String {
+    format!("dz:album_walk:{}", deezer_album_id.trim())
+}
+
+/// Records that every track of a Deezer album has been stored.
+fn mark_album_walked(store: &Store, deezer_album_id: &str) {
+    store.kv_set(
+        &album_walk_key(deezer_album_id),
+        &Utc::now().timestamp().to_string(),
+    );
+}
+
+fn album_walk_is_fresh(store: &Store, deezer_album_id: &str, now: i64) -> bool {
+    store
+        .kv_get(&album_walk_key(deezer_album_id))
+        .and_then(|v| v.parse::<i64>().ok())
+        .is_some_and(|at| now - at < ALBUM_WALK_TTL_SECS)
+}
+
 fn artist_album_ids(albums: &[AlbumSummary], limit: usize) -> Vec<String> {
     let mut seen = HashSet::new();
     albums
@@ -16784,6 +16868,17 @@ mod tests {
         ];
         assert_eq!(artist_album_ids(&albums, 2), vec!["10", "22"]);
         assert_eq!(artist_album_ids(&albums, 10), vec!["10", "22", "33"]);
+    }
+
+    #[test]
+    fn album_walk_marker_expires() {
+        let store = Store::open_memory().unwrap();
+        let now = Utc::now().timestamp();
+        assert!(!album_walk_is_fresh(&store, "42", now));
+        mark_album_walked(&store, " 42 ");
+        assert!(album_walk_is_fresh(&store, "42", now));
+        assert!(!album_walk_is_fresh(&store, "42", now + ALBUM_WALK_TTL_SECS + 1));
+        assert!(!album_walk_is_fresh(&store, "43", now));
     }
 
     #[tokio::test]
