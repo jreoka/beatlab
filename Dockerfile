@@ -41,7 +41,8 @@ EXPOSE 4533
 
 ENV BEATLAB_ADDR="0.0.0.0:4533"
 ENV BEATLAB_CACHE_GB="10"
-ENV BEATLAB_ORIGIN="https://music.dill.moe"
+ENV URL="https://beatlab.dill.moe"
+ENV BEATLAB_ORIGIN="https://beatlab.dill.moe"
 ENV ADMIN_USERNAME="cross"
 ENV BEATLAB_S3_BUCKET="beatlab"
 ENV BEATLAB_S3_REGION="auto"
