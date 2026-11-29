@@ -6018,8 +6018,10 @@ impl TasteEngine {
         extra
     }
 
-
     /// Collects related tracks for an artist page from related artists' catalogs and track radio.
+    /// Only used by tests; production prefetches `artist_related_pool` so it can run
+    /// concurrently with the rest of the artist page build.
+    #[cfg(test)]
     pub async fn artist_related_tracks(
         &self,
         anchor: &ArtistSummary,
