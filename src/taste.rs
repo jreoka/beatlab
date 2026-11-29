@@ -868,7 +868,7 @@ impl ExpandedSeedBatch {
         if t.id != seed_id {
             self.track_links.push((t.id.clone(), track_w));
         }
-        let ak = slug(&primary_artist(&t.artist));
+        let ak = crate::models::artist_taste_key(&t.artist);
         if !ak.is_empty() {
             self.artist_links.push((ak, artist_w));
         }
@@ -1747,7 +1747,7 @@ impl TasteEngine {
                     && !crate::store::is_junk_featured_artist_name(&a.name)
             })
             .filter_map(|a| {
-                let ak = slug(&primary_artist(&a.name));
+                let ak = crate::models::artist_taste_key(&a.name);
                 if ak.is_empty() {
                     return None;
                 }
@@ -4630,7 +4630,7 @@ impl TasteEngine {
 
         let mut seed_by_artist: HashMap<String, (f64, Track)> = HashMap::new();
         let mut add_seed = |t: Track, bonus: f64| {
-            let ak = slug(&primary_artist(&t.artist));
+            let ak = crate::models::artist_taste_key(&t.artist);
             if ak.is_empty() || ak == "unknown-artist" {
                 return;
             }
@@ -4715,7 +4715,7 @@ impl TasteEngine {
                 {
                     continue;
                 }
-                unexpanded_followed.push((ak.clone(), ak.replace('-', " ")));
+                unexpanded_followed.push((ak.clone(), crate::models::artist_taste_key_name(&ak)));
                 added_neural += 1;
             }
         }
@@ -4830,15 +4830,7 @@ impl TasteEngine {
         let (ytm_radio, dz_artists) = tokio::join!(ytm_fut, dz_search_fut);
 
         let resolved_dz_artist_id = seed_dz_artist_id.or_else(|| {
-            let exact = dz_artists.iter().find(|a| a.name == pa);
-            let matched_dz = if !is_ytm {
-                exact
-                    .or_else(|| dz_artists.iter().find(|a| slug(&a.name) == pa_slug))
-                    .or_else(|| dz_artists.first())
-            } else {
-                exact.or_else(|| dz_artists.iter().find(|a| slug(&a.name) == pa_slug))
-            };
-            matched_dz
+            crate::models::pick_deezer_artist_by_name(&dz_artists, &pa, !is_ytm)
                 .map(|a| a.deezer_id.clone())
                 .filter(|id| !id.is_empty())
         });
@@ -4866,9 +4858,10 @@ impl TasteEngine {
                         .take(2)
                         .cloned()
                         .collect();
+                    let seed_key = crate::models::artist_taste_key(&pa);
                     for rel in related {
-                        let rs = slug(&rel.name);
-                        if !rs.is_empty() && rs != pa_slug {
+                        let rs = crate::models::artist_taste_key(&rel.name);
+                        if !rs.is_empty() && rs != seed_key {
                             out.artist_links.push((rs, 1.45));
                         }
                         out.artist_metas.push(rel);
@@ -4931,12 +4924,9 @@ impl TasteEngine {
         if clean.is_empty() {
             return out;
         }
-        let target_slug = slug(clean);
+        let target_key = crate::models::artist_taste_key(clean);
         let found = self.sources.deezer.search_artists(clean, 3).await;
-        let matched = found
-            .iter()
-            .find(|a| slug(&a.name) == target_slug)
-            .or_else(|| found.first());
+        let matched = crate::models::pick_deezer_artist_by_name(&found, clean, true);
         if let Some(art) = matched {
             if !art.deezer_id.is_empty() {
                 let (artist_res, radio_res) = tokio::join!(
@@ -4948,8 +4938,8 @@ impl TasteEngine {
                         out.push_track(t, "", 1.5, 1.25);
                     }
                     for rel in related {
-                        let rs = slug(&rel.name);
-                        if !rs.is_empty() && rs != target_slug {
+                        let rs = crate::models::artist_taste_key(&rel.name);
+                        if !rs.is_empty() && rs != target_key {
                             out.artist_links.push((rs, 1.45));
                         }
                         out.artist_metas.push(rel);
@@ -6099,7 +6089,6 @@ impl TasteEngine {
         seen_keys.insert(seed.song_key());
 
         let pa = primary_artist(&seed.artist);
-        let pa_slug = slug(&pa);
         let is_ytm_seed = seed.source == "ytm" || seed.id.starts_with("ytm:");
         let target_fetch = (count * 2).max(24);
 
@@ -6117,15 +6106,7 @@ impl TasteEngine {
                 Some(id) => Some(id),
                 None => {
                     let artists = self.sources.deezer.search_artists(&pa, 5).await;
-                    let exact = artists.iter().find(|a| a.name == pa);
-                    let matched = if !is_ytm_seed {
-                        exact
-                            .or_else(|| artists.iter().find(|a| slug(&a.name) == pa_slug))
-                            .or_else(|| artists.first())
-                    } else {
-                        exact.or_else(|| artists.iter().find(|a| slug(&a.name) == pa_slug))
-                    };
-                    matched
+                    crate::models::pick_deezer_artist_by_name(&artists, &pa, !is_ytm_seed)
                         .map(|a| a.deezer_id.clone())
                         .filter(|id| !id.is_empty())
                 }
@@ -6186,7 +6167,7 @@ impl TasteEngine {
     ) {
         let seed_moods: HashSet<Mood> = seed.mood_list().into_iter().collect();
         let seed_genres: HashSet<String> = split_genres(&seed.genre).into_iter().collect();
-        let pa_slug = slug(&primary_artist(&seed.artist));
+        let seed_key = crate::models::artist_taste_key(&seed.artist);
         let require_affinity = !out.is_empty();
         let all = self.store.all_tracks(500, 0).unwrap_or_default();
 
@@ -6195,7 +6176,10 @@ impl TasteEngine {
             .filter(|t| !seen_keys.contains(&t.song_key()))
             .filter_map(|t| {
                 let mut aff = 0i32;
-                let same_artist = !pa_slug.is_empty() && slug(&primary_artist(&t.artist)) == pa_slug;
+                let same_artist = !seed_key.is_empty()
+                    && seed_key != "unknown"
+                    && crate::models::artist_taste_key(&t.artist) == seed_key
+                    && !crate::models::tracks_conflict_artist(seed, &t);
                 if same_artist {
                     aff += 45;
                 }
@@ -9511,7 +9495,7 @@ fn collab_artist_slugs(artist: &str) -> Vec<String> {
             vec![chunk]
         };
         for p in parts {
-            let s = slug(&primary_artist(p));
+            let s = crate::models::artist_taste_key(p);
             if s.len() >= 2 && !slugs.contains(&s) {
                 slugs.push(s);
             }
@@ -9527,7 +9511,7 @@ fn collab_artist_slugs(artist: &str) -> Vec<String> {
 fn apply_track_affinity_delta(prof: &mut TasteProfile, t: &Track, w: f64, playlist_layer: bool) {
     let artist_id = t.artist_id();
     let has_ext_id = artist_id.starts_with("ar:dz:") || artist_id.starts_with("ar:ytm:");
-    let a_key = slug(&primary_artist(&t.artist));
+    let a_key = crate::models::artist_taste_key(&t.artist);
     let collab_slugs = collab_artist_slugs(&t.artist);
     if playlist_layer {
         if has_ext_id {
@@ -9593,7 +9577,7 @@ fn apply_track_affinity_delta(prof: &mut TasteProfile, t: &Track, w: f64, playli
 fn build_track_affinities(t: &Track, prof: &TasteProfile) -> TrackAffinities {
     let artist_id = t.artist_id();
     let has_ext_id = artist_id.starts_with("ar:dz:") || artist_id.starts_with("ar:ytm:");
-    let artist_slug = slug(&primary_artist(&t.artist));
+    let artist_slug = crate::models::artist_taste_key(&t.artist);
     let ext_provider_conflict = |ext_id: &str, slug_key: &str| -> bool {
         let Some(known) = prof.artist_slug_ext_ids.get(slug_key) else {
             return false;
@@ -11381,7 +11365,7 @@ fn compute_taste_alignment(
     prof: &TasteProfile,
     fctx: &TrackAffinities,
 ) -> TasteAlignment {
-    let artist_slug = slug(&primary_artist(&t.artist));
+    let artist_slug = crate::models::artist_taste_key(&t.artist);
     let (rel_a, rel_t) = if fctx.artist_affinity < -0.2 {
         (0.0, 0.0)
     } else {
@@ -14801,6 +14785,74 @@ mod tests {
             "Korean LISA track leaked into Japanese LiSA mix: {:?}",
             mix_ids
         );
+    }
+
+    #[test]
+    fn homonym_asu_jp_listening_never_boosts_spanish_asu_in_quick_picks_or_mixes() {
+        // Japanese "ASU" played via YouTube Music (no Deezer artist ID) while a Spanish
+        // "Asu" Deezer track is in the catalog: no ext-ID conflict exists, so only
+        // case-aware artist keys keep them apart.
+        let jp = Track {
+            id: "ytm:asu_jp".into(),
+            source: "ytm".into(),
+            title: "Hikari".into(),
+            artist: "ASU".into(),
+            album: "Hikari".into(),
+            meta: r#"{"ytm_artist_id":"UC_ASU_JP"}"#.into(),
+            ..Default::default()
+        };
+        let es = Track {
+            id: "dz:asu_es".into(),
+            source: "deezer".into(),
+            title: "Corazon".into(),
+            artist: "Asu".into(),
+            album: "Corazon".into(),
+            meta: r#"{"deezer_artist_id":555}"#.into(),
+            ..Default::default()
+        };
+        let jp_other = Track {
+            id: "dz:asu_jp2".into(),
+            source: "deezer".into(),
+            title: "Yoru".into(),
+            artist: "ASU".into(),
+            album: "Yoru".into(),
+            meta: r#"{"deezer_artist_id":777}"#.into(),
+            ..Default::default()
+        };
+        let mut prof = TasteProfile::default();
+        apply_track_affinity_delta(&mut prof, &jp, 2.0, false);
+        assert_eq!(build_track_affinities(&es, &prof).artist_affinity, 0.0);
+        assert!(build_track_affinities(&jp_other, &prof).artist_affinity > 0.0);
+
+        // Related-artist links keyed by the JP artist must not boost the Spanish one.
+        prof.related_artist_affinity
+            .insert(crate::models::artist_taste_key("ASU"), 1.5);
+        let es_fctx = build_track_affinities(&es, &prof);
+        assert_eq!(compute_taste_alignment(&es, &prof, &es_fctx).rel_a, 0.0);
+
+        // Distinctive names still merge across casing.
+        assert_eq!(
+            crate::models::artist_taste_key("BLUE ENCOUNT"),
+            crate::models::artist_taste_key("Blue Encount")
+        );
+        assert_ne!(
+            crate::models::artist_taste_key("ASU"),
+            crate::models::artist_taste_key("Asu")
+        );
+        assert_eq!(
+            crate::models::artist_taste_key_name(&crate::models::artist_taste_key("ASU")),
+            "ASU"
+        );
+
+        // Deezer artist resolution by name never picks a differently-cased short homonym.
+        let cands = vec![ArtistSummary {
+            id: "ar:dz:555".into(),
+            name: "Asu".into(),
+            deezer_id: "555".into(),
+            ..Default::default()
+        }];
+        assert!(crate::models::pick_deezer_artist_by_name(&cands, "ASU", true).is_none());
+        assert!(crate::models::pick_deezer_artist_by_name(&cands, "Asu", true).is_some());
     }
 
     #[tokio::test]
