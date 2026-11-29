@@ -4792,14 +4792,7 @@ async fn expand_entity_mix_context(
             Some(id) if !id.is_empty() => Some(id),
             _ => {
                 let found = dz.search_artists(&artist_name, 4).await;
-                found
-                    .iter()
-                    .find(|a| a.name == artist_name)
-                    .or_else(|| {
-                        found
-                            .iter()
-                            .find(|a| crate::models::slug(&a.name) == artist_slug)
-                    })
+                crate::models::pick_deezer_artist_by_name(&found, &artist_name, false)
                     .map(|a| a.deezer_id.clone())
                     .filter(|id| !id.is_empty())
             }

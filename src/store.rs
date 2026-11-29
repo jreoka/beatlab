@@ -715,6 +715,7 @@ impl Store {
         migrate_artist_disambiguation_v2(&mut conn)?;
         migrate_artist_disambiguation_v3(&mut conn)?;
         migrate_artist_disambiguation_v4(&mut conn)?;
+        migrate_homonym_taste_links_v1(&mut conn)?;
         migrate_artist_disambiguation_v5(&mut conn)?;
 
         Ok(())
@@ -8069,6 +8070,56 @@ fn migrate_artist_disambiguation_v3(conn: &mut Connection) -> AppResult<()> {
 /// Deezer album enrichment and `enrich_events_with_tracks`, so any tracks that
 /// were re-linked to a differently-cased short-name homonym before this fix are
 /// cleaned automatically on startup.
+/// Taste expansion used to resolve short artist names to Deezer case-insensitively, so a
+/// listener of Japanese "ASU" got Spanish "Asu"'s top tracks, radio, and related artists
+/// stored as taste links. Those links carry no seed provenance, so drop the expansion
+/// graph once (it is rebuilt with exact-case matching on the next refresh) and mark
+/// affected listeners' taste dirty so Quick Picks and mixes are recomputed.
+fn migrate_homonym_taste_links_v1(conn: &mut Connection) -> AppResult<()> {
+    let done: Option<String> = conn
+        .query_row(
+            "SELECT value FROM kv WHERE key = 'homonym_taste_links_v1'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if done.is_some() {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+    let users: Vec<i64> = {
+        let mut stmt = tx.prepare(
+            "SELECT DISTINCT user_id FROM user_taste_links
+             WHERE kind IN ('related_track', 'related_artist', 'neural_artist')",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
+        rows.flatten().collect()
+    };
+    tx.execute(
+        "DELETE FROM user_taste_links
+         WHERE kind IN ('related_track', 'related_artist', 'neural_artist')",
+        [],
+    )?;
+    tx.execute(
+        "DELETE FROM kv WHERE key LIKE 'taste:expanded_artists:%'",
+        [],
+    )?;
+    for uid in users {
+        tx.execute(
+            "INSERT INTO kv(key, value) VALUES (?1, '1')
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![format!("taste:dirty:{}", uid)],
+        )?;
+    }
+    tx.execute(
+        "INSERT INTO kv(key, value) VALUES ('homonym_taste_links_v1', '1')
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn migrate_artist_disambiguation_v4(conn: &mut Connection) -> AppResult<()> {
     let done: Option<String> = conn
         .query_row(
