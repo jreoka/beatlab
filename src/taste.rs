@@ -901,6 +901,7 @@ pub struct TasteEngine {
     rec_artists_cache:
         std::sync::Arc<std::sync::Mutex<HashMap<i64, (std::time::Instant, Vec<ArtistSummary>)>>>,
     slsk_checked: std::sync::Arc<std::sync::Mutex<HashMap<String, i64>>>,
+    artist_supplement_checked: std::sync::Arc<std::sync::Mutex<HashMap<String, i64>>>,
 }
 
 impl TasteEngine {
@@ -914,6 +915,7 @@ impl TasteEngine {
             rebuilding_auto_users: std::sync::Arc::new(std::sync::Mutex::new(HashSet::new())),
             rec_artists_cache: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
             slsk_checked: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
+            artist_supplement_checked: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 
@@ -959,18 +961,17 @@ impl TasteEngine {
         if !self.sources.soulseek.available_or_connecting() {
             return false;
         }
-        let now = Utc::now().timestamp();
-        let mut guard = self.slsk_checked.lock().unwrap_or_else(|p| p.into_inner());
-        if guard.len() > 2048 {
-            guard.retain(|_, ts| now - *ts < 1800);
-        }
-        if let Some(&ts) = guard.get(cache_key) {
-            if now - ts < 1800 {
-                return false;
-            }
-        }
-        guard.insert(cache_key.to_string(), now);
-        true
+        claim_recheck_slot(&self.slsk_checked, cache_key, 1800)
+    }
+
+    /// True (and records the attempt) unless this artist had a background
+    /// search supplement in the last `ARTIST_SUPPLEMENT_RECHECK_SECS`.
+    fn claim_artist_supplement(&self, artist_id: &str) -> bool {
+        claim_recheck_slot(
+            &self.artist_supplement_checked,
+            artist_id,
+            ARTIST_SUPPLEMENT_RECHECK_SECS,
+        )
     }
 
     pub fn mark_taste_dirty(&self, user_id: i64) {
@@ -5495,6 +5496,29 @@ impl TasteEngine {
         user_id: i64,
         name_hint: Option<&str>,
     ) -> Option<(ArtistSummary, Vec<Track>, Vec<AlbumSummary>, Vec<ArtistSummary>)> {
+        let page = self.hydrate_artist(artist_id, user_id, name_hint, 0).await?;
+        Some((page.artist, page.tracks, page.albums, page.related))
+    }
+
+    /// Everything the artist page shows, including up to `related_limit`
+    /// related tracks, which are fetched alongside the rest of the hydration.
+    pub async fn get_or_hydrate_artist_page(
+        &self,
+        artist_id: &str,
+        user_id: i64,
+        name_hint: Option<&str>,
+        related_limit: usize,
+    ) -> Option<ArtistPage> {
+        self.hydrate_artist(artist_id, user_id, name_hint, related_limit).await
+    }
+
+    async fn hydrate_artist(
+        &self,
+        artist_id: &str,
+        user_id: i64,
+        name_hint: Option<&str>,
+        related_limit: usize,
+    ) -> Option<ArtistPage> {
         let local_summary = self.store.artist_summary_by_id(artist_id).ok().flatten();
         let stored_for_id = self.store.artist_tracks(artist_id).unwrap_or_default();
         let hint_clean = name_hint
@@ -5670,6 +5694,15 @@ impl TasteEngine {
             }
         }
 
+        // Related tracks only need the related artists, so fetch them while the
+        // album walk and the rest of the hydration run.
+        let related_pool = (related_limit > 0).then(|| {
+            let this = self.clone();
+            let rel = related.clone();
+            let anchor_dz_id = meta.deezer_id.clone();
+            tokio::spawn(async move { this.artist_related_pool(&anchor_dz_id, &rel, related_limit).await })
+        });
+
         let mut combined_local = self.store.artist_tracks(&meta.id).unwrap_or_default();
         if !stored_for_id.is_empty() {
             combined_local.extend(stored_for_id);
@@ -5730,119 +5763,136 @@ impl TasteEngine {
         // would only show a handful of songs until the user happened to search
         // for the rest (which is how they entered the local catalog). Walk the
         // artist's albums and collect their tracks so the full discography is
-        // present on the first visit. Results are persisted below, making
-        // subsequent loads instant.
+        // present on the first visit.
+        //
+        // Albums already walked are read back from SQLite instead of being
+        // fetched again, and the remaining fetches get a time budget: each task
+        // persists its own result, so anything that misses the budget still
+        // lands in the store for the next visit without holding up this one.
         let album_ids = artist_album_ids(&dz_albums, 60);
         if !album_ids.is_empty() {
-            let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
-            let mut tasks = Vec::with_capacity(album_ids.len());
-            for id in album_ids {
-                let dz = self.sources.deezer.clone();
-                let sem = sem.clone();
-                tasks.push(tokio::spawn(async move {
-                    let _permit = sem.acquire().await.ok()?;
-                    let (_album, tracks) = dz.fetch_album(&id).await?;
-                    Some(tracks)
-                }));
+            // Only Deezer's own copies, matching what a fresh fetch would merge.
+            let stored: Vec<Track> = self
+                .store
+                .tracks_by_deezer_album_ids(&album_ids)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|t| t.source == "deezer")
+                .collect();
+            let mut stored_count: HashMap<String, usize> = HashMap::new();
+            for t in &stored {
+                if let Some(id) = t.deezer_album_id() {
+                    *stored_count.entry(id).or_insert(0) += 1;
+                }
             }
-            let mut album_tracks = Vec::new();
-            for task in tasks {
-                if let Ok(Some(tracks)) = task.await {
-                    album_tracks.extend(tracks);
+            let expected: HashMap<&str, usize> = dz_albums
+                .iter()
+                .map(|a| (a.deezer_id.trim(), a.song_count))
+                .collect();
+            let now = Utc::now().timestamp();
+            let to_fetch: Vec<String> = album_ids
+                .into_iter()
+                .filter(|id| {
+                    let have = stored_count.get(id).copied().unwrap_or(0);
+                    if have == 0 {
+                        return true;
+                    }
+                    let want = expected.get(id.as_str()).copied().unwrap_or(0);
+                    if want > 0 && have >= want {
+                        return false;
+                    }
+                    !album_walk_is_fresh(&self.store, id, now)
+                })
+                .collect();
+            let mut album_tracks = stored;
+            if !to_fetch.is_empty() {
+                let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<Track>>();
+                let pending = to_fetch.len();
+                for id in to_fetch {
+                    let dz = self.sources.deezer.clone();
+                    let store = self.store.clone();
+                    let sem = sem.clone();
+                    let tx = tx.clone();
+                    tokio::spawn(async move {
+                        let Ok(_permit) = sem.acquire().await else {
+                            return;
+                        };
+                        let Some((_album, tracks)) = dz.fetch_album(&id).await else {
+                            return;
+                        };
+                        if tracks.is_empty() {
+                            return;
+                        }
+                        let _ = store.upsert_tracks(&tracks);
+                        mark_album_walked(&store, &id);
+                        let _ = tx.send(tracks);
+                    });
+                }
+                drop(tx);
+                let deadline = tokio::time::Instant::now() + ARTIST_ALBUM_WALK_BUDGET;
+                let mut received = 0;
+                while received < pending {
+                    match tokio::time::timeout_at(deadline, rx.recv()).await {
+                        Ok(Some(tracks)) => {
+                            received += 1;
+                            album_tracks.extend(tracks);
+                        }
+                        // All senders finished (some fetches failed), or out of time.
+                        Ok(None) | Err(_) => break,
+                    }
                 }
             }
             if !album_tracks.is_empty() {
-                let _ = self.store.upsert_tracks(&album_tracks);
                 merged_tracks = merge_tracks_dedup(merged_tracks, album_tracks);
             }
         }
 
-        // When Deezer returned few/no tracks (or was offline/rate-limited), supplement from YTM & Deezer track search.
+        // When Deezer returned few/no tracks (or was offline/rate-limited), supplement
+        // from YTM & Deezer track search; also probe Soulseek for lossless copies.
+        // Both can take seconds, so unless the page would be nearly empty without
+        // them they run in the background and persist for the next visit.
         let artist_name_for_search = if !meta.name.trim().is_empty() {
             meta.name.clone()
         } else {
             search_name
         };
-        if merged_tracks.len() < 15 && !artist_name_for_search.trim().is_empty() {
-            use crate::sources::MusicSource;
-            let want_dz = (!meta.deezer_id.is_empty()).then(|| meta.deezer_id.as_str());
-            let want_ytm: Option<String> = meta
-                .id
-                .strip_prefix("ar:ytm:")
-                .or_else(|| artist_id.strip_prefix("ar:ytm:"))
-                .map(str::to_string)
-                .or_else(|| {
-                    let mut ids: HashSet<String> =
-                        merged_tracks.iter().filter_map(Track::ytm_artist_id).collect();
-                    (ids.len() == 1).then(|| ids.drain().next().unwrap())
-                });
-            let existing_song_keys: HashSet<String> =
-                merged_tracks.iter().map(|t| t.song_key()).collect();
-            let songs_query = format!("{} songs", artist_name_for_search);
-            let (ytm_hits, dz_hits, ytm_songs, dz_songs) = tokio::join!(
-                tokio::time::timeout(
-                    std::time::Duration::from_millis(3500),
-                    self.sources.ytm.search(&artist_name_for_search, 50),
-                ),
-                tokio::time::timeout(
-                    std::time::Duration::from_millis(3500),
-                    self.sources.deezer.search_tracks(&artist_name_for_search, 50),
-                ),
-                tokio::time::timeout(
-                    std::time::Duration::from_millis(3500),
-                    self.sources.ytm.search(&songs_query, 50),
-                ),
-                tokio::time::timeout(
-                    std::time::Duration::from_millis(3500),
-                    self.sources.deezer.search_tracks(&songs_query, 50),
-                ),
-            );
-            let mut extra = Vec::new();
-            let meta_pa = primary_artist(&meta.name);
-            let allow_ci_meta = !meta_pa.is_empty()
-                && crate::models::allow_case_insensitive_artist_merge(&meta_pa);
-            for mut t in dz_hits
-                .unwrap_or_default()
-                .into_iter()
-                .chain(ytm_hits.unwrap_or_default())
-                .chain(dz_songs.unwrap_or_default())
-                .chain(ytm_songs.unwrap_or_default())
-            {
-                if !artist_supplement_candidate_matches(
-                    &t,
-                    &artist_name_for_search,
-                    want_dz,
-                    want_ytm.as_deref(),
-                    &existing_song_keys,
-                    merged_tracks.is_empty(),
-                ) {
-                    continue;
-                }
-                if let Some(want) = want_dz {
-                    let verified_same_artist = allow_ci_meta
-                        || want_ytm
-                            .as_deref()
-                            .is_some_and(|wy| t.ytm_artist_id().as_deref() == Some(wy))
-                        || existing_song_keys.contains(&t.song_key());
-                    if verified_same_artist
-                        && t.deezer_artist_id().is_none()
-                        && !meta_pa.is_empty()
-                        && primary_artist(&t.artist) == meta_pa
-                    {
-                        t.set_deezer_artist_id(want);
-                    }
-                }
-                extra.push(t);
-            }
-            if !extra.is_empty() {
-                let _ = self.store.upsert_tracks(&extra);
+        let wants_supplement = merged_tracks.len() < ARTIST_SUPPLEMENT_BELOW_TRACKS
+            && !artist_name_for_search.trim().is_empty();
+        let upgraded_tracks = if merged_tracks.len() < ARTIST_BLOCKING_BELOW_TRACKS {
+            if wants_supplement {
+                let extra = self
+                    .supplement_artist_tracks(&meta, artist_id, &artist_name_for_search, &merged_tracks)
+                    .await;
                 merged_tracks = merge_tracks_dedup(merged_tracks, extra);
             }
-        }
-
-        let upgraded_tracks = self
-            .upgrade_artist_from_soulseek(&meta, merged_tracks)
-            .await;
+            self.upgrade_artist_from_soulseek(&meta, merged_tracks).await
+        } else {
+            let supplement = wants_supplement && self.claim_artist_supplement(&meta.id);
+            let upgrade = !merged_tracks.iter().any(|t| t.is_lossless());
+            if supplement || upgrade {
+                let this = self.clone();
+                let bg_meta = meta.clone();
+                let bg_artist_id = artist_id.to_string();
+                let mut bg_tracks = merged_tracks.clone();
+                tokio::spawn(async move {
+                    if supplement {
+                        let extra = this
+                            .supplement_artist_tracks(
+                                &bg_meta,
+                                &bg_artist_id,
+                                &artist_name_for_search,
+                                &bg_tracks,
+                            )
+                            .await;
+                        bg_tracks = merge_tracks_dedup(bg_tracks, extra);
+                    }
+                    // Persists any lossless matches; the result itself isn't needed.
+                    let _ = this.upgrade_artist_from_soulseek(&bg_meta, bg_tracks).await;
+                });
+            }
+            merged_tracks
+        };
         let final_tracks = merge_tracks_dedup(upgraded_tracks, vec![]);
         let merged_albums = merge_albums_dedup(
             dz_albums,
@@ -5865,8 +5915,109 @@ impl TasteEngine {
         if final_tracks.is_empty() && merged_albums.is_empty() && local_summary.is_none() && !had_hydrated {
             return None;
         }
-        Some((meta, final_tracks, merged_albums, related))
+        let related_tracks = match related_pool {
+            Some(handle) => filter_artist_related_pool(
+                handle.await.unwrap_or_default(),
+                &meta,
+                &final_tracks,
+                related_limit,
+            ),
+            None => vec![],
+        };
+        Some(ArtistPage {
+            artist: meta,
+            tracks: final_tracks,
+            albums: merged_albums,
+            related,
+            related_tracks,
+        })
     }
+
+    /// Extra tracks for an artist with a thin Deezer catalogue, from YTM and
+    /// Deezer track search. Matches are persisted before being returned.
+    async fn supplement_artist_tracks(
+        &self,
+        meta: &ArtistSummary,
+        artist_id: &str,
+        artist_name: &str,
+        merged_tracks: &[Track],
+    ) -> Vec<Track> {
+        use crate::sources::MusicSource;
+        let want_dz = (!meta.deezer_id.is_empty()).then(|| meta.deezer_id.as_str());
+        let want_ytm: Option<String> = meta
+            .id
+            .strip_prefix("ar:ytm:")
+            .or_else(|| artist_id.strip_prefix("ar:ytm:"))
+            .map(str::to_string)
+            .or_else(|| {
+                let mut ids: HashSet<String> =
+                    merged_tracks.iter().filter_map(Track::ytm_artist_id).collect();
+                (ids.len() == 1).then(|| ids.drain().next().unwrap())
+            });
+        let existing_song_keys: HashSet<String> =
+            merged_tracks.iter().map(|t| t.song_key()).collect();
+        let songs_query = format!("{} songs", artist_name);
+        let (ytm_hits, dz_hits, ytm_songs, dz_songs) = tokio::join!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(3500),
+                self.sources.ytm.search(artist_name, 50),
+            ),
+            tokio::time::timeout(
+                std::time::Duration::from_millis(3500),
+                self.sources.deezer.search_tracks(artist_name, 50),
+            ),
+            tokio::time::timeout(
+                std::time::Duration::from_millis(3500),
+                self.sources.ytm.search(&songs_query, 50),
+            ),
+            tokio::time::timeout(
+                std::time::Duration::from_millis(3500),
+                self.sources.deezer.search_tracks(&songs_query, 50),
+            ),
+        );
+        let mut extra = Vec::new();
+        let meta_pa = primary_artist(&meta.name);
+        let allow_ci_meta = !meta_pa.is_empty()
+            && crate::models::allow_case_insensitive_artist_merge(&meta_pa);
+        for mut t in dz_hits
+            .unwrap_or_default()
+            .into_iter()
+            .chain(ytm_hits.unwrap_or_default())
+            .chain(dz_songs.unwrap_or_default())
+            .chain(ytm_songs.unwrap_or_default())
+        {
+            if !artist_supplement_candidate_matches(
+                &t,
+                &artist_name,
+                want_dz,
+                want_ytm.as_deref(),
+                &existing_song_keys,
+                merged_tracks.is_empty(),
+            ) {
+                continue;
+            }
+            if let Some(want) = want_dz {
+                let verified_same_artist = allow_ci_meta
+                    || want_ytm
+                        .as_deref()
+                        .is_some_and(|wy| t.ytm_artist_id().as_deref() == Some(wy))
+                    || existing_song_keys.contains(&t.song_key());
+                if verified_same_artist
+                    && t.deezer_artist_id().is_none()
+                    && !meta_pa.is_empty()
+                    && primary_artist(&t.artist) == meta_pa
+                {
+                    t.set_deezer_artist_id(want);
+                }
+            }
+            extra.push(t);
+        }
+        if !extra.is_empty() {
+            let _ = self.store.upsert_tracks(&extra);
+        }
+        extra
+    }
+
 
     /// Collects related tracks for an artist page from related artists' catalogs and track radio.
     pub async fn artist_related_tracks(
@@ -5879,11 +6030,21 @@ impl TasteEngine {
         if limit == 0 {
             return vec![];
         }
-        let anchor_slug = slug(&primary_artist(&anchor.name));
-        let mut pool: Vec<Track> = Vec::new();
+        let pool = self.artist_related_pool(&anchor.deezer_id, related_artists, limit).await;
+        filter_artist_related_pool(pool, anchor, anchor_tracks, limit)
+    }
 
-        for rel in related_artists.iter().take(6) {
-            let local_rel = self.store.artist_tracks(&rel.id).unwrap_or_default();
+    /// Unfiltered candidates for an artist's related tracks: related artists'
+    /// stored tracks, topped up from Deezer, with artist radio as a last resort.
+    async fn artist_related_pool(
+        &self,
+        anchor_deezer_id: &str,
+        related_artists: &[ArtistSummary],
+        limit: usize,
+    ) -> Vec<Track> {
+        let mut pool: Vec<Track> = Vec::new();
+        let rel_ids: Vec<&str> = related_artists.iter().take(6).map(|r| r.id.as_str()).collect();
+        for local_rel in self.store.artist_tracks_many(&rel_ids).unwrap_or_default() {
             pool.extend(local_rel.into_iter().take(4));
         }
 
@@ -5913,10 +6074,10 @@ impl TasteEngine {
             }
         }
 
-        if pool.len() < 4 && !anchor.deezer_id.is_empty() {
+        if pool.len() < 4 && !anchor_deezer_id.is_empty() {
             if let Ok(radio) = tokio::time::timeout(
                 std::time::Duration::from_millis(2500),
-                self.sources.deezer.fetch_artist_radio(&anchor.deezer_id),
+                self.sources.deezer.fetch_artist_radio(anchor_deezer_id),
             )
             .await
             {
@@ -5927,17 +6088,7 @@ impl TasteEngine {
             }
         }
 
-        let filtered: Vec<Track> = pool
-            .into_iter()
-            .filter(|t| {
-                let ts = slug(&primary_artist(&t.artist));
-                !ts.is_empty()
-                    && ts != anchor_slug
-                    && !is_same_or_featured_artist(&t.artist, &anchor.name)
-                    && !anchor_tracks.iter().any(|at| at.song_key() == t.song_key())
-            })
-            .collect();
-        dedup_and_interleave(filtered, limit, 2)
+        pool
     }
 
     pub async fn similar_songs_async(&self, seed: &Track, count: usize) -> Vec<Track> {
@@ -12936,6 +13087,93 @@ fn parse_rank_bonus(meta: &str) -> f64 {
 
 /// Deezer album IDs worth fetching full track lists for, deduplicated and
 /// bounded so a large discography cannot spawn unbounded requests.
+/// Records `key` as checked now and returns true, unless it was already
+/// checked within the last `ttl_secs`.
+fn claim_recheck_slot(
+    checked: &std::sync::Mutex<HashMap<String, i64>>,
+    key: &str,
+    ttl_secs: i64,
+) -> bool {
+    let now = Utc::now().timestamp();
+    let mut guard = checked.lock().unwrap_or_else(|p| p.into_inner());
+    if guard.len() > 2048 {
+        guard.retain(|_, ts| now - *ts < ttl_secs);
+    }
+    if guard.get(key).is_some_and(|&ts| now - ts < ttl_secs) {
+        return false;
+    }
+    guard.insert(key.to_string(), now);
+    true
+}
+
+/// Everything an artist page shows.
+pub struct ArtistPage {
+    pub artist: ArtistSummary,
+    pub tracks: Vec<Track>,
+    pub albums: Vec<AlbumSummary>,
+    pub related: Vec<ArtistSummary>,
+    pub related_tracks: Vec<Track>,
+}
+
+/// Drops the anchor artist's own songs from a related-tracks pool and
+/// interleaves what's left by artist.
+fn filter_artist_related_pool(
+    pool: Vec<Track>,
+    anchor: &ArtistSummary,
+    anchor_tracks: &[Track],
+    limit: usize,
+) -> Vec<Track> {
+    let anchor_slug = slug(&primary_artist(&anchor.name));
+    let anchor_keys: HashSet<String> = anchor_tracks.iter().map(|t| t.song_key()).collect();
+    let filtered: Vec<Track> = pool
+        .into_iter()
+        .filter(|t| {
+            let ts = slug(&primary_artist(&t.artist));
+            !ts.is_empty()
+                && ts != anchor_slug
+                && !is_same_or_featured_artist(&t.artist, &anchor.name)
+                && !anchor_keys.contains(&t.song_key())
+        })
+        .collect();
+    dedup_and_interleave(filtered, limit, 2)
+}
+
+/// Artists with fewer tracks than this get topped up from YTM/Deezer search.
+const ARTIST_SUPPLEMENT_BELOW_TRACKS: usize = 15;
+
+/// Below this many tracks the artist page waits for the search supplement and
+/// Soulseek probe; otherwise they run in the background for the next visit.
+const ARTIST_BLOCKING_BELOW_TRACKS: usize = 5;
+
+/// A background search supplement runs at most this often per artist.
+const ARTIST_SUPPLEMENT_RECHECK_SECS: i64 = 1800;
+
+/// How long an artist page waits on Deezer album fetches before answering with
+/// what it has; fetches still running finish and persist in the background.
+const ARTIST_ALBUM_WALK_BUDGET: std::time::Duration = std::time::Duration::from_millis(2500);
+
+/// Walked albums are re-fetched after this long, to pick up catalogue changes.
+const ALBUM_WALK_TTL_SECS: i64 = 14 * 24 * 60 * 60;
+
+fn album_walk_key(deezer_album_id: &str) -> String {
+    format!("dz:album_walk:{}", deezer_album_id.trim())
+}
+
+/// Records that every track of a Deezer album has been stored.
+fn mark_album_walked(store: &Store, deezer_album_id: &str) {
+    store.kv_set(
+        &album_walk_key(deezer_album_id),
+        &Utc::now().timestamp().to_string(),
+    );
+}
+
+fn album_walk_is_fresh(store: &Store, deezer_album_id: &str, now: i64) -> bool {
+    store
+        .kv_get(&album_walk_key(deezer_album_id))
+        .and_then(|v| v.parse::<i64>().ok())
+        .is_some_and(|at| now - at < ALBUM_WALK_TTL_SECS)
+}
+
 fn artist_album_ids(albums: &[AlbumSummary], limit: usize) -> Vec<String> {
     let mut seen = HashSet::new();
     albums
@@ -16784,6 +17022,55 @@ mod tests {
         ];
         assert_eq!(artist_album_ids(&albums, 2), vec!["10", "22"]);
         assert_eq!(artist_album_ids(&albums, 10), vec!["10", "22", "33"]);
+    }
+
+    #[test]
+    fn recheck_slot_is_claimed_once_per_ttl() {
+        let checked = std::sync::Mutex::new(HashMap::new());
+        assert!(claim_recheck_slot(&checked, "ar:x", 1800));
+        assert!(!claim_recheck_slot(&checked, "ar:x", 1800));
+        assert!(claim_recheck_slot(&checked, "ar:y", 1800));
+        // An expired claim can be taken again.
+        checked.lock().unwrap().insert("ar:x".into(), Utc::now().timestamp() - 1801);
+        assert!(claim_recheck_slot(&checked, "ar:x", 1800));
+    }
+
+    #[test]
+    fn related_pool_filter_drops_anchor_artist_and_songs() {
+        let mk = |id: &str, title: &str, artist: &str| Track {
+            id: id.into(),
+            title: title.into(),
+            artist: artist.into(),
+            ..Default::default()
+        };
+        let anchor = ArtistSummary {
+            id: "ar:anchor".into(),
+            name: "Anchor".into(),
+            ..Default::default()
+        };
+        let anchor_tracks = vec![mk("a1", "Shared Song", "Anchor")];
+        let pool = vec![
+            mk("a2", "Own Song", "Anchor"),
+            mk("f1", "Feature", "Other feat. Anchor"),
+            mk("o1", "Shared Song", "Anchor"),
+            mk("r1", "Their Song", "Related One"),
+            mk("r2", "Another", "Related Two"),
+        ];
+        let out = filter_artist_related_pool(pool, &anchor, &anchor_tracks, 10);
+        let mut ids: Vec<&str> = out.iter().map(|t| t.id.as_str()).collect();
+        ids.sort();
+        assert_eq!(ids, vec!["r1", "r2"]);
+    }
+
+    #[test]
+    fn album_walk_marker_expires() {
+        let store = Store::open_memory().unwrap();
+        let now = Utc::now().timestamp();
+        assert!(!album_walk_is_fresh(&store, "42", now));
+        mark_album_walked(&store, " 42 ");
+        assert!(album_walk_is_fresh(&store, "42", now));
+        assert!(!album_walk_is_fresh(&store, "42", now + ALBUM_WALK_TTL_SECS + 1));
+        assert!(!album_walk_is_fresh(&store, "43", now));
     }
 
     #[tokio::test]

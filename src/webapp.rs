@@ -5375,21 +5375,21 @@ pub async fn artist_detail(
         Ok(u) => u,
         Err(r) => return r,
     };
-    let Some((artist, top_tracks, albums, related)) = state
+    let Some(page) = state
         .taste
-        .get_or_hydrate_artist_with_hint(&id, user.id, q.name.as_deref())
+        .get_or_hydrate_artist_page(&id, user.id, q.name.as_deref(), 12)
         .await
     else {
         return err_res(StatusCode::NOT_FOUND, "Artist not found");
     };
-    let related_tracks = filter_visible_tracks(
-        &state,
-        user.id,
-        state
-            .taste
-            .artist_related_tracks(&artist, &related, &top_tracks, 12)
-            .await,
-    );
+    let crate::taste::ArtistPage {
+        artist,
+        tracks: top_tracks,
+        albums,
+        related,
+        related_tracks,
+    } = page;
+    let related_tracks = filter_visible_tracks(&state, user.id, related_tracks);
     let followed = state.store.followed_artist_ids(user.id).unwrap_or_default();
     let saved = state.store.saved_album_ids(user.id).unwrap_or_default();
     json_res(json!({

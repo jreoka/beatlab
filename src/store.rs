@@ -17,6 +17,10 @@ use uuid::Uuid;
 /// sentinel; it is never consulted.
 const SESSION_NO_EXPIRY: i64 = 4_102_444_800; // 2100-01-01 UTC
 
+/// Indexed expression for a track's Deezer album id. Guarded by `json_valid`
+/// because `meta` may be empty, and `json_extract` errors on malformed JSON.
+const DZ_ALBUM_ID_EXPR: &str =
+    "(CASE WHEN json_valid(meta) THEN json_extract(meta, '$.deezer_album_id') END)";
 const TRACK_COLS: &str = "id, source, title, artist, album, genre, moods, year, track_no, disc_no, \
     duration, bitrate, sample_rate, bit_depth, format, size, stream_url, cover_url, meta, deezer_id, created";
 
@@ -695,6 +699,12 @@ impl Store {
         conn.execute("DROP TABLE IF EXISTS radio_stations", [])?;
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_tracks_deezer ON tracks(deezer_id)",
+            [],
+        )?;
+        // Lets artist pages find which albums' tracks are already stored (see
+        // `tracks_by_deezer_album_ids`); the expression must match that query.
+        conn.execute(
+            &format!("CREATE INDEX IF NOT EXISTS idx_tracks_dz_album ON tracks({DZ_ALBUM_ID_EXPR})"),
             [],
         )?;
         let _ = conn.execute("DELETE FROM kv WHERE key LIKE 'nn:user:%'", []);
@@ -3316,6 +3326,30 @@ impl Store {
         let all = self.all_tracks(8000, 0)?;
         let metas = self.all_artist_metas_map()?;
         let resolver = ArtistResolver::build(&all, &metas);
+        self.artist_tracks_in(&all, &resolver, artist_id)
+    }
+
+    /// `artist_tracks` for several artists, loading the catalogue and building
+    /// the resolver once instead of once per artist.
+    pub fn artist_tracks_many(&self, artist_ids: &[&str]) -> AppResult<Vec<Vec<Track>>> {
+        if artist_ids.is_empty() {
+            return Ok(vec![]);
+        }
+        let all = self.all_tracks(8000, 0)?;
+        let metas = self.all_artist_metas_map()?;
+        let resolver = ArtistResolver::build(&all, &metas);
+        artist_ids
+            .iter()
+            .map(|id| self.artist_tracks_in(&all, &resolver, id))
+            .collect()
+    }
+
+    fn artist_tracks_in(
+        &self,
+        all: &[Track],
+        resolver: &ArtistResolver,
+        artist_id: &str,
+    ) -> AppResult<Vec<Track>> {
         let mut canonical_id = resolver.resolve(artist_id, "");
         if canonical_id == artist_id {
             if let Some(t) = all.iter().find(|t| t.matches_artist_id(artist_id)) {
@@ -3324,7 +3358,7 @@ impl Store {
         }
         let resolved_to_canonical = canonical_id != artist_id;
         let mut tracks: Vec<Track> = all
-            .into_iter()
+            .iter()
             .filter(|t| {
                 if resolved_to_canonical {
                     t.matches_artist_id(&canonical_id)
@@ -3334,6 +3368,7 @@ impl Store {
                         || resolver.resolve_track(t) == artist_id
                 }
             })
+            .cloned()
             .collect();
         if tracks.is_empty() {
             if let Some(ext_id) = artist_id
@@ -3365,6 +3400,30 @@ impl Store {
                 .then_with(|| a.title.cmp(&b.title))
         });
         Ok(tracks)
+    }
+
+    /// Stored tracks whose `meta.deezer_album_id` is one of `album_ids`
+    /// (non-numeric ids are ignored). Served by `idx_tracks_dz_album`.
+    pub fn tracks_by_deezer_album_ids(&self, album_ids: &[String]) -> AppResult<Vec<Track>> {
+        let ids: Vec<i64> = album_ids
+            .iter()
+            .filter_map(|id| id.trim().parse::<i64>().ok())
+            .filter(|&id| id > 0)
+            .collect();
+        if ids.is_empty() {
+            return Ok(vec![]);
+        }
+        let conn = self.lock();
+        let placeholders = vec!["?"; ids.len()].join(",");
+        let sql = format!(
+            "SELECT {} FROM tracks WHERE {} IN ({})",
+            TRACK_COLS, DZ_ALBUM_ID_EXPR, placeholders
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(ids.iter()), row_to_track)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     pub fn artist_albums(
@@ -10232,5 +10291,67 @@ mod tests {
             artist_ids
         );
         assert!(!artist_ids.contains(&"slsk:homonym"));
+    }
+
+    #[test]
+    fn tracks_by_deezer_album_ids_matches_meta_and_skips_bad_meta() {
+        let store = Store::open_memory().unwrap();
+        let mut a1 = sample_track("dz:1", "One", "Artist", "Alpha");
+        a1.meta = r#"{"deezer_artist_id":5,"deezer_album_id":100}"#.into();
+        let mut a2 = sample_track("dz:2", "Two", "Artist", "Alpha");
+        a2.meta = r#"{"deezer_artist_id":5,"deezer_album_id":100}"#.into();
+        let mut b1 = sample_track("dz:3", "Three", "Artist", "Beta");
+        b1.meta = r#"{"deezer_artist_id":5,"deezer_album_id":200}"#.into();
+        let mut empty = sample_track("dz:4", "Four", "Artist", "Gamma");
+        empty.meta = String::new();
+        let mut broken = sample_track("dz:5", "Five", "Artist", "Gamma");
+        broken.meta = "not json".into();
+        store.upsert_tracks(&[a1, a2, b1, empty, broken]).unwrap();
+
+        let mut ids: Vec<String> = store
+            .tracks_by_deezer_album_ids(&["100".into(), "junk".into(), "0".into()])
+            .unwrap()
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        ids.sort();
+        assert_eq!(ids, vec!["dz:1", "dz:2"]);
+        assert!(store.tracks_by_deezer_album_ids(&[]).unwrap().is_empty());
+        assert_eq!(
+            store.tracks_by_deezer_album_ids(&["100".into(), "200".into()]).unwrap().len(),
+            3
+        );
+
+        let conn = store.lock();
+        let plan: String = conn
+            .query_row(
+                &format!("EXPLAIN QUERY PLAN SELECT id FROM tracks WHERE {DZ_ALBUM_ID_EXPR} IN (?1)"),
+                params![100i64],
+                |r| r.get(3),
+            )
+            .unwrap();
+        assert!(plan.contains("idx_tracks_dz_album"), "{plan}");
+    }
+
+    #[test]
+    fn artist_tracks_many_matches_individual_lookups() {
+        let store = Store::open_memory().unwrap();
+        store
+            .upsert_tracks(&[
+                sample_track("dz:1", "One", "Alpha", "A"),
+                sample_track("dz:2", "Two", "Alpha", "A"),
+                sample_track("dz:3", "Three", "Beta", "B"),
+            ])
+            .unwrap();
+        let ids = ["ar:alpha", "ar:beta", "ar:nobody"];
+        let many = store.artist_tracks_many(&ids).unwrap();
+        assert_eq!(many.len(), 3);
+        for (id, batch) in ids.iter().zip(&many) {
+            let single: Vec<String> = store.artist_tracks(id).unwrap().into_iter().map(|t| t.id).collect();
+            let batched: Vec<String> = batch.iter().map(|t| t.id.clone()).collect();
+            assert_eq!(single, batched, "{id}");
+        }
+        assert_eq!(many[0].len(), 2);
+        assert!(store.artist_tracks_many(&[]).unwrap().is_empty());
     }
 }
