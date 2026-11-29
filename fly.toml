@@ -1,0 +1,28 @@
+app = "dill-beatlab"
+primary_region = "ord"
+swap_size_mb = 512
+
+[build]
+  dockerfile = "Dockerfile"
+
+[http_service]
+  internal_port = 4533
+  force_https = true
+  processes = ["app"]
+
+  [[http_service.checks]]
+    interval = "30s"
+    timeout = "10s"
+    grace_period = "15s"
+    method = "GET"
+    path = "/health"
+
+[mounts]
+  source = "beatlab_data"
+  destination = "/data"
+  initial_size = 10
+
+[[vm]]
+  cpu_kind = "shared"
+  cpus = 2
+  memory = "1gb"
