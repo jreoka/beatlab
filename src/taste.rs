@@ -8074,7 +8074,9 @@ impl TasteEngine {
                     .discover_weekly(user_id, (count * 4).max(72))
                     .into_iter()
                     .filter(|t| {
-                        !exclude_ids.contains(&t.id) && !excluded_keys.contains(&t.song_key())
+                        !exclude_ids.contains(&t.id)
+                            && !excluded_keys.contains(&t.song_key())
+                            && !is_familiar_track(t, &sctx.prof, &sctx.stats)
                     })
                     .collect();
                 if interleaved_capacity(&disc, count, 2) < count {
