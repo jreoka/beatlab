@@ -7840,6 +7840,31 @@ impl TasteEngine {
         .await
     }
 
+    /// Sparse seeds (typically YTM tracks with no genre tag and a romanized title)
+    /// would otherwise produce an empty RadioScope, letting any live-radio drift
+    /// through — e.g. Western hip-hop into a J-pop seed. Recover the genre from
+    /// stored metadata, then from everything the catalog knows about the artist.
+    fn enrich_seed_for_scope(&self, seed: &Track) -> Track {
+        let mut enriched = seed.clone();
+        if enriched.genre.trim().is_empty() {
+            let _ = self
+                .store
+                .hydrate_track_metadata(std::slice::from_mut(&mut enriched));
+            if enriched.genre.trim().is_empty() {
+                if let Ok(artist_genres) = self
+                    .store
+                    .known_artist_genres_for(&[enriched.artist.clone()])
+                {
+                    let key = primary_artist(&enriched.artist).to_lowercase();
+                    if let Some(g) = artist_genres.get(&key) {
+                        enriched.genre = g.clone();
+                    }
+                }
+            }
+        }
+        enriched
+    }
+
     pub async fn radio_next_tracks_with_mode(
         &self,
         user_id: i64,
@@ -7853,7 +7878,9 @@ impl TasteEngine {
         let recent_penalties = self.build_recent_heard_penalties(user_id, &sctx, client_recent);
         let excluded_keys = self.resolve_excluded_song_keys(exclude_ids);
 
-        if let Some(s) = seed {
+        if let Some(seed) = seed {
+            let enriched_seed = self.enrich_seed_for_scope(seed);
+            let s = &enriched_seed;
             let sims = self.similar_songs_async(s, (count * 2).max(24)).await;
             let mut scope = RadioScope::from_seed(s, &sims);
             let mut filtered: Vec<Track> = Vec::new();
@@ -13587,6 +13614,60 @@ mod tests {
     }
 
     #[test]
+    fn genreless_romanized_seed_recovers_artist_genre_and_scopes_out_drift() {
+        let store = Store::open_memory().unwrap();
+        let sources = SourceRegistry::new(
+            crate::sources::deezer::DeezerSource::new(),
+            crate::sources::ytm::YtmSource::new(),
+            crate::sources::archive::ArchiveSource::new(),
+            Arc::new(crate::sources::local::LocalSource::new(store.clone(), vec![])),
+            crate::sources::soulseek::SoulseekSource::new(store.clone(), std::env::temp_dir()),
+        );
+        let taste = TasteEngine::new(store.clone(), sources);
+
+        // The catalog already knows YOASOBI is J-Pop (from other enriched tracks).
+        let tagged = Track {
+            id: "ytm:yoasobi-gunjo".into(),
+            source: "ytm".into(),
+            title: "Gunjo".into(),
+            artist: "YOASOBI".into(),
+            genre: "J-Pop".into(),
+            ..Default::default()
+        };
+        // Off-scene live-radio drift that must not leak into the seed's radio.
+        let asap = Track {
+            id: "ytm:asap-sicko".into(),
+            source: "ytm".into(),
+            title: "Sicko Mode".into(),
+            artist: "A$AP Rocky".into(),
+            genre: "Hip-Hop".into(),
+            ..Default::default()
+        };
+        store.upsert_tracks(&[tagged.clone(), asap.clone()]).unwrap();
+
+        // The actual seed is a sparse YTM rip: romanized title, no genre tag.
+        let seed = Track {
+            id: "ytm:yoasobi-idol".into(),
+            source: "ytm".into(),
+            title: "Idol".into(),
+            artist: "YOASOBI".into(),
+            ..Default::default()
+        };
+        let enriched = taste.enrich_seed_for_scope(&seed);
+        assert!(
+            !enriched.genre.trim().is_empty(),
+            "seed genre should be recovered from the artist's known genres"
+        );
+
+        let scope = RadioScope::from_seed(&enriched, &[tagged, asap.clone()]);
+        assert!(
+            scope.is_off_topic_or_clashing(&asap),
+            "A$AP Rocky should be off-scope for a J-Pop YOASOBI seed"
+        );
+        assert!(!scope.matches_external_candidate(&asap));
+    }
+
+    #[test]
     fn radio_scope_stays_in_seed_language_scene() {
         let mk = |id: &str, title: &str, artist: &str, genre: &str| Track {
             id: id.into(),
@@ -17088,8 +17169,8 @@ mod tests {
             xmas_fam_ids
         );
         assert!(
-            xmas_fam_ids.contains(&xmas_fam_1.id.as_str())
-                && xmas_fam_ids.contains(&xmas_fam_2.id.as_str()),
+            xmas_familiar.iter().any(|t| t.song_key() == xmas_fam_1.song_key())
+                && xmas_familiar.iter().any(|t| t.song_key() == xmas_fam_2.song_key()),
             "Familiar Christmas radio should include familiar Christmas tracks: {:?}",
             xmas_fam_ids
         );
@@ -17113,8 +17194,8 @@ mod tests {
             xmas_disc_ids
         );
         assert!(
-            !xmas_disc_ids.contains(&xmas_fam_1.id.as_str())
-                && !xmas_disc_ids.contains(&xmas_fam_2.id.as_str()),
+            !xmas_discover.iter().any(|t| t.song_key() == xmas_fam_1.song_key())
+                && !xmas_discover.iter().any(|t| t.song_key() == xmas_fam_2.song_key()),
             "Discover Christmas radio should exclude familiar Christmas tracks: {:?}",
             xmas_disc_ids
         );
@@ -17144,7 +17225,11 @@ mod tests {
             "Familiar Jazz radio leaked J-Pop: {:?}",
             jazz_fam_ids
         );
-        assert!(jazz_fam_ids.contains(&jazz_fam.id.as_str()), "jazz_fam={:?}", jazz_fam_ids);
+        assert!(
+            jazz_familiar.iter().any(|t| t.song_key() == jazz_fam.song_key()),
+            "jazz_fam={:?}",
+            jazz_fam_ids
+        );
 
         let jazz_discover = taste
             .radio_next_tracks_with_mode(
@@ -17163,7 +17248,11 @@ mod tests {
             jazz_disc_ids
         );
         assert!(!jazz_disc_ids.is_empty());
-        assert!(!jazz_disc_ids.contains(&jazz_fam.id.as_str()), "jazz_disc={:?}", jazz_disc_ids);
+        assert!(
+            !jazz_discover.iter().any(|t| t.song_key() == jazz_fam.song_key()),
+            "jazz_disc={:?}",
+            jazz_disc_ids
+        );
         assert!(
             jazz_discover
                 .iter()
@@ -17201,8 +17290,8 @@ mod tests {
             pl_fam_ids
         );
         assert!(
-            pl_fam_ids.contains(&xmas_fam_1.id.as_str())
-                && pl_fam_ids.contains(&xmas_fam_2.id.as_str()),
+            pl_familiar.iter().any(|t| t.song_key() == xmas_fam_1.song_key())
+                && pl_familiar.iter().any(|t| t.song_key() == xmas_fam_2.song_key()),
             "Playlist Familiar should surface familiar Christmas tracks: {:?}",
             pl_fam_ids
         );
