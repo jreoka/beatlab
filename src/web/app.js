@@ -296,10 +296,16 @@
     nowPlayingHeartbeatTimer: null,
     recentHeard: loadRecentHeard(),
     upcomingMode: (() => {
-      const m = localStorage.getItem('beatlab_upcoming_mode');
+      let m = null;
+      try {
+        m = localStorage.getItem('beatlab_upcoming_mode');
+      } catch {}
       return ['default', 'familiar', 'discover'].includes(m) ? m : 'default';
     })(),
     radioPlaylistId: null,
+    // Tracks the listener queued by hand ("Play next" / "Add to queue"); switching the
+    // Upcoming mode replaces radio picks but keeps these.
+    userQueuedIds: new Set(),
   };
 
   function syncThemeColorMeta() {
@@ -7975,6 +7981,7 @@
       recordRecentHeard(prevTrackObj);
     }
     recordRecentHeard(track);
+    state.userQueuedIds.delete(track.id);
     const now = typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
     // Never defer audio commitment into a throttled setTimeout while backgrounded/locked.
     const isBurst =
@@ -8838,7 +8845,7 @@
         return added;
       };
 
-      let hadError = false;
+      let seedChanged = false;
       try {
         for (let attempt = 0; attempt <= retries; attempt++) {
           if (reqToken !== state.radioReqToken) return 0;
@@ -8857,18 +8864,18 @@
               scheduleWarmNextTrack();
               return added;
             }
-            hadError = false;
-          } catch {
-            hadError = true;
-          }
+          } catch {}
           if (attempt < retries) {
             await new Promise((r) => setTimeout(r, (attempt + 1) * 1500));
             if (reqToken !== state.radioReqToken) return 0;
-            if (seedId && currentTrack()?.id && currentTrack().id !== seedId) return 0;
+            if (seedId && currentTrack()?.id && currentTrack().id !== seedId) {
+              seedChanged = true;
+              return 0;
+            }
           }
         }
         if (reqToken === state.radioReqToken && state.queue.length - 1 <= state.queueIndex) {
-          state.radioError = hadError || true;
+          state.radioError = true;
         }
         return 0;
       } finally {
@@ -8878,6 +8885,9 @@
         if (reqToken === state.radioReqToken) {
           state.radioLoading = false;
           renderQueuePanel();
+          // The listener moved on while this (now stale) run was retrying, and any
+          // autofill for the new track was skipped because this run was in flight.
+          if (seedChanged) ensureUpcomingRadio();
         }
       }
     })();
@@ -9021,7 +9031,10 @@
         const recs = cacheTracks(d.tracks || []);
         const nowCur = currentTrack();
         const curId = nowCur?.id;
-        const seenIds = new Set(curId ? [curId] : []);
+        const keepLen = nowCur ? state.queueIndex + 1 : 0;
+        // Never re-queue something already played (or playing) in this queue.
+        const seenIds = new Set(state.queue.slice(0, keepLen).map((t) => t && t.id).filter(Boolean));
+        if (curId) seenIds.add(curId);
         const filtered = [];
         for (const r of recs) {
           if (r && r.id && !seenIds.has(r.id)) {
@@ -9037,13 +9050,17 @@
           return;
         }
         state.radioError = false;
-        const upcoming = state.shuffle ? shuffleArray(filtered) : filtered;
-        const keepLen = nowCur ? state.queueIndex + 1 : 0;
+        const userQueued = state.queue
+          .slice(keepLen)
+          .filter((t) => t && t.id && state.userQueuedIds.has(t.id));
+        const userQueuedIds = new Set(userQueued.map((t) => t.id));
+        const freshPicks = filtered.filter((t) => !userQueuedIds.has(t.id));
+        const upcoming = userQueued.concat(state.shuffle ? shuffleArray(freshPicks) : freshPicks);
         if (Array.isArray(state.unshuffledQueue) && nowCur) {
           const curUnshuffledIdx = state.unshuffledQueue.findIndex((t) => t.id === nowCur.id);
           const baseUnshuffled =
             curUnshuffledIdx >= 0 ? state.unshuffledQueue.slice(0, curUnshuffledIdx + 1) : [nowCur];
-          state.unshuffledQueue = baseUnshuffled.concat(filtered);
+          state.unshuffledQueue = baseUnshuffled.concat(userQueued, freshPicks);
         }
         state.queue = state.queue.slice(0, keepLen).concat(upcoming);
         saveServerQueue();
@@ -9171,11 +9188,9 @@
     }
 
     if (state.queueIndex + 1 < state.queue.length) {
-      const next = state.queueIndex + 1;
-      if (state.autoplay && !state.radioLoading && state.queue.length - next <= 2 && cur) {
-        appendRadioTracks(cur.id);
-      }
-      return playQueueAt(next, { fromAutoSkip });
+      // playQueueAt tops up radio itself (seeded from the track that is about to play,
+      // and never while repeat-all is looping a finite queue).
+      return playQueueAt(state.queueIndex + 1, { fromAutoSkip });
     }
     if (state.repeat === 'all') {
       if (state.shuffle && state.queue.length > 1) {
@@ -13196,10 +13211,19 @@
       if (!t) return;
       haptic('success');
       if (state.queue.length === 0) return playSingle(tid);
+      const cur = currentTrack();
+      // Already coming up later: move it to next instead of queuing a duplicate.
+      const existingIdx = state.queue.findIndex((item, i) => i > state.queueIndex && item.id === tid);
+      if (existingIdx >= 0) state.queue.splice(existingIdx, 1);
       state.queue.splice(state.queueIndex + 1, 0, t);
+      state.userQueuedIds.add(tid);
       if (Array.isArray(state.unshuffledQueue)) {
-        const cur = currentTrack();
-        const curPos = cur ? state.unshuffledQueue.findIndex((item) => item.id === cur.id) : -1;
+        let curPos = cur ? state.unshuffledQueue.findIndex((item) => item.id === cur.id) : -1;
+        if (existingIdx >= 0) {
+          // Drop the upcoming copy only (not an already-played one before the current track).
+          const uIdx = state.unshuffledQueue.findIndex((item, i) => i > curPos && item.id === tid);
+          if (uIdx >= 0) state.unshuffledQueue.splice(uIdx, 1);
+        }
         state.unshuffledQueue.splice(curPos >= 0 ? curPos + 1 : 0, 0, t);
       }
       renderQueuePanel();
@@ -13213,6 +13237,7 @@
       haptic('success');
       if (state.queue.length === 0) return playSingle(tid);
       state.queue.push(t);
+      state.userQueuedIds.add(tid);
       if (Array.isArray(state.unshuffledQueue)) {
         state.unshuffledQueue.push(t);
       }
