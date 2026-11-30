@@ -6895,6 +6895,70 @@ fn strict_topic_keywords(topic: &str) -> &'static [&'static str] {
             "christmastime",
             "hanukkah",
             "kwanzaa",
+            // Traditional carols whose titles carry no "christmas"/"holiday" marker.
+            // Without these, a sparse-tagged carol seed (e.g. Sinatra's "It Came Upon
+            // a Midnight Clear") fails topic detection and the artist's non-holiday
+            // standards leak into the radio.
+            "it came upon",
+            "midnight clear",
+            "o little town",
+            "little town of bethlehem",
+            "hark the herald",
+            "herald angels",
+            "god rest ye",
+            "god rest you",
+            "all ye faithful",
+            "adeste fideles",
+            "we three kings",
+            "away in a manger",
+            "good king wenceslas",
+            "what child is this",
+            "angels we have heard",
+            "holly and the ivy",
+            "i saw three ships",
+            "bleak midwinter",
+            "once in royal",
+            "while shepherds",
+            "ding dong merrily",
+            "go tell it on the mountain",
+            "mary's boy child",
+            "do you hear what i hear",
+            "i heard the bells",
+            "o christmas tree",
+            "o tannenbaum",
+            "the most wonderful time",
+            "mele kalikimaka",
+            "silver and gold",
+            "the friendly beasts",
+            "o come o come emmanuel",
+            "the first noel",
+            "patapan",
+            "in dulci jubilo",
+            "good christian men rejoice",
+            "still still still",
+            "lo how a rose",
+            "a spotless rose",
+            "the infant king",
+            "the wexford carol",
+            "the sussex carol",
+            "the moon shines bright",
+            "a virgin most pure",
+            "the truth from above",
+            "the golden carol",
+            "the cherry tree carol",
+            "the holly bears a berry",
+            "the sans day carol",
+            "the seven joys of mary",
+            "the angel gabriel",
+            "gabriel's message",
+            "as with gladness",
+            "angels from the realms",
+            "children go where i send thee",
+            "rise up shepherd",
+            "a great and mighty wonder",
+            "unto us a child",
+            "i wonder as i wander",
+            "the snow lay round about",
         ],
         "halloween" => &[
             "halloween",
@@ -13460,6 +13524,66 @@ mod tests {
         assert!(out.iter().any(|t| t.id == "ytm:yoasobi-night"));
         assert!(!out.iter().any(|t| t.id == "dz:christmas"));
         assert!(!out.iter().any(|t| t.id == "dz:judith"));
+    }
+
+    #[tokio::test]
+    async fn carol_seed_with_sparse_tags_keeps_non_holiday_standards_out() {
+        let store = Store::open_memory().unwrap();
+        let (u, _) = store.authenticate_or_create_user("caroluser", "pw").unwrap();
+        let sources = SourceRegistry::new(
+            crate::sources::deezer::DeezerSource::new(),
+            crate::sources::ytm::YtmSource::new(),
+            crate::sources::archive::ArchiveSource::new(),
+            Arc::new(crate::sources::local::LocalSource::new(store.clone(), vec![])),
+            crate::sources::soulseek::SoulseekSource::new(store.clone(), std::env::temp_dir()),
+        );
+        let taste = TasteEngine::new(store.clone(), sources);
+
+        let mk = |id: &str, title: &str, genre: &str| Track {
+            id: id.into(),
+            source: "local".into(),
+            title: title.into(),
+            artist: "Frank Sinatra".into(),
+            genre: genre.into(),
+            bitrate: 900,
+            duration: 200,
+            ..Default::default()
+        };
+        // Carol seed with NO album/genre/mood tags: only the title can signal Christmas.
+        let seed = mk("loc:carol-seed", "It Came Upon a Midnight Clear", "");
+        // Non-holiday Sinatra standards (same artist, so the catalog supplement pulls them).
+        let standards = vec![
+            mk("loc:std-1", "Fly Me to the Moon", "Jazz"),
+            mk("loc:std-2", "My Way", "Pop"),
+            mk("loc:std-3", "Strangers in the Night", "Jazz"),
+            mk("loc:std-4", "That's Life", "Pop"),
+        ];
+        let holiday = vec![
+            mk("loc:xmas-1", "The Christmas Song", "Holiday"),
+            mk("loc:xmas-2", "White Christmas", "Holiday"),
+        ];
+        let mut all = vec![seed.clone()];
+        all.extend(standards.iter().cloned());
+        all.extend(holiday.iter().cloned());
+        store.upsert_tracks(&all).unwrap();
+
+        let upcoming = taste
+            .radio_next_tracks_with_mode(u.id, Some(&seed), &HashSet::new(), &[], 8, RadioMode::Default)
+            .await;
+        let ids: Vec<&str> = upcoming.iter().map(|t| t.id.as_str()).collect();
+        for std in &standards {
+            assert!(
+                !ids.contains(&std.id.as_str()),
+                "Carol radio leaked non-holiday standard {}: {:?}",
+                std.title,
+                ids
+            );
+        }
+        assert!(
+            upcoming.iter().all(|t| track_matches_topic(t, "christmas")),
+            "Carol radio should stay on the Christmas topic: {:?}",
+            ids
+        );
     }
 
     #[test]
