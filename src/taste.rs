@@ -6959,6 +6959,41 @@ fn strict_topic_keywords(topic: &str) -> &'static [&'static str] {
             "unto us a child",
             "i wonder as i wander",
             "the snow lay round about",
+            "baby it's cold outside",
+            "baby, it's cold outside",
+            "chestnuts roasting",
+            "marshmallow world",
+            "have yourself a merry",
+            "merry little",
+            "merry gentlemen",
+            "we wish you a merry",
+            "st. nick",
+            "saint nick",
+            "kris kringle",
+            "north pole",
+            "reindeer",
+            "snowman",
+            "nutcracker",
+            "tannenbaum",
+            "bethlehem",
+            "manger",
+            "nativity",
+            "eggnog",
+            "fa la la",
+            "twelve days of",
+            "12 days of",
+            "joyeux noel",
+            "buon natale",
+            "weihnacht",
+            "navidad",
+            "nochebuena",
+            "noche de paz",
+            "underneath the tree",
+            "walking in the air",
+            "fairytale of new york",
+            "hang your lights",
+            "santa claus",
+            "grandma got run over",
         ],
         "halloween" => &[
             "halloween",
@@ -6968,6 +7003,90 @@ fn strict_topic_keywords(topic: &str) -> &'static [&'static str] {
             "witch",
             "zombie",
             "nightmare before",
+        ],
+        _ => &[],
+    }
+}
+
+/// Secondary festive/seasonal title cues that confirm a track on a holiday album
+/// is actually a holiday song (e.g. "Hang Your Lights" on *The Pianoman at
+/// Christmas*), while keeping non-holiday bonus/compilation tracks like
+/// "Over the Rainbow" or "Somethin Stupid" out of Christmas radio.
+fn strict_topic_secondary_title_keywords(topic: &str) -> &'static [&'static str] {
+    match topic {
+        "christmas" => &[
+            "snow",
+            "winter",
+            "merry",
+            "lights",
+            "bells",
+            "bell",
+            "chimney",
+            "fireplace",
+            "hearth",
+            "festive",
+            "eve",
+            "angel",
+            "angels",
+            "shepherd",
+            "gloria",
+            "alleluia",
+            "hallelujah",
+            "emmanuel",
+            "presents",
+            "wrapping",
+            "wreath",
+            "holly",
+            "ivy",
+            "tinsel",
+            "gingerbread",
+            "candy cane",
+            "cocoa",
+            "roasting",
+            "frost",
+            "peace on earth",
+            "new year",
+            "auld lang syne",
+            "caroling",
+            "wassail",
+            "yule",
+            "solstice",
+            "star of wonder",
+            "silent",
+            "holy",
+            "wise men",
+            "three kings",
+            "tree",
+        ],
+        "halloween" => &[
+            "ghost",
+            "ghosts",
+            "vampire",
+            "dracula",
+            "frankenstein",
+            "werewolf",
+            "skeleton",
+            "skull",
+            "haunted",
+            "haunt",
+            "creep",
+            "creepy",
+            "scary",
+            "monster",
+            "goblin",
+            "ghoul",
+            "pumpkin",
+            "trick or treat",
+            "boo",
+            "thriller",
+            "nightmare",
+            "graveyard",
+            "cemetery",
+            "midnight",
+            "fright",
+            "broomstick",
+            "cauldron",
+            "spell",
         ],
         _ => &[],
     }
@@ -6986,11 +7105,35 @@ fn strict_topic_for_text(text: &str) -> Option<&'static str> {
     None
 }
 
+/// High-recall topic check across title, album, genre, and moods. Used to
+/// exclude holiday tracks from non-holiday mixes and radios.
 fn track_matches_topic(t: &Track, topic: &str) -> bool {
     let hay = format!("{} {} {} {}", t.title, t.album, t.genre, t.moods).to_lowercase();
     strict_topic_keywords(topic)
         .iter()
         .any(|kw| contains_term(&hay, kw))
+}
+
+/// High-precision topic check for *admitting* tracks into a strict topic radio
+/// (e.g. Christmas or Halloween). Compilation albums and deluxe reissues often
+/// bundle non-holiday standards ("Over the Rainbow", "Somethin Stupid") under a
+/// "Christmas" album title or "Holiday" genre; require the track's own title to
+/// carry either a primary topic keyword or (when backed by holiday album/genre
+/// metadata) a secondary festive/seasonal cue.
+fn track_is_strict_topic_track(t: &Track, topic: &str) -> bool {
+    let title_low = t.title.to_lowercase();
+    if strict_topic_keywords(topic)
+        .iter()
+        .any(|kw| contains_term(&title_low, kw))
+    {
+        return true;
+    }
+    if track_matches_topic(t, topic) {
+        return strict_topic_secondary_title_keywords(topic)
+            .iter()
+            .any(|kw| contains_term(&title_low, kw));
+    }
+    false
 }
 
 #[derive(Debug, Clone, Default)]
@@ -7556,7 +7699,7 @@ impl RadioScope {
 
     fn is_off_topic_or_clashing(&self, t: &Track) -> bool {
         if let Some(topic) = self.topic_key {
-            return !track_matches_topic(t, topic);
+            return !track_is_strict_topic_track(t, topic);
         }
         if self.off_topic_holiday(t) || self.out_of_scene(t) || self.out_of_era(t) {
             return true;
@@ -7573,7 +7716,7 @@ impl RadioScope {
 
     fn matches_external_candidate(&self, t: &Track) -> bool {
         if let Some(topic) = self.topic_key {
-            return track_matches_topic(t, topic);
+            return track_is_strict_topic_track(t, topic);
         }
         if self.off_topic_holiday(t) || self.out_of_scene(t) || self.out_of_era(t) {
             return false;
@@ -7745,7 +7888,9 @@ fn build_verified_neighborhood(
     for t in &raw.dz_radio_tracks {
         if !scope.off_topic_holiday(t)
             && !scope.out_of_era(t)
-            && scope.topic_key.map_or(true, |tp| track_matches_topic(t, tp))
+            && scope
+                .topic_key
+                .map_or(true, |tp| track_is_strict_topic_track(t, tp))
         {
             let ak = slug(&primary_artist(&t.artist));
             if !ak.is_empty() {
@@ -7757,7 +7902,9 @@ fn build_verified_neighborhood(
     for t in &raw.co_occur_tracks {
         if !scope.off_topic_holiday(t)
             && !scope.out_of_era(t)
-            && scope.topic_key.map_or(true, |tp| track_matches_topic(t, tp))
+            && scope
+                .topic_key
+                .map_or(true, |tp| track_is_strict_topic_track(t, tp))
             && (scope.genres.is_empty() || !has_genre_clash(t, "", &scope.genres))
             && !scope.out_of_scene(t)
         {
@@ -7795,9 +7942,9 @@ fn build_verified_neighborhood(
 
     let passes_verified_gate = |t: &Track| -> bool {
         if let Some(topic) = scope.topic_key {
-            // Check topic strictly against the track's own metadata; an artist's
-            // other holiday albums must never make their non-holiday tracks pass.
-            return track_matches_topic(t, topic);
+            // Check topic strictly against the track's own title (not just
+            // compilation album or artist-level holiday tags).
+            return track_is_strict_topic_track(t, topic);
         }
         if scope.off_topic_holiday(t) || scope.out_of_era(t) {
             return false;
@@ -7868,9 +8015,17 @@ fn build_verified_neighborhood(
     //    American rap in a J-rock radio) while keeping genuine native-scene tracks.
     for (idx, t) in ytm_uncorroborated {
         if let Some(topic) = scope.topic_key {
-            if !track_matches_topic(&t, topic) {
+            if !track_is_strict_topic_track(&t, topic) {
                 continue;
             }
+            if seen_keys.insert(t.song_key()) {
+                candidates.push(VerifiedCandidate {
+                    track: t,
+                    trust: CandidateTrust::VerifiedGraph,
+                    corroborated: false,
+                });
+            }
+            continue;
         }
         let checked = enrich_genre_for_check(&t);
         if scope.is_off_topic_or_clashing(&checked) {
@@ -8719,7 +8874,7 @@ impl TasteEngine {
             if let Some(topic) = neighborhood.scope.topic_key {
                 // Topic radios (e.g. Christmas/Halloween) span all artists who
                 // recorded that topic, not just one artist's related-artist graph.
-                if !track_matches_topic(&t, topic) {
+                if !track_is_strict_topic_track(&t, topic) {
                     continue;
                 }
             } else {
@@ -8838,7 +8993,7 @@ impl TasteEngine {
                     continue;
                 }
                 if let Some(topic) = neighborhood.scope.topic_key {
-                    if !track_matches_topic(&t, topic) {
+                    if !track_is_strict_topic_track(&t, topic) {
                         continue;
                     }
                 }
@@ -8903,14 +9058,47 @@ impl TasteEngine {
             .map(|(idx, cand)| {
                 let t = cand.track;
                 let trust_prior = match (cand.trust, cand.corroborated) {
-                    (CandidateTrust::VerifiedGraph, true) => 4.5,
-                    (CandidateTrust::VerifiedGraph, false) => 3.0,
+                    (CandidateTrust::VerifiedGraph, true) => 5.0,
+                    (CandidateTrust::VerifiedGraph, false) => 3.2,
                     (CandidateTrust::SingleSourceLive, _) => 0.0,
                 };
-                let sim_prior = ((total - idx as f64) / total) * 3.5;
+                // Top-heavy position prior so the highest-confidence radio matches
+                // stay near the top instead of getting scrambled with deep tail picks.
+                let rank_frac = (total - idx as f64) / total;
+                let sim_prior = (rank_frac * 3.5) + (rank_frac * rank_frac * 2.0);
                 let user_fit = if user_id > 0 {
-                    score_track_core(&t, &sctx.prof, &sctx.stats, score_mode) * 0.45
+                    score_track_core(&t, &sctx.prof, &sctx.stats, score_mode) * 0.55
                         + n_scores.get(idx).copied().unwrap_or(0.0) * n_w
+                } else {
+                    0.0
+                };
+                // In Default mode, favor unheard tracks from artists the listener
+                // already enjoys so suggestions feel grounded rather than overly
+                // adventurous (Discover stays open to brand-new artists).
+                let known_artist_bonus = if user_id > 0 && mode == RadioMode::Default {
+                    let ak = crate::models::artist_taste_key(&t.artist);
+                    let w = sctx
+                        .prof
+                        .artist_affinity
+                        .get(&ak)
+                        .copied()
+                        .or_else(|| {
+                            sctx.prof
+                                .artist_slug_affinity
+                                .get(&slug(&primary_artist(&t.artist)))
+                                .copied()
+                        })
+                        .unwrap_or(0.0);
+                    if w > 0.0 {
+                        (w.ln_1p() * 1.1).min(2.2)
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                };
+                let clutter_penalty = if is_radio_tribute_or_novelty_clutter(seed, &t) {
+                    5.0
                 } else {
                     0.0
                 };
@@ -8939,7 +9127,9 @@ impl TasteEngine {
                 };
                 let temp_recent_penalty = recent_penalties.penalty_for(&t);
                 (
-                    trust_prior + sim_prior + user_fit + mode_adj - temp_recent_penalty,
+                    trust_prior + sim_prior + user_fit + known_artist_bonus + mode_adj
+                        - clutter_penalty
+                        - temp_recent_penalty,
                     t,
                 )
             })
@@ -8964,10 +9154,12 @@ impl TasteEngine {
                 .sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
             recent_scored
                 .sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+            // Weave 1 fresh : 1 familiar in Default so it feels comfortable and
+            // cohesive rather than overly adventurous (Discover stays 100% fresh).
             let mut woven = interleave_fresh_and_familiar(
                 unheard_scored.into_iter().map(|(_, t)| t).collect(),
                 familiar_scored.into_iter().map(|(_, t)| t).collect(),
-                2,
+                1,
             );
             woven.extend(recent_scored.into_iter().map(|(_, t)| t));
             return dedup_and_interleave_fill_with_min_cap(woven, count, 1);
@@ -9487,7 +9679,7 @@ impl TasteEngine {
                 let mut woven = interleave_fresh_and_familiar(
                     unheard_scored.into_iter().map(|(_, t)| t).collect(),
                     familiar_scored.into_iter().map(|(_, t)| t).collect(),
-                    2,
+                    1,
                 );
                 woven.extend(recent_scored.into_iter().map(|(_, t)| t));
                 return dedup_and_interleave_fill_with_min_cap(woven, count, 1);
@@ -14010,9 +14202,33 @@ fn interleaved_capacity(tracks: &[Track], limit: usize, max_per_artist: usize) -
     total
 }
 
+fn is_radio_tribute_or_novelty_clutter(seed: &Track, t: &Track) -> bool {
+    let seed_low = format!("{} {} {}", seed.title, seed.artist, seed.album).to_lowercase();
+    let cand_low = format!("{} {} {}", t.title, t.artist, t.album).to_lowercase();
+    const CLUTTER_MARKERS: &[&str] = &[
+        "karaoke",
+        "tribute to",
+        "originally performed",
+        "made famous by",
+        "music box",
+        "lullaby version",
+        "lullaby renditions",
+        "8-bit",
+        "chiptune",
+        "piano cover",
+        "acoustic cover",
+        "jazz quartett",
+        "cover band",
+        "soundalike",
+    ];
+    CLUTTER_MARKERS
+        .iter()
+        .any(|m| cand_low.contains(m) && !seed_low.contains(m))
+}
+
 fn default_radio_variety_jitter() -> f64 {
     use rand::Rng;
-    rand::thread_rng().gen_range(0.0..1.4)
+    rand::thread_rng().gen_range(0.0..0.45)
 }
 
 fn play_count_fatigue(t: &Track, sctx: &ScoringContext) -> f64 {
@@ -14027,7 +14243,7 @@ fn play_count_fatigue(t: &Track, sctx: &ScoringContext) -> f64 {
     if plays <= 0.0 {
         0.0
     } else {
-        (plays.ln_1p() * 0.9).min(2.8)
+        (plays.ln_1p() * 0.35).min(1.0)
     }
 }
 
@@ -15380,6 +15596,125 @@ mod tests {
             .candidates
             .iter()
             .any(|c| c.track.id == "co" && c.trust == CandidateTrust::VerifiedGraph && c.corroborated));
+    }
+
+    #[test]
+    fn christmas_radio_rejects_non_holiday_songs_bundled_on_christmas_compilations() {
+        let mk = |id: &str, title: &str, artist: &str, album: &str, genre: &str| Track {
+            id: id.into(),
+            source: "ytm".into(),
+            title: title.into(),
+            artist: artist.into(),
+            album: album.into(),
+            genre: genre.into(),
+            ..Default::default()
+        };
+        let seed = mk(
+            "ytm:seed",
+            "Have Yourself A Merry Little Christmas (Remastered)",
+            "Frank Sinatra",
+            "A Jolly Christmas From Frank Sinatra",
+            "Holiday",
+        );
+        // Non-Christmas tracks bundled onto Christmas compilation albums / Holiday genre.
+        let over_rainbow = mk(
+            "ytm:rainbow",
+            "Over the Rainbow",
+            "Frank Sinatra",
+            "Ultimate Christmas",
+            "Holiday",
+        );
+        let somethin_stupid = mk(
+            "ytm:stupid",
+            "Somethin Stupid",
+            "Michael Bubble",
+            "Christmas Hits & Classics",
+            "Holiday",
+        );
+        // Genuine Christmas songs (primary title cue or secondary festive cue + Christmas album).
+        let last_xmas = mk("ytm:last", "Last Christmas", "Wham!", "Music from the Edge", "Pop");
+        let hang_lights = mk(
+            "ytm:lights",
+            "Hang Your Lights",
+            "Jamie Cullum",
+            "The Pianoman at Christmas",
+            "Holiday",
+        );
+        let winter_wonder = mk(
+            "ytm:winter",
+            "Winter Wonderland",
+            "Laufey",
+            "A Very Laufey Holiday",
+            "Jazz",
+        );
+
+        let raw = RawSeedNeighborhood {
+            ytm_tracks: vec![
+                over_rainbow.clone(),
+                somethin_stupid.clone(),
+                last_xmas.clone(),
+                hang_lights.clone(),
+                winter_wonder.clone(),
+            ],
+            dz_radio_tracks: vec![over_rainbow.clone()],
+            dz_related_artists: vec![
+                ArtistSummary {
+                    id: "art:dean".into(),
+                    name: "Dean Martin".into(),
+                    deezer_id: "1".into(),
+                    ..Default::default()
+                },
+                ArtistSummary {
+                    id: "art:bing".into(),
+                    name: "Bing Crosby".into(),
+                    deezer_id: "2".into(),
+                    ..Default::default()
+                },
+                ArtistSummary {
+                    id: "art:tony".into(),
+                    name: "Tony Bennett".into(),
+                    deezer_id: "3".into(),
+                    ..Default::default()
+                },
+                ArtistSummary {
+                    id: "art:nat".into(),
+                    name: "Nat King Cole".into(),
+                    deezer_id: "4".into(),
+                    ..Default::default()
+                },
+                ArtistSummary {
+                    id: "art:perry".into(),
+                    name: "Perry Como".into(),
+                    deezer_id: "5".into(),
+                    ..Default::default()
+                },
+            ],
+            co_occur_tracks: vec![],
+        };
+
+        let neighborhood = build_verified_neighborhood(&seed, raw, &[], &HashMap::new());
+        assert_eq!(neighborhood.scope.topic_key, Some("christmas"));
+        let ids: Vec<&str> = neighborhood
+            .candidates
+            .iter()
+            .map(|c| c.track.id.as_str())
+            .collect();
+        assert!(
+            !ids.contains(&"ytm:rainbow") && !ids.contains(&"ytm:stupid"),
+            "non-Christmas compilation tracks must be excluded from Christmas radio: {:?}",
+            ids
+        );
+        assert!(
+            ids.contains(&"ytm:last")
+                && ids.contains(&"ytm:lights")
+                && ids.contains(&"ytm:winter"),
+            "genuine Christmas songs across artists must be kept: {:?}",
+            ids
+        );
+        assert!(neighborhood.scope.is_off_topic_or_clashing(&over_rainbow));
+        assert!(neighborhood.scope.is_off_topic_or_clashing(&somethin_stupid));
+        assert!(!neighborhood.scope.matches_external_candidate(&over_rainbow));
+        assert!(!neighborhood.scope.matches_external_candidate(&somethin_stupid));
     }
 
     #[test]
@@ -19193,7 +19528,7 @@ mod tests {
             .map(|t| slug(&primary_artist(&t.artist)))
             .collect();
         assert!(
-            bal_fresh >= 10 && bal_familiar >= 4,
+            bal_fresh >= 7 && bal_familiar >= 6,
             "Default should weave fresh ({bal_fresh}) and familiar ({bal_familiar}) tracks"
         );
         assert_eq!(
