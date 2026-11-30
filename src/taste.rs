@@ -7173,10 +7173,19 @@ impl RadioScope {
 
         let mut genres = split_genres(&seed.genre);
         if genres.is_empty() {
+            // The seed artist's own catalog is authoritative; a drifted live-radio
+            // neighborhood must not be allowed to define the scope for it.
             let mut counts: HashMap<String, usize> = HashMap::new();
-            for t in sims {
+            for t in artist_catalog {
                 for g in split_genres(&t.genre) {
                     *counts.entry(g).or_insert(0) += 1;
+                }
+            }
+            if counts.is_empty() {
+                for t in sims {
+                    for g in split_genres(&t.genre) {
+                        *counts.entry(g).or_insert(0) += 1;
+                    }
                 }
             }
             let mut ranked: Vec<(String, usize)> = counts.into_iter().collect();
@@ -7267,6 +7276,11 @@ impl RadioScope {
         }
     }
 
+    fn in_neighborhood(&self, t: &Track) -> bool {
+        let pa = slug(&primary_artist(&t.artist));
+        !pa.is_empty() && (self.artists.contains(&pa) || self.related_artists.contains(&pa))
+    }
+
     fn out_of_scene(&self, t: &Track) -> bool {
         let Some(fam) = self.scene else {
             return false;
@@ -7276,8 +7290,7 @@ impl RadioScope {
         }
         // Romanized/untagged tracks from artists already established in the
         // seed's on-scene neighborhood still qualify.
-        let pa = slug(&primary_artist(&t.artist));
-        !self.artists.contains(&pa) && !self.related_artists.contains(&pa)
+        !self.in_neighborhood(t)
     }
 
     // Holiday music is a strict topic: unless the radio locked onto it, keep
@@ -7290,39 +7303,53 @@ impl RadioScope {
                 .any(|topic| track_matches_topic(t, topic))
     }
 
+    /// `has_genre_clash` treats a track with no genre tag as neutral, so an
+    /// untagged track from an unrelated artist can drift into a genre-locked
+    /// radio as the occasional "odd one out" (live radio is full of sparse YTM
+    /// results). Only trust an untagged track when the seed's own neighborhood
+    /// or a locked language scene independently proves its affinity.
+    fn genre_unproven(&self, t: &Track) -> bool {
+        split_genres(&t.genre).is_empty() && self.scene.is_none() && !self.in_neighborhood(t)
+    }
+
     fn is_off_topic_or_clashing(&self, t: &Track) -> bool {
         if let Some(topic) = self.topic_key {
             return !track_matches_topic(t, topic);
         }
-        if self.off_topic_holiday(t) {
+        if self.off_topic_holiday(t) || self.out_of_scene(t) {
             return true;
         }
-        if self.out_of_scene(t) {
-            return true;
+        if self.genres.is_empty() {
+            return false;
         }
-        !self.genres.is_empty() && has_genre_clash(t, "", &self.genres)
+        has_genre_clash(t, "", &self.genres) || self.genre_unproven(t)
     }
 
     fn matches_external_candidate(&self, t: &Track) -> bool {
         if let Some(topic) = self.topic_key {
             return track_matches_topic(t, topic);
         }
-        if self.off_topic_holiday(t) {
+        if self.off_topic_holiday(t) || self.out_of_scene(t) {
             return false;
         }
-        if self.out_of_scene(t) {
-            return false;
+        if self.genres.is_empty() {
+            return self.in_neighborhood(t);
         }
-        let pa = slug(&primary_artist(&t.artist));
-        let in_neighborhood = !pa.is_empty()
-            && (self.artists.contains(&pa) || self.related_artists.contains(&pa));
-        if !self.genres.is_empty() {
-            if has_genre_clash(t, "", &self.genres) {
-                return false;
-            }
-            return !split_genres(&t.genre).is_empty() || in_neighborhood;
+        !has_genre_clash(t, "", &self.genres) && !self.genre_unproven(t)
+    }
+
+    /// Drops every track that clashes with the locked topic/scene/genre. An
+    /// empty scope (e.g. a seed with no recoverable signal) leaves the pool
+    /// untouched; once the scope has any signal it is authoritative, even when
+    /// that means returning an empty pool rather than keeping off-scope drift.
+    fn filter_tracks(&self, tracks: Vec<Track>) -> Vec<Track> {
+        if self.topic_key.is_none() && self.scene.is_none() && self.genres.is_empty() {
+            return tracks;
         }
-        in_neighborhood
+        tracks
+            .into_iter()
+            .filter(|t| !self.is_off_topic_or_clashing(t))
+            .collect()
     }
 }
 
@@ -7567,16 +7594,7 @@ impl TasteEngine {
                 dedup_candidates.push(t);
             }
         }
-        if scope.topic_key.is_some() || !scope.genres.is_empty() {
-            let on_scope: Vec<Track> = dedup_candidates
-                .iter()
-                .filter(|t| !scope.is_off_topic_or_clashing(t))
-                .cloned()
-                .collect();
-            if !on_scope.is_empty() {
-                dedup_candidates = on_scope;
-            }
-        }
+        dedup_candidates = scope.filter_tracks(dedup_candidates);
 
         let n_scores = self.neural_scores(
             user_id,
@@ -7982,6 +8000,11 @@ impl TasteEngine {
                 if is_strongly_disliked(t, &sctx.prof, &sctx.stats) {
                     continue;
                 }
+                // Only on-scope neighbors enter the pool (and the seen sets), so
+                // off-scope live-radio drift can't block a later on-scope match.
+                if scope.is_off_topic_or_clashing(t) {
+                    continue;
+                }
                 if seen_ids.contains(&t.id) {
                     continue;
                 }
@@ -7992,17 +8015,6 @@ impl TasteEngine {
                 seen_ids.insert(t.id.clone());
                 seen_keys.insert(key);
                 filtered.push(t.clone());
-            }
-
-            if scope.topic_key.is_some() || scope.scene.is_some() || !scope.genres.is_empty() {
-                let on_scope: Vec<Track> = filtered
-                    .iter()
-                    .filter(|t| !scope.is_off_topic_or_clashing(t))
-                    .cloned()
-                    .collect();
-                if scope.topic_key.is_some() || scope.scene.is_some() || !on_scope.is_empty() {
-                    filtered = on_scope;
-                }
             }
 
             // Expand via parallel live radio hops on distinct related artists whenever the
@@ -13835,6 +13847,75 @@ mod tests {
     }
 
     #[test]
+    fn genre_locked_scope_rejects_untagged_off_genre_drift() {
+        let mk = |id: &str, title: &str, artist: &str, genre: &str| Track {
+            id: id.into(),
+            source: "ytm".into(),
+            title: title.into(),
+            artist: artist.into(),
+            genre: genre.into(),
+            ..Default::default()
+        };
+        let seed = mk("ytm:seed", "Neon Skyline", "Pulse Array", "Electronic");
+        let scope = RadioScope::from_seed(&seed, &[]);
+        assert!(!scope.genres.is_empty());
+        assert!(scope.scene.is_none());
+
+        // `has_genre_clash` treats untagged tracks as neutral, which used to let
+        // sparse live-radio results from unrelated artists become the odd ones out.
+        let tagged_rap = mk("ytm:rap", "Sicko Mode", "A$AP Rocky", "Hip-Hop");
+        let untagged_rap = mk("ytm:rap2", "Money Trees", "Kendrick Lamar", "");
+        assert!(scope.is_off_topic_or_clashing(&tagged_rap));
+        assert!(
+            scope.is_off_topic_or_clashing(&untagged_rap),
+            "untagged off-genre live-radio drift must not pass a genre-locked scope"
+        );
+        assert!(!scope.matches_external_candidate(&untagged_rap));
+        assert!(scope
+            .filter_tracks(vec![tagged_rap, untagged_rap.clone()])
+            .is_empty());
+
+        // An untagged track from the seed's own artist is still trusted.
+        let own = mk("ytm:own", "B-Side", "Pulse Array", "");
+        assert!(!scope.is_off_topic_or_clashing(&own));
+        assert!(scope.matches_external_candidate(&own));
+
+        // A drifted neighborhood must not register new "related" artists either.
+        let drifted_scope = RadioScope::from_seed(&seed, &[untagged_rap.clone()]);
+        assert!(!drifted_scope.related_artists.contains(&slug("Kendrick Lamar")));
+
+        // A scene lock independently confirms on-scene untagged neighbors.
+        let jp_seed = mk("ytm:jpseed", "夜に駆ける", "YOASOBI", "J-Pop");
+        let jp_scope = RadioScope::from_seed(&jp_seed, &[]);
+        assert_eq!(jp_scope.scene.map(|f| f.key), Some("japanese"));
+        let kana = mk("ytm:kana", "ドライフラワー", "優里", "");
+        assert!(!jp_scope.is_off_topic_or_clashing(&kana));
+        assert!(jp_scope.is_off_topic_or_clashing(&untagged_rap));
+    }
+
+    #[test]
+    fn scope_filter_keeps_no_off_scope_track_even_when_every_candidate_drifts() {
+        let mk = |id: &str, genre: &str| Track {
+            id: id.into(),
+            source: "ytm".into(),
+            title: format!("Song {id}"),
+            artist: "Drift Artist".into(),
+            genre: genre.into(),
+            ..Default::default()
+        };
+        let seed = mk("seed", "Electronic");
+        let scope = RadioScope::from_seed(&seed, &[]);
+        let drift: Vec<Track> = (0..4).map(|i| mk(&format!("drift-{i}"), "Heavy Metal")).collect();
+        // The old code kept the whole pool when the on-scope subset was empty.
+        assert!(
+            scope.filter_tracks(drift.clone()).is_empty(),
+            "a genre-only scope must drop every off-genre candidate"
+        );
+        // An empty scope (seedless radio) is intentionally left unrestricted.
+        assert_eq!(RadioScope::default().filter_tracks(drift).len(), 4);
+    }
+
+    #[test]
     fn romanized_seed_recovers_scene_from_artist_catalog_discography() {
         let mk = |id: &str, title: &str, artist: &str, genre: &str| Track {
             id: id.into(),
@@ -17652,12 +17733,13 @@ mod tests {
             "Synth Artist 1",
             "Electronic",
         ));
-        // 22 unheard Electronic tracks across 8 artists (2-3 songs per artist).
+        // 22 unheard Electronic tracks across distinct artists, so the 2:1 fresh/familiar
+        // weave below doesn't depend on untagged live-radio noise for artist diversity.
         for i in 0..22 {
             tracks.push(mk(
                 &format!("loc:new-{i}"),
                 &format!("Fresh Discovery {i}"),
-                &format!("New Synth {}", (i % 8) + 1),
+                &format!("New Synth {}", i + 1),
                 "Electronic",
             ));
         }
@@ -17694,6 +17776,17 @@ mod tests {
         assert_eq!(def.len(), 18, "Default should fill 18 upcoming tracks");
         assert_eq!(fam.len(), 18, "Familiar should fill 18 upcoming tracks");
         assert_eq!(disc.len(), 18, "Discover should fill 18 upcoming tracks");
+        // Untagged live-radio noise must not pad a genre-locked upcoming queue:
+        // without a genre tag or an established neighborhood there is no proof
+        // it belongs to this artist's Electronic radio.
+        for t in def.iter().chain(fam.iter()).chain(disc.iter()) {
+            assert!(
+                !t.genre.trim().is_empty(),
+                "seeded radio leaked an untagged track: {} ({})",
+                t.id,
+                t.title
+            );
+        }
 
         // Discover must exclude familiar tracks, cross-source duplicates of familiar tracks, and Heavy Metal.
         for t in &disc {
