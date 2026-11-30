@@ -246,41 +246,6 @@ fn instant_mix_spec_kv_key(user_id: i64, norm_query: &str) -> String {
     format!("llm:instant_spec:v2:{user_id}:{}", slug(norm_query))
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct LlmSectionTitles {
-    #[serde(default)]
-    pub mixed_for_you: String,
-    #[serde(default)]
-    pub made_for_you: String,
-    #[serde(default)]
-    pub recent: String,
-    #[serde(default)]
-    pub related_tracks: String,
-    #[serde(default)]
-    pub recommended_artists: String,
-    #[serde(default)]
-    pub moods: String,
-    #[serde(default)]
-    pub decades: String,
-    #[serde(default)]
-    pub discovery: String,
-    #[serde(default)]
-    pub trending: String,
-    #[serde(default)]
-    pub albums: String,
-    #[serde(default)]
-    pub artists: String,
-    #[serde(default)]
-    pub genres: String,
-    #[serde(default)]
-    pub charts: String,
-    #[serde(default)]
-    pub featured_artists: String,
-    #[serde(default)]
-    pub chart_albums: String,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LlmDailyMixSpec {
@@ -476,14 +441,10 @@ pub struct DailyLlmExperience {
     pub home_greeting: String,
     #[serde(default)]
     pub home_greetings: LlmHomeGreetings,
-    #[serde(default)]
-    pub explore_title: String,
     pub home_tagline: String,
     pub explore_tagline: String,
     #[serde(default)]
     pub taste_portrait: LlmTastePortrait,
-    #[serde(default)]
-    pub sections: LlmSectionTitles,
     #[serde(default)]
     pub daily_mixes: Vec<LlmDailyMixSpec>,
     #[serde(default)]
@@ -918,7 +879,7 @@ impl LlmCurator {
         );
 
         // Save the experience first so even if a source search times out partway,
-        // custom sections & on-demand Explore mixes are already available.
+        // custom mixes & on-demand Explore mixes are already available.
         Self::save_experience(&taste.store, user_id, &experience);
 
         // Record when this edition's day ends in the listener's local timezone, so the
@@ -1854,7 +1815,7 @@ from scratch so the app feels freshly hand-crafted around their exact taste toda
 - A sharp, grounded Stats Taste Portrait (`tastePortrait`: bespoke listener title, 1-2 sentence reflection on their actual listening DNA, and 3-4 crisp editorial trait chips)\n\n\
 Style guidelines:\n\
 - Be genuinely creative, musical, grounded, and specific to their actual taste (artists, scenes, eras, playlists, chronotype, day of week/season). Avoid generic cliches, cringe slang, or emojis (no emojis at all — keep typography clean and editorial).\n\
-- NEVER mention a specific clock hour (like \"6 PM\", \"Six o'clock\", \"2 AM\", \"8:00\") in `homeGreeting`, `homeGreetings`, `homeTagline`, `exploreTagline`, or any `sections` heading. Use broad time-of-day phrasing (\"morning\", \"afternoon\", \"evening\", \"late night\") or timeless phrasing so the app feels right no matter when the listener opens it.\n\
+- NEVER mention a specific clock hour (like \"6 PM\", \"Six o'clock\", \"2 AM\", \"8:00\") in `homeGreeting`, `homeGreetings`, `homeTagline`, or `exploreTagline`. Use broad time-of-day phrasing (\"morning\", \"afternoon\", \"evening\", \"late night\") or timeless phrasing so the app feels right no matter when the listener opens it.\n\
 - Never repeat yesterday's mix, mood, era, or category names.\n\
 - Every mix, mood, and era you design will be populated with REAL playable songs by Beatlab's search & taste engine using your `query`/`seedQueries`, `seedArtists`, `genres`, `mood`, and `yearRange`. Therefore:\n\
   * `query` / `seedQueries` MUST be crisp, realistic 2-4 word music search/playlist queries that return real curated playlists on Deezer/YouTube Music (e.g., \"japanese jazz fusion\", \"japanese city pop\", \"90s shoegaze\", \"melodic house\", \"indie folk acoustic\", \"uk garage classics\", \"dark synthwave\"). Whenever a mix is regional or language-specific (e.g. Japanese, Korean, French, Brazilian), ALWAYS include that qualifier in both `query` and `genres`.\n\
@@ -1943,30 +1904,12 @@ Return a JSON object with this exact shape:
     "evening": "Evening greeting line for Home (no specific clock hour, e.g. 'Evening signal, cross')",
     "lateNight": "Late-night greeting line for Home (no specific clock hour, e.g. 'Late-night signal, cross')"
   },
-  "exploreTitle": "Custom title for the Explore page (2-4 words, e.g. 'Tonight's Crate' or 'Sonic Atlas')",
   "homeTagline": "One crisp editorial sentence under the Home greeting tailored to today & their taste",
   "exploreTagline": "One crisp editorial sentence under the Explore heading",
   "tastePortrait": {
     "title": "Bespoke 2-4 word listener persona title (e.g. 'Nocturnal City-Pop Archivist')",
     "summary": "1-2 crisp editorial sentences reflecting their actual taste patterns, favorite scenes, and listening rhythm (no emojis, no clock hours)",
     "traits": ["Short trait chip 1", "Short trait chip 2", "Short trait chip 3"]
-  },
-  "sections": {
-    "mixedForYou": "Custom heading for Daily Mixes rail (2-4 words)",
-    "madeForYou": "Custom heading for Made For You rail (2-4 words)",
-    "recent": "Custom heading for Recently Played (2-4 words)",
-    "relatedTracks": "Custom heading for Related Tracks (2-5 words)",
-    "recommendedArtists": "Custom heading for Artists You Might Like (2-5 words)",
-    "moods": "Custom heading for Moods & Vibes (2-4 words)",
-    "decades": "Custom heading for Era & Time Machine mixes (2-4 words)",
-    "discovery": "Custom heading for Fresh Discovery Picks (2-4 words)",
-    "trending": "Custom heading for Trending Now (2-4 words)",
-    "albums": "Custom heading for Popular Albums (2-4 words)",
-    "artists": "Custom heading for Top Artists (2-4 words)",
-    "genres": "Custom heading for Genres & Scenes (2-4 words)",
-    "featuredArtists": "Custom heading for Featured Artists on Explore (2-4 words)",
-    "chartAlbums": "Custom heading for Chart Albums on Explore (2-4 words)",
-    "charts": "Custom heading for Top 30 Charts on Explore (2-4 words)"
   },
   "dailyMixes": [
     {
@@ -2061,7 +2004,6 @@ Return a JSON object with this exact shape:
   ]
 }
 Requirements (fill EVERY array completely — do NOT return just 1 example item):
-- Provide ALL fields in `sections` with fresh, creative editorial headings.
 - Provide exactly 4 complete items in `dailyMixes` with `part` values `"1"`, `"2"`, `"3"`, `"supermix"`.
 - Provide all 6 keys in `autoMixOverrides`.
 - Provide 3 distinct categories in `exploreCategories`, each with 3 to 4 mixes (9-12 total custom Explore mixes).
@@ -2085,15 +2027,11 @@ struct RawLlmResponse {
     #[serde(default)]
     home_greetings: LlmHomeGreetings,
     #[serde(default)]
-    explore_title: String,
-    #[serde(default)]
     home_tagline: String,
     #[serde(default)]
     explore_tagline: String,
     #[serde(default)]
     taste_portrait: LlmTastePortrait,
-    #[serde(default)]
-    sections: LlmSectionTitles,
     #[serde(default)]
     daily_mixes: Vec<RawDailyMix>,
     #[serde(default)]
@@ -2565,31 +2503,12 @@ fn sanitize_experience(
         evening: clean_text(&raw.home_greetings.evening, 72),
         late_night: clean_text(&raw.home_greetings.late_night, 72),
     };
-    let explore_title = clean_text(&raw.explore_title, 48);
     let home_tagline = clean_text(&raw.home_tagline, 160);
     let explore_tagline = clean_text(&raw.explore_tagline, 160);
     let taste_portrait = LlmTastePortrait {
         title: clean_text(&raw.taste_portrait.title, 48),
         summary: clean_text(&raw.taste_portrait.summary, 240),
         traits: clean_list(raw.taste_portrait.traits, 4, 28),
-    };
-
-    let sections = LlmSectionTitles {
-        mixed_for_you: clean_text(&raw.sections.mixed_for_you, 42),
-        made_for_you: clean_text(&raw.sections.made_for_you, 42),
-        recent: clean_text(&raw.sections.recent, 42),
-        related_tracks: clean_text(&raw.sections.related_tracks, 42),
-        recommended_artists: clean_text(&raw.sections.recommended_artists, 42),
-        moods: clean_text(&raw.sections.moods, 42),
-        decades: clean_text(&raw.sections.decades, 42),
-        discovery: clean_text(&raw.sections.discovery, 42),
-        trending: clean_text(&raw.sections.trending, 42),
-        albums: clean_text(&raw.sections.albums, 42),
-        artists: clean_text(&raw.sections.artists, 42),
-        genres: clean_text(&raw.sections.genres, 42),
-        charts: clean_text(&raw.sections.charts, 42),
-        featured_artists: clean_text(&raw.sections.featured_artists, 42),
-        chart_albums: clean_text(&raw.sections.chart_albums, 42),
     };
 
     // Normalize daily mixes to canonical parts ["1", "2", "3", "supermix"].
@@ -2945,11 +2864,9 @@ fn sanitize_experience(
         model: model.to_string(),
         home_greeting,
         home_greetings,
-        explore_title,
         home_tagline,
         explore_tagline,
         taste_portrait,
-        sections,
         daily_mixes,
         auto_mix_overrides,
         explore_categories,
@@ -3151,18 +3068,8 @@ mod tests {
         let llm_reply = json!({
             "editionTitle": "Midnight Neon Edition",
             "homeGreeting": "After-hours signal, alice",
-            "exploreTitle": "Tonight's Crate",
             "homeTagline": "Crisp synth hooks and late-night guitars tuned to your week.",
             "exploreTagline": "Fresh detours hand-picked overnight.",
-            "sections": {
-                "quickPicks": "Jump Right In",
-                "newReleases": "Fresh Off The Press",
-                "mixedForYou": "Tonight's Custom Mixes",
-                "madeForYou": "Your Signature Stacks",
-                "moods": "Headspaces",
-                "decades": "Time Machine Detours",
-                "genres": "Scenes In Orbit"
-            },
             "dailyMixes": [
                 {
                     "part": "1",
@@ -3371,7 +3278,6 @@ mod tests {
         let exp = LlmCurator::load_experience(&store, user.id).unwrap();
         assert_eq!(exp.edition_title, "Midnight Neon Edition");
         assert_eq!(exp.home_greeting, "After-hours signal, alice");
-        assert_eq!(exp.explore_title, "Tonight's Crate");
         assert_eq!(exp.explore_categories.len(), 1);
         assert_eq!(exp.explore_categories[0].mixes[0].key, "llm-tokyo-midnight");
         assert_eq!(exp.custom_moods.len(), 1);

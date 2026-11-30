@@ -3246,10 +3246,8 @@ fn llm_meta_json(exp: Option<&crate::llm::DailyLlmExperience>) -> Value {
         "generatedAt": e.generated_at,
         "homeGreeting": e.home_greeting,
         "homeGreetings": e.home_greetings,
-        "exploreTitle": e.explore_title,
         "homeTagline": e.home_tagline,
         "exploreTagline": e.explore_tagline,
-        "sections": e.sections,
         "featuredGenres": e.featured_genres,
         "searchPrompts": e.search_prompts,
     })
