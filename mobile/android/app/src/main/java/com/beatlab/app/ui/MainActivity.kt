@@ -34,8 +34,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import com.beatlab.app.data.Api
-import com.beatlab.app.data.Collection
+import com.beatlab.app.api.Api
+import com.beatlab.app.api.Collection
 import kotlinx.coroutines.launch
 
 val Accent = Color(0xFF1ED760)

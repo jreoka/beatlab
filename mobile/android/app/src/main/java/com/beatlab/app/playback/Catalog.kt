@@ -4,10 +4,10 @@ import android.net.Uri
 import android.os.Bundle
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
-import com.beatlab.app.data.Api
-import com.beatlab.app.data.Collection
-import com.beatlab.app.data.CollectionKind
-import com.beatlab.app.data.Track
+import com.beatlab.app.api.Api
+import com.beatlab.app.api.Collection
+import com.beatlab.app.api.CollectionKind
+import com.beatlab.app.api.Track
 import java.util.concurrent.ConcurrentHashMap
 
 /**

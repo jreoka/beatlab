@@ -6,7 +6,7 @@ import android.database.Cursor
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.util.Base64
-import com.beatlab.app.data.Api
+import com.beatlab.app.api.Api
 import okhttp3.Request
 import java.io.File
 import java.io.FileNotFoundException

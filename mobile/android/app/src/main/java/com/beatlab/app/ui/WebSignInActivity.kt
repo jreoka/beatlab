@@ -7,7 +7,7 @@ import android.os.Looper
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.ComponentActivity
-import com.beatlab.app.data.Api
+import com.beatlab.app.api.Api
 
 /**
  * Fallback sign-in through the web player for flows the native form can't

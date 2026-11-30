@@ -7,7 +7,7 @@ import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
-import com.beatlab.app.data.Track
+import com.beatlab.app.api.Track
 import com.beatlab.app.playback.Catalog
 import com.beatlab.app.playback.PlaybackService
 import com.google.common.util.concurrent.MoreExecutors
