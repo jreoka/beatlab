@@ -250,10 +250,6 @@ fn instant_mix_spec_kv_key(user_id: i64, norm_query: &str) -> String {
 #[serde(rename_all = "camelCase")]
 pub struct LlmSectionTitles {
     #[serde(default)]
-    pub quick_picks: String,
-    #[serde(default)]
-    pub new_releases: String,
-    #[serde(default)]
     pub mixed_for_you: String,
     #[serde(default)]
     pub made_for_you: String,
@@ -1956,8 +1952,6 @@ Return a JSON object with this exact shape:
     "traits": ["Short trait chip 1", "Short trait chip 2", "Short trait chip 3"]
   },
   "sections": {
-    "quickPicks": "Custom heading for Quick Picks (2-4 words)",
-    "newReleases": "Custom heading for New Releases (2-4 words)",
     "mixedForYou": "Custom heading for Daily Mixes rail (2-4 words)",
     "madeForYou": "Custom heading for Made For You rail (2-4 words)",
     "recent": "Custom heading for Recently Played (2-4 words)",
@@ -2581,8 +2575,6 @@ fn sanitize_experience(
     };
 
     let sections = LlmSectionTitles {
-        quick_picks: clean_text(&raw.sections.quick_picks, 42),
-        new_releases: clean_text(&raw.sections.new_releases, 42),
         mixed_for_you: clean_text(&raw.sections.mixed_for_you, 42),
         made_for_you: clean_text(&raw.sections.made_for_you, 42),
         recent: clean_text(&raw.sections.recent, 42),
