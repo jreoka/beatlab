@@ -1333,7 +1333,11 @@ impl TasteEngine {
         }
         let filtered: Vec<Track> = candidates
             .iter()
-            .filter(|t| !is_strongly_disliked(t, &sctx.prof, &sctx.stats))
+            .filter(|t| {
+                !is_strongly_disliked(t, &sctx.prof, &sctx.stats)
+                    && (is_familiar_track(t, &sctx.prof, &sctx.stats)
+                        || !is_mix_clutter_track(t, ""))
+            })
             .cloned()
             .collect();
         let session_ctx: Vec<Track> = if user_id > 0 {
@@ -1492,11 +1496,11 @@ impl TasteEngine {
                 let st = sctx.stats.get(&t.id).copied().unwrap_or_default();
                 let key = t.song_key();
                 let heard = st.play_count > 0 || st.skip_count > 0 || heard_keys.contains(&key);
-                let known_fav = sctx.prof.starred.contains(&t.id)
-                    || sctx.prof.manual_playlist_ids.contains(&t.id)
-                    || sctx.prof.manual_playlist_song_keys.contains(&key)
-                    || sctx.prof.ratings.contains_key(&t.id);
-                !heard && !known_fav && !is_strongly_disliked(t, &sctx.prof, &sctx.stats)
+                let familiar = is_familiar_track(t, &sctx.prof, &sctx.stats);
+                !heard
+                    && !familiar
+                    && !is_strongly_disliked(t, &sctx.prof, &sctx.stats)
+                    && !is_mix_clutter_track(t, "")
             })
             .collect();
         let has_user_taste = !sctx.stats.is_empty() || profile_has_taste(&sctx.prof);
@@ -8397,8 +8401,8 @@ impl TasteEngine {
                 let is_fam = is_familiar_track(&t, &sctx.prof, &sctx.stats);
                 let fam_adj = match mode {
                     RadioMode::Discover if is_fam => -6.0,
-                    RadioMode::Default if is_fam => -1.8 - play_count_fatigue(&t, &sctx),
-                    RadioMode::Default => 0.4,
+                    RadioMode::Default if is_fam => -play_count_fatigue(&t, &sctx),
+                    RadioMode::Default => 0.2,
                     _ => 0.0,
                 };
                 let jitter = if mode == RadioMode::Default {
@@ -8519,18 +8523,16 @@ impl TasteEngine {
                 }
             }
             RadioMode::Default => {
-                // Interleave ~3 fresh discoveries per 1 familiar playlist track so radio feels cohesive yet new.
+                // Interleave 1 fresh discovery per 1 familiar playlist track so playlist radio feels cohesive and familiar.
                 let mut fi = fresh.into_iter();
                 let mut ki = familiar.into_iter();
                 while combined.len() < count * 3 {
                     let mut pushed = false;
-                    for _ in 0..3 {
-                        if let Some(t) = fi.next() {
-                            let key = t.song_key();
-                            if seen_ids.insert(t.id.clone()) && seen_keys.insert(key) {
-                                combined.push(t);
-                                pushed = true;
-                            }
+                    if let Some(t) = fi.next() {
+                        let key = t.song_key();
+                        if seen_ids.insert(t.id.clone()) && seen_keys.insert(key) {
+                            combined.push(t);
+                            pushed = true;
                         }
                     }
                     if let Some(t) = ki.next() {
@@ -10581,12 +10583,22 @@ fn compose_coherent_mix(
         }
     }
 
+    let strict_query_topic = strict_topic_for_text(&intent.normalized);
     pool.retain(|t| {
         if is_hidden_track(t, &sctx.prof) || is_strongly_disliked(t, &sctx.prof, &sctx.stats) {
             return false;
         }
         if is_junk_track_for_query(t, &intent.normalized)
             || is_mix_clutter_track(t, &intent.normalized)
+        {
+            return false;
+        }
+        if let Some(topic) = strict_query_topic {
+            if !track_is_strict_topic_track(t, topic) {
+                return false;
+            }
+        } else if !is_entity
+            && (track_matches_topic(t, "christmas") || track_matches_topic(t, "halloween"))
         {
             return false;
         }
