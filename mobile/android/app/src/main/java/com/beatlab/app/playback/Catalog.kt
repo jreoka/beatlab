@@ -161,7 +161,6 @@ object Catalog {
 
     fun playable(listKey: String, t: Track): MediaItem = MediaItem.Builder()
         .setMediaId(trackMediaId(listKey, t))
-        .setUri(Api.streamUrl(t.id))
         .setMediaMetadata(
             MediaMetadata.Builder()
                 .setTitle(t.title)

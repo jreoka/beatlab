@@ -14253,5 +14253,18 @@
     },
   };
 
+  // Hook for the Beatlab Android/iOS apps: lets Android Auto and CarPlay start
+  // a list of tracks (WebTrack objects from the API) in this player, exactly
+  // as if they had been tapped in the UI.
+  window.BeatlabNative = Object.freeze({
+    playTracks(list, startIndex = 0) {
+      const tracks = cacheTracks(Array.isArray(list) ? list.filter((t) => t && t.id) : []);
+      if (!tracks.length) return false;
+      const start = Math.max(0, Math.min(Number(startIndex) | 0, tracks.length - 1));
+      playListByIds(tracks.map((t) => t.id), start);
+      return true;
+    },
+  });
+
   init();
 })();

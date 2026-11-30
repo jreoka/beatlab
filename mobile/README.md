@@ -1,29 +1,51 @@
 # Beatlab mobile apps
 
-Native clients for Beatlab that talk to the production server at
-**https://beatlab.dill.moe** (set in `android/app/build.gradle.kts` →
-`SERVER_URL` and `ios/project.yml` → `BEATLAB_SERVER_URL`).
+The Android and iOS apps run the real Beatlab web player from
+**https://beatlab.dill.moe** in a full-screen web view, so the experience is
+the same as the PWA. That covers sign-in (including the security check, 2FA
+and account restore), every screen and setting, lyrics, Listen Together, and
+any change you deploy to the web player. The server URL is set in
+`android/app/build.gradle.kts` (`SERVER_URL`) and in `ios/project.yml`
+(`BEATLAB_SERVER_URL`).
 
-Both apps use the same `/api/web/*` endpoints and bearer session token as the
-web player. They include:
+The native layer adds what a browser tab can't do:
 
-- Sign-in with username and password. When the server asks for a security
-  check, two-factor code or account restore, the app opens the web sign-in
-  page in an embedded browser and picks up the session token from there.
-- Home (mixes, quick picks, recently played, albums, trending, artists),
-  Search and Library (playlists, albums, artists, liked songs), plus
-  playlist, album and artist pages.
-- Background playback with lock screen, notification and Bluetooth controls.
-  Likes, plays, skips and completions are sent back to the taste engine.
-  When a queue runs out, radio picks are added automatically.
-- Car support: **Android Auto** (`android/`) and **CarPlay** (`ios/`).
+- **Background playback.** Music keeps playing with the screen off or the app
+  closed.
+- **System media controls.** The lock screen, notification (Android), Control
+  Center (iOS), and Bluetooth/headset buttons all control the web player.
+- **Car support.** **Android Auto** and **CarPlay** have Home, Mixes and
+  Library screens, with search on Android Auto. Choosing a song there plays it
+  in the web player, and the car's Now Playing screen mirrors it.
+
+### How the bridge works
+
+A script injected before the page loads does three things:
+
+1. It captures the web player's Media Session handlers (`play`, `pause`,
+   `nexttrack`, `previoustrack`, `seekto`) so native controls can call them.
+2. Every second, and whenever playback changes, it reports the track,
+   position and play state to native code. It also passes the session token,
+   which the car screens use to call the API.
+3. It exposes `__beatlabNative.playTracks()`, which calls the web player's
+   `window.BeatlabNative.playTracks()` hook in `src/web/app.js`. That's how
+   the car screens start a song.
+
+Native messages are accepted only from the `https://beatlab.dill.moe` main
+frame.
 
 ## Android (`android/`)
 
-Kotlin, Jetpack Compose and Media3. `PlaybackService` is a
-`MediaLibraryService`, and that's what Android Auto connects to. It provides
-the Home / Library / Mixes browse tree, search, and voice playback
-("Hey Google, play … on Beatlab").
+Kotlin, Android WebView (`web/WebHost.kt`) and Media3.
+
+- `WebHost` owns one WebView for the lifetime of the app process, so the web
+  player keeps running after the screen is closed. When Android Auto starts
+  the app, it runs without a screen.
+- `playback/WebPlayer.kt` is a Media3 `SimpleBasePlayer` that mirrors the web
+  player.
+- `PlaybackService` is a `MediaLibraryService` built on it. It provides the
+  media notification and lock-screen controls, and serves Android Auto's
+  browse tree, search and voice playback ("Hey Google, play … on Beatlab").
 
 ```bash
 cd mobile/android && ./gradlew assembleRelease
@@ -46,9 +68,20 @@ menu → *Developer settings* and enable **Unknown sources**.
 
 ## iOS (`ios/`)
 
-SwiftUI, AVPlayer and the CarPlay framework (`CPTabBarTemplate` with Home,
-Mixes and Library tabs, plus the system Now Playing screen). The Xcode project
-is generated from `project.yml` with [XcodeGen](https://github.com/yonaskolb/XcodeGen):
+SwiftUI, WKWebView (`WebBridge.swift`) and the CarPlay framework.
+
+- `WebBridge` owns the web view and sets the audio session to `.playback` for
+  background audio.
+- It mirrors the web player into `MPNowPlayingInfoCenter` and handles
+  `MPRemoteCommandCenter` commands, which covers the lock screen, Control
+  Center and CarPlay's Now Playing screen.
+- The CarPlay scene uses a `CPTabBarTemplate` with Home, Mixes and Library
+  tabs.
+- For CarPlay, open Beatlab on the phone at least once after it's installed,
+  so the web player has your session.
+
+The Xcode project is generated from `project.yml` with
+[XcodeGen](https://github.com/yonaskolb/XcodeGen):
 
 ```bash
 brew install xcodegen
