@@ -6939,9 +6939,99 @@ fn track_matches_topic(t: &Track, topic: &str) -> bool {
 #[derive(Debug, Clone, Default)]
 struct RadioScope {
     topic_key: Option<&'static str>,
+    scene: Option<&'static SceneFamily>,
     genres: Vec<String>,
     artists: HashSet<String>,
     related_artists: HashSet<String>,
+}
+
+fn scene_family_for_script(sf: ScriptFamily) -> Option<&'static SceneFamily> {
+    SCENE_FAMILIES.iter().find(|f| f.script == Some(sf))
+}
+
+fn track_script_families(t: &Track) -> HashSet<ScriptFamily> {
+    let mut s = non_latin_scripts_in_str(&t.title);
+    s.extend(non_latin_scripts_in_str(&t.artist));
+    s
+}
+
+/// Locks a track radio to the seed's language scene (e.g. Japanese) so unrelated
+/// Western pop can't leak in via live-radio hops or catalog supplements.
+fn detect_seed_scene(seed: &Track, sims: &[Track]) -> Option<&'static SceneFamily> {
+    if let Some(fam) = requested_scene_families(&seed.genre.to_lowercase())
+        .into_iter()
+        .find(|f| f.script.is_some())
+    {
+        return Some(fam);
+    }
+    let mut seed_scripts = track_script_families(seed);
+    seed_scripts.extend(non_latin_scripts_in_str(&seed.album));
+    for sf in [
+        ScriptFamily::Japanese,
+        ScriptFamily::Korean,
+        ScriptFamily::Indic,
+        ScriptFamily::Arabic,
+        ScriptFamily::Cyrillic,
+        ScriptFamily::Greek,
+        ScriptFamily::Thai,
+    ] {
+        if seed_scripts.contains(&sf) {
+            return scene_family_for_script(sf);
+        }
+    }
+    // Romanized or kanji-only seed: infer the scene from the radio neighborhood.
+    let n = sims.len();
+    let count = |sf: ScriptFamily| {
+        sims.iter()
+            .filter(|t| track_script_families(t).contains(&sf))
+            .count()
+    };
+    let kana = count(ScriptFamily::Japanese);
+    let hangul = count(ScriptFamily::Korean);
+    let cjk = sims
+        .iter()
+        .filter(|t| {
+            let s = track_script_families(t);
+            s.contains(&ScriptFamily::Japanese) || s.contains(&ScriptFamily::Cjk)
+        })
+        .count();
+    if hangul >= 3 && hangul * 2 >= n && hangul >= kana {
+        return scene_family_for_script(ScriptFamily::Korean);
+    }
+    if cjk >= 3 && cjk * 2 >= n {
+        if kana > 0 || seed_scripts.contains(&ScriptFamily::Cjk) {
+            return scene_family_for_script(ScriptFamily::Japanese);
+        }
+        return scene_family_for_script(ScriptFamily::Cjk);
+    }
+    for sf in [
+        ScriptFamily::Indic,
+        ScriptFamily::Arabic,
+        ScriptFamily::Cyrillic,
+        ScriptFamily::Greek,
+        ScriptFamily::Thai,
+    ] {
+        let hits = count(sf);
+        if hits >= 3 && hits * 2 >= n {
+            return scene_family_for_script(sf);
+        }
+    }
+    // Kanji-only seed with no neighborhood evidence: stay in the CJK realm.
+    if seed_scripts.contains(&ScriptFamily::Cjk) {
+        return scene_family_for_script(ScriptFamily::Japanese);
+    }
+    None
+}
+
+fn track_in_scene_realm(t: &Track, fam: &SceneFamily) -> bool {
+    if track_matches_scene_family(t, "", fam) {
+        return true;
+    }
+    // Kanji-only Japanese titles/artists (e.g. 米津玄師) register as Cjk, not kana.
+    if fam.key == "japanese" && track_script_families(t).contains(&ScriptFamily::Cjk) {
+        return true;
+    }
+    false
 }
 
 impl RadioScope {
@@ -6978,6 +7068,7 @@ impl RadioScope {
                 .collect();
         }
         scope.genres = genres;
+        scope.scene = detect_seed_scene(seed, sims);
 
         // Track on-scope related artists from the seed's radio neighborhood so
         // untagged tracks (e.g. YTM) from those same artists can still qualify.
@@ -7054,9 +7145,25 @@ impl RadioScope {
         }
     }
 
+    fn out_of_scene(&self, t: &Track) -> bool {
+        let Some(fam) = self.scene else {
+            return false;
+        };
+        if track_in_scene_realm(t, fam) {
+            return false;
+        }
+        // Romanized/untagged tracks from artists already established in the
+        // seed's on-scene neighborhood still qualify.
+        let pa = slug(&primary_artist(&t.artist));
+        !self.artists.contains(&pa) && !self.related_artists.contains(&pa)
+    }
+
     fn is_off_topic_or_clashing(&self, t: &Track) -> bool {
         if let Some(topic) = self.topic_key {
             return !track_matches_topic(t, topic);
+        }
+        if self.out_of_scene(t) {
+            return true;
         }
         !self.genres.is_empty() && has_genre_clash(t, "", &self.genres)
     }
@@ -7064,6 +7171,9 @@ impl RadioScope {
     fn matches_external_candidate(&self, t: &Track) -> bool {
         if let Some(topic) = self.topic_key {
             return track_matches_topic(t, topic);
+        }
+        if self.out_of_scene(t) {
+            return false;
         }
         let pa = slug(&primary_artist(&t.artist));
         let in_neighborhood = !pa.is_empty()
@@ -7711,13 +7821,13 @@ impl TasteEngine {
                 filtered.push(t.clone());
             }
 
-            if scope.topic_key.is_some() || !scope.genres.is_empty() {
+            if scope.topic_key.is_some() || scope.scene.is_some() || !scope.genres.is_empty() {
                 let on_scope: Vec<Track> = filtered
                     .iter()
                     .filter(|t| !scope.is_off_topic_or_clashing(t))
                     .cloned()
                     .collect();
-                if scope.topic_key.is_some() || !on_scope.is_empty() {
+                if scope.topic_key.is_some() || scope.scene.is_some() || !on_scope.is_empty() {
                     filtered = on_scope;
                 }
             }
@@ -7950,7 +8060,11 @@ impl TasteEngine {
                     })
                     .collect(),
             };
-            if !scoped_fallback.is_empty() || scope.topic_key.is_some() || !scope.genres.is_empty() {
+            if !scoped_fallback.is_empty()
+                || scope.topic_key.is_some()
+                || scope.scene.is_some()
+                || !scope.genres.is_empty()
+            {
                 return self.rank_fallback_with_recent(scoped_fallback, &recent_penalties, count);
             }
         }
@@ -10439,6 +10553,7 @@ enum LlmMixKind {
     Thematic,
 }
 
+#[derive(Debug)]
 pub(crate) struct SceneFamily {
     pub key: &'static str,
     pub title_triggers: &'static [&'static str],
@@ -13284,6 +13399,84 @@ mod tests {
 
         assert!(out.iter().any(|t| t.id == "ytm:related"));
         assert!(!out.iter().any(|t| t.id == "dz:unrelated"));
+    }
+
+    #[test]
+    fn radio_scope_stays_in_seed_language_scene() {
+        let mk = |id: &str, title: &str, artist: &str, genre: &str| Track {
+            id: id.into(),
+            source: "ytm".into(),
+            title: title.into(),
+            artist: artist.into(),
+            genre: genre.into(),
+            ..Default::default()
+        };
+        let wham = mk("ytm:wham", "Careless Whisper", "Wham!", "Pop");
+        let kana = mk("ytm:kana", "ドライフラワー", "優里", "");
+        let kanji = mk("ytm:kanji", "感電", "米津玄師", "");
+        let city_pop = mk("ytm:citypop", "Plastic Love", "Mariya Takeuchi", "City Pop");
+        let untagged_neighbor = mk("ytm:neighbor", "Mayonaka no Door", "Mariya Takeuchi", "");
+
+        // Kana seed locks the Japanese scene even when Western pop shows up in sims.
+        let seed = mk("ytm:seed", "夜に駆ける", "YOASOBI", "");
+        let sims = vec![kana.clone(), kanji.clone(), city_pop.clone(), wham.clone()];
+        let scope = RadioScope::from_seed(&seed, &sims);
+        assert_eq!(scope.scene.map(|f| f.key), Some("japanese"));
+        assert!(scope.is_off_topic_or_clashing(&wham));
+        assert!(!scope.is_off_topic_or_clashing(&kana));
+        assert!(!scope.is_off_topic_or_clashing(&kanji));
+        assert!(!scope.is_off_topic_or_clashing(&city_pop));
+        // Neighborhood artist established via an on-scene track keeps untagged tracks.
+        assert!(!scope.is_off_topic_or_clashing(&untagged_neighbor));
+        assert!(!scope.matches_external_candidate(&wham));
+        assert!(scope.matches_external_candidate(&untagged_neighbor));
+        assert!(!scope.related_artists.contains(&slug("Wham!")));
+
+        // Romanized seed with no genre: Japanese-majority neighborhood still locks.
+        let rom_seed = mk("ytm:rom", "Stay With Me", "Miki Matsubara", "");
+        let rom_sims = vec![
+            kana.clone(),
+            kanji.clone(),
+            mk("ytm:j3", "真夜中のドア", "松原みき", ""),
+            wham.clone(),
+        ];
+        let rom_scope = RadioScope::from_seed(&rom_seed, &rom_sims);
+        assert_eq!(rom_scope.scene.map(|f| f.key), Some("japanese"));
+        assert!(rom_scope.is_off_topic_or_clashing(&wham));
+
+        // Kanji-only seed stays in the CJK realm via kana neighborhood evidence.
+        let kanji_seed = mk("ytm:kseed", "Lemon", "米津玄師", "");
+        let kanji_scope = RadioScope::from_seed(&kanji_seed, &[kana.clone(), kanji.clone(), city_pop.clone()]);
+        assert_eq!(kanji_scope.scene.map(|f| f.key), Some("japanese"));
+        assert!(kanji_scope.is_off_topic_or_clashing(&wham));
+
+        // Explicit scene genre on a romanized seed locks too.
+        let genre_seed = mk("ytm:gseed", "Plastic Love", "Mariya Takeuchi", "J-Pop");
+        let genre_scope = RadioScope::from_seed(&genre_seed, &[wham.clone()]);
+        assert_eq!(genre_scope.scene.map(|f| f.key), Some("japanese"));
+        assert!(genre_scope.is_off_topic_or_clashing(&wham));
+
+        // K-pop seed locks Korean and rejects Japanese tracks.
+        let k_seed = mk("ytm:kpop", "Dynamite", "BTS", "");
+        let k_sims = vec![
+            mk("ytm:k1", "봄날", "BTS", ""),
+            mk("ytm:k2", "사랑을 했다", "iKON", ""),
+            mk("ytm:k3", "빨간 맛", "Red Velvet", ""),
+        ];
+        let k_scope = RadioScope::from_seed(&k_seed, &k_sims);
+        assert_eq!(k_scope.scene.map(|f| f.key), Some("korean"));
+        assert!(k_scope.is_off_topic_or_clashing(&kana));
+        assert!(k_scope.is_off_topic_or_clashing(&wham));
+
+        // Western seed with Western neighborhood stays unrestricted.
+        let w_seed = mk("ytm:wseed", "Wake Me Up Before You Go-Go", "Wham!", "Pop");
+        let w_sims = vec![
+            mk("ytm:w1", "Faith", "George Michael", "Pop"),
+            wham.clone(),
+        ];
+        let w_scope = RadioScope::from_seed(&w_seed, &w_sims);
+        assert!(w_scope.scene.is_none());
+        assert!(!w_scope.is_off_topic_or_clashing(&wham));
     }
 
     #[test]
