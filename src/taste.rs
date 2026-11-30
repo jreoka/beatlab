@@ -7126,9 +7126,19 @@ fn track_matches_topic(t: &Track, topic: &str) -> bool {
 /// metadata) a secondary festive/seasonal cue.
 fn track_is_strict_topic_track(t: &Track, topic: &str) -> bool {
     let title_low = t.title.to_lowercase();
+    let is_ambiguous_title_word = |kw: &str| {
+        topic == "christmas" && matches!(kw, "holiday" | "holidays")
+    };
     if strict_topic_keywords(topic)
         .iter()
-        .any(|kw| contains_term(&title_low, kw))
+        .any(|kw| !is_ambiguous_title_word(kw) && contains_term(&title_low, kw))
+    {
+        return true;
+    }
+    if topic == "christmas"
+        && ["happy holiday", "happy holidays", "holiday season"]
+            .iter()
+            .any(|kw| contains_term(&title_low, kw))
     {
         return true;
     }
@@ -8751,8 +8761,24 @@ impl TasteEngine {
         let (mut ytm_tracks, (mut dz_radio_tracks, dz_related_artists)) =
             tokio::join!(ytm_fut, dz_fut);
 
-        // For non-YTM seeds with sparse Deezer radio, also resolve on YTM.
-        if !is_ytm_seed && dz_radio_tracks.len() < 6 && !pa.is_empty() {
+        // For non-YTM seeds: resolve on YTM when Deezer artist radio is sparse,
+        // OR when the seed is a strict topic track (e.g. Wham! "Last Christmas"
+        // or Sinatra "Have Yourself A Merry Little Christmas") because Deezer
+        // artist radio is artist-level (80s pop / jazz) whereas YTM track radio
+        // is song-level (actual Christmas songs).
+        let seed_topic = strict_topic_for_text(&format!(
+            "{} {} {} {}",
+            seed.title, seed.album, seed.genre, seed.moods
+        ));
+        let dz_on_topic_count = if let Some(tp) = seed_topic {
+            dz_radio_tracks
+                .iter()
+                .filter(|t| track_is_strict_topic_track(t, tp))
+                .count()
+        } else {
+            dz_radio_tracks.len()
+        };
+        if !is_ytm_seed && dz_on_topic_count < 6 && !pa.is_empty() {
             if let Ok(Some(vid)) = tokio::time::timeout(
                 std::time::Duration::from_secs(3),
                 self.sources
@@ -9246,11 +9272,16 @@ impl TasteEngine {
                 )
                 .await;
 
-                // 2. Only when Deezer's artist graph wasn't available, fall back to
-                //    hop expansion on verified on-scope tracks.
-                if !neighborhood.has_deezer_graph {
-                    let mut hop_tracks: Vec<Track> =
-                        pool.iter().map(|c| c.track.clone()).collect();
+                // 2. Fall back to hop expansion on verified on-scope tracks when
+                //    Deezer's artist graph wasn't available OR when the radio is
+                //    topic-locked (e.g. Christmas on an 80s pop artist like Wham!)
+                //    and still short of `count` tracks.
+                let pool_tracks_now: Vec<Track> = pool.iter().map(|c| c.track.clone()).collect();
+                let need_more_live = !neighborhood.has_deezer_graph
+                    || (neighborhood.scope.topic_key.is_some()
+                        && interleaved_capacity(&pool_tracks_now, count, 2) < count);
+                if need_more_live {
+                    let mut hop_tracks = pool_tracks_now;
                     let before_len = hop_tracks.len();
                     let mut hopped_artists = HashSet::new();
                     let seed_artist = slug(&primary_artist(&s.artist));
@@ -9302,6 +9333,28 @@ impl TasteEngine {
                                 });
                             }
                         }
+                        let cur_tracks: Vec<Track> =
+                            pool.iter().map(|c| c.track.clone()).collect();
+                        if interleaved_capacity(&cur_tracks, count, 2) < count {
+                            for t in self.verified_local_candidates(
+                                user_id,
+                                &sctx,
+                                &neighborhood,
+                                &seen_ids,
+                                &seen_keys,
+                                false,
+                                count * 2,
+                            ) {
+                                let key = t.song_key();
+                                if seen_ids.insert(t.id.clone()) && seen_keys.insert(key) {
+                                    pool.push(VerifiedCandidate {
+                                        track: t,
+                                        trust: CandidateTrust::VerifiedGraph,
+                                        corroborated: false,
+                                    });
+                                }
+                            }
+                        }
                     }
                     RadioMode::Default => {
                         if user_id > 0 {
@@ -9320,6 +9373,28 @@ impl TasteEngine {
                                         track: t,
                                         trust: CandidateTrust::VerifiedGraph,
                                         corroborated: true,
+                                    });
+                                }
+                            }
+                        }
+                        let cur_tracks: Vec<Track> =
+                            pool.iter().map(|c| c.track.clone()).collect();
+                        if interleaved_capacity(&cur_tracks, count, 2) < count {
+                            for t in self.verified_local_candidates(
+                                user_id,
+                                &sctx,
+                                &neighborhood,
+                                &seen_ids,
+                                &seen_keys,
+                                false,
+                                count * 2,
+                            ) {
+                                let key = t.song_key();
+                                if seen_ids.insert(t.id.clone()) && seen_keys.insert(key) {
+                                    pool.push(VerifiedCandidate {
+                                        track: t,
+                                        trust: CandidateTrust::VerifiedGraph,
+                                        corroborated: false,
                                     });
                                 }
                             }
@@ -15727,6 +15802,14 @@ mod tests {
         assert!(neighborhood.scope.is_off_topic_or_clashing(&somethin_stupid));
         assert!(!neighborhood.scope.matches_external_candidate(&over_rainbow));
         assert!(!neighborhood.scope.matches_external_candidate(&somethin_stupid));
+
+        // Songs literally titled "Holiday" (Madonna, Green Day, Weezer) are not Christmas songs.
+        let madonna_holiday = mk("ytm:madonna", "Holiday", "Madonna", "Celebration", "Pop");
+        assert!(
+            neighborhood.scope.is_off_topic_or_clashing(&madonna_holiday),
+            "Madonna 'Holiday' must not match strict Christmas radio"
+        );
+        assert!(!neighborhood.scope.matches_external_candidate(&madonna_holiday));
     }
 
     #[test]
