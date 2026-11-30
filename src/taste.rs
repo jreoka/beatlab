@@ -7215,9 +7215,22 @@ impl RadioScope {
         !self.artists.contains(&pa) && !self.related_artists.contains(&pa)
     }
 
+    // Holiday music is a strict topic: unless the radio locked onto it, keep
+    // Christmas/Halloween tracks out so a listener's seasonal favorites don't
+    // bleed into an unrelated artist/genre radio via the catalog supplement.
+    fn off_topic_holiday(&self, t: &Track) -> bool {
+        self.topic_key.is_none()
+            && ["christmas", "halloween"]
+                .iter()
+                .any(|topic| track_matches_topic(t, topic))
+    }
+
     fn is_off_topic_or_clashing(&self, t: &Track) -> bool {
         if let Some(topic) = self.topic_key {
             return !track_matches_topic(t, topic);
+        }
+        if self.off_topic_holiday(t) {
+            return true;
         }
         if self.out_of_scene(t) {
             return true;
@@ -7228,6 +7241,9 @@ impl RadioScope {
     fn matches_external_candidate(&self, t: &Track) -> bool {
         if let Some(topic) = self.topic_key {
             return track_matches_topic(t, topic);
+        }
+        if self.off_topic_holiday(t) {
+            return false;
         }
         if self.out_of_scene(t) {
             return false;
@@ -17313,6 +17329,93 @@ mod tests {
             "Playlist Discover Christmas radio leaked J-Pop: {:?}",
             pl_disc_ids
         );
+    }
+
+    #[tokio::test]
+    async fn non_holiday_radio_excludes_familiar_christmas_oldies() {
+        let store = Store::open_memory().unwrap();
+        let (u, _) = store.authenticate_or_create_user("jpop_xmas_leak", "pw").unwrap();
+        let sources = SourceRegistry::new(
+            crate::sources::deezer::DeezerSource::new(),
+            crate::sources::ytm::YtmSource::new(),
+            crate::sources::archive::ArchiveSource::new(),
+            Arc::new(crate::sources::local::LocalSource::new(store.clone(), vec![])),
+            crate::sources::soulseek::SoulseekSource::new(store.clone(), std::env::temp_dir()),
+        );
+        let taste = TasteEngine::new(store.clone(), sources);
+
+        let mk = |id: &str, title: &str, artist: &str, genre: &str| Track {
+            id: id.into(),
+            source: "local".into(),
+            title: title.into(),
+            artist: artist.into(),
+            album: format!("{artist} Album"),
+            genre: genre.into(),
+            moods: "upbeat".into(),
+            duration: 210,
+            bitrate: 900,
+            ..Default::default()
+        };
+
+        // Romanized seed with broad Western tags: no language scene and no holiday
+        // topic lock, so the genre gate alone would admit any tagged pop/rock track.
+        let seed = mk("loc:seed", "Midnight City Lights", "Neon Harbor", "Pop, Rock");
+        let mut tracks = vec![seed.clone()];
+        for i in 0..8 {
+            tracks.push(mk(
+                &format!("loc:pop-fam-{i}"),
+                &format!("City Anthem {i}"),
+                &format!("Pop Act {}", (i % 4) + 1),
+                "Pop",
+            ));
+            tracks.push(mk(
+                &format!("loc:pop-new-{i}"),
+                &format!("Skyline {i}"),
+                &format!("New Pop {}", (i % 4) + 1),
+                "Pop",
+            ));
+        }
+        // The listener's seasonal favorites, tagged broadly so they pass the genre
+        // gate. These are the tracks that leaked into the J-pop seed's upcoming tail.
+        let brenda = mk(
+            "loc:xmas-brenda",
+            "Rockin' Around the Christmas Tree",
+            "Brenda Lee",
+            "Pop",
+        );
+        let elvis = mk("loc:xmas-elvis", "Blue Christmas", "Elvis Presley", "Pop");
+        tracks.push(brenda.clone());
+        tracks.push(elvis.clone());
+        store.upsert_tracks(&tracks).unwrap();
+
+        for i in 0..8 {
+            let tid = format!("loc:pop-fam-{i}");
+            taste.record_event(u.id, &tid, "play", 1.0);
+            taste.record_event(u.id, &tid, "complete", 1.0);
+            store.star_track(u.id, &tid).unwrap();
+        }
+        for t in [&brenda, &elvis] {
+            store.star_track(u.id, &t.id).unwrap();
+            taste.record_event(u.id, &t.id, "play", 1.0);
+            taste.record_event(u.id, &t.id, "complete", 1.0);
+            taste.record_event(u.id, &t.id, "star", 1.0);
+        }
+        taste.mark_taste_dirty(u.id);
+
+        for mode in [RadioMode::Default, RadioMode::Familiar, RadioMode::Discover] {
+            let next = taste
+                .radio_next_tracks_with_mode(u.id, Some(&seed), &HashSet::new(), &[], 18, mode)
+                .await;
+            assert!(!next.is_empty(), "{mode:?} radio should not be empty");
+            assert!(
+                !next.iter().any(|t| t.song_key() == brenda.song_key()
+                    || t.song_key() == elvis.song_key()),
+                "{mode:?} radio leaked familiar Christmas oldies: {:?}",
+                next.iter()
+                    .map(|t| format!("{}: {}", t.id, t.title))
+                    .collect::<Vec<_>>()
+            );
+        }
     }
 
     #[tokio::test]
