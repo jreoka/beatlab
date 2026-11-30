@@ -1,0 +1,26 @@
+# Generate the Xcode project with XcodeGen:  brew install xcodegen && xcodegen
+name: Beatlab
+options:
+  bundleIdPrefix: com.beatlab
+  deploymentTarget:
+    iOS: "16.0"
+settings:
+  base:
+    MARKETING_VERSION: "0.3.0"
+    CURRENT_PROJECT_VERSION: "1"
+    SWIFT_VERSION: "5.0"
+targets:
+  Beatlab:
+    type: application
+    platform: iOS
+    sources:
+      - Beatlab
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.beatlab.app
+        INFOPLIST_FILE: Beatlab/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Beatlab/Beatlab.entitlements
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CODE_SIGN_STYLE: Automatic
+        BEATLAB_SERVER_URL: https://beatlab.dill.moe
