@@ -20,7 +20,7 @@ struct HomeView: View {
         }
         .navigationTitle("Home")
         .navigationDestination(for: BeatCollection.self) { CollectionView(collection: $0) }
-        .background(background.ignoresSafeArea())
+        .background(appBackground.ignoresSafeArea())
     }
 }
 
@@ -57,7 +57,7 @@ struct SearchView: View {
         }
         .navigationTitle("Search")
         .navigationDestination(for: BeatCollection.self) { CollectionView(collection: $0) }
-        .background(background.ignoresSafeArea())
+        .background(appBackground.ignoresSafeArea())
     }
 }
 
@@ -100,7 +100,7 @@ struct LibraryView: View {
             }
             .foregroundColor(muted)
         }
-        .background(background.ignoresSafeArea())
+        .background(appBackground.ignoresSafeArea())
     }
 }
 
@@ -141,6 +141,6 @@ struct CollectionView: View {
             }
         }
         .navigationBarTitleDisplayMode(.inline)
-        .background(background.ignoresSafeArea())
+        .background(appBackground.ignoresSafeArea())
     }
 }

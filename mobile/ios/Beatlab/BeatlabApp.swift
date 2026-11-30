@@ -2,7 +2,7 @@ import SwiftUI
 
 let accent = Color(red: 0x1E / 255, green: 0xD7 / 255, blue: 0x60 / 255)
 let muted = Color(white: 0.66)
-let background = Color(red: 0x0B / 255, green: 0x0B / 255, blue: 0x0D / 255)
+let appBackground = Color(red: 0x0B / 255, green: 0x0B / 255, blue: 0x0D / 255)
 
 @main
 struct BeatlabApp: App {

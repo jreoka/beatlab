@@ -40,7 +40,7 @@ struct SignInView: View {
             Spacer()
         }
         .padding(28)
-        .background(background.ignoresSafeArea())
+        .background(appBackground.ignoresSafeArea())
         .sheet(isPresented: $showWeb) { WebSignInView() }
     }
 

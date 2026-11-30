@@ -92,7 +92,7 @@ struct NowPlayingView: View {
         }
         .padding(24)
         .background(
-            LinearGradient(colors: [Color(red: 0.11, green: 0.16, blue: 0.13), background], startPoint: .top, endPoint: .bottom)
+            LinearGradient(colors: [Color(red: 0.11, green: 0.16, blue: 0.13), appBackground], startPoint: .top, endPoint: .bottom)
                 .ignoresSafeArea()
         )
     }
