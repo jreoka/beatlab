@@ -7350,6 +7350,7 @@ impl RadioScope {
         Self::from_seed_with_catalog(seed, sims, &[])
     }
 
+    #[cfg(test)]
     fn from_seed_with_catalog(seed: &Track, sims: &[Track], artist_catalog: &[Track]) -> Self {
         Self::from_seed_with_graph(seed, sims, artist_catalog, &[])
     }
