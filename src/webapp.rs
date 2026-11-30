@@ -8232,10 +8232,8 @@ mod tests {
                 screen_h: 1080,
                 inner_w: 1280,
                 inner_h: 720,
-                cores: 4,
                 canvas_ok: true,
                 layout_ok: true,
-                worker_ok: true,
                 signals_present: true,
                 ..Default::default()
             },
@@ -9790,7 +9788,6 @@ mod tests {
         let mk = |id: u64, name: &str| crate::sources::itunes::ItunesArtist {
             id,
             name: name.into(),
-            genre: "J-Pop".into(),
         };
 
         // Japanese query -> romanized iTunes artist ("幾田りら" -> "Lilas Ikuta").

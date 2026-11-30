@@ -397,20 +397,6 @@ impl DeezerSource {
         )
     }
 
-    #[allow(dead_code)]
-    pub async fn search_all(
-        &self,
-        query: &str,
-        limit: usize,
-    ) -> (Vec<Track>, Vec<AlbumSummary>, Vec<ArtistSummary>) {
-        let (tracks, albums, artists) = tokio::join!(
-            self.search_tracks(query, limit),
-            self.search_albums(query, limit.min(12)),
-            self.search_artists(query, limit.min(12)),
-        );
-        (tracks, albums, artists)
-    }
-
     pub async fn fetch_album(&self, deezer_album_id: &str) -> Option<(AlbumSummary, Vec<Track>)> {
         let url = format!("https://api.deezer.com/album/{}", urlencoding::encode(deezer_album_id));
         let album: DzAlbumFull = self.get_json(&url).await?;
@@ -683,19 +669,6 @@ impl DeezerSource {
             }
         }
         Some(out)
-    }
-
-    /// Convenience wrapper around `fetch_artist_releases_checked`.
-    #[allow(dead_code)]
-    pub async fn fetch_artist_releases(
-        &self,
-        deezer_artist_id: &str,
-        artist_name: &str,
-        limit: usize,
-    ) -> Vec<AlbumSummary> {
-        self.fetch_artist_releases_checked(deezer_artist_id, artist_name, limit)
-            .await
-            .unwrap_or_default()
     }
 
     pub async fn fetch_genres(&self) -> Vec<DeezerGenre> {
