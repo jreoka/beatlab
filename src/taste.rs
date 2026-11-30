@@ -4687,7 +4687,8 @@ impl TasteEngine {
             }
             let st = stats.get(&t.id).copied().unwrap_or_default();
             let bad_rating = ratings.get(&t.id).copied().unwrap_or(3) <= 2;
-            let over_skipped = st.skip_count >= st.play_count + 2;
+            // Each early skip also counted a "play" (see `is_strongly_disliked`).
+            let over_skipped = st.skip_count >= (st.play_count - st.skip_count).max(0) + 2;
             if bad_rating || over_skipped {
                 return;
             }
@@ -7217,6 +7218,18 @@ fn strict_topic_for_text(text: &str) -> Option<&'static str> {
     None
 }
 
+/// Like `strict_topic_for_text`, but only unambiguous seasonal phrases count. For
+/// text that names a specific song or artist ("zombie cranberries", "holiday
+/// madonna"), where an ambiguous word is far more likely part of a title.
+fn unambiguous_topic_for_text(text: &str) -> Option<&'static str> {
+    let low = neutralize_topic_text(&text.to_lowercase());
+    ["christmas", "halloween"].into_iter().find(|topic| {
+        strict_topic_keywords(topic)
+            .iter()
+            .any(|kw| !is_weak_topic_keyword(topic, kw) && contains_term(&low, kw))
+    })
+}
+
 /// High-recall topic check across title, album, genre, and moods. Used to
 /// exclude holiday tracks from non-holiday mixes and radios.
 fn track_matches_topic(t: &Track, topic: &str) -> bool {
@@ -9052,6 +9065,13 @@ impl TasteEngine {
         if neighborhood.scope.topic_key.is_none() && neighborhood.verified_artist_slugs.is_empty() {
             return Vec::new();
         }
+        // Reuse the request's scoring context and load the candidate pool once:
+        // `for_you_tracks` / `discover_weekly` would each rebuild the whole taste
+        // profile and re-score ~1800 candidates, and radio calls this up to twice.
+        let catalog = self
+            .store
+            .candidate_tracks_for_user(user_id, 1800)
+            .unwrap_or_default();
         let mut sources: Vec<Track> = Vec::new();
         sources.extend(neighborhood.co_occur_tracks.iter().cloned());
         if want_familiar {
@@ -9067,15 +9087,21 @@ impl TasteEngine {
                     sources.push(t);
                 }
             }
-            sources.extend(self.for_you_tracks(user_id, (count * 5).max(90)));
+            sources.extend(self.for_you_tracks_with_ctx(
+                user_id,
+                (count * 5).max(90),
+                &catalog,
+                sctx,
+            ));
         } else {
-            sources.extend(self.discover_weekly(user_id, (count * 5).max(90)));
+            sources.extend(self.discover_weekly_with_ctx(
+                user_id,
+                (count * 5).max(90),
+                catalog.clone(),
+                sctx,
+            ));
         }
-        sources.extend(
-            self.store
-                .candidate_tracks_for_user(user_id, 1800)
-                .unwrap_or_default(),
-        );
+        sources.extend(catalog);
 
         let mut seen_ids = HashSet::new();
         let mut seen_keys = exclude_keys.clone();
@@ -10855,7 +10881,14 @@ fn compose_coherent_mix(
         }
     }
 
-    let strict_query_topic = strict_topic_for_text(&intent.normalized);
+    // Theme searches ("zombie songs") lock onto a seasonal topic from any cue; an
+    // artist/song search ("zombie cranberries") only on an unambiguous one, or the
+    // searched song itself would be filtered out of its own mix.
+    let strict_query_topic = if is_entity {
+        unambiguous_topic_for_text(&intent.normalized)
+    } else {
+        strict_topic_for_text(&intent.normalized)
+    };
     pool.retain(|t| {
         if is_hidden_track(t, &sctx.prof) || is_strongly_disliked(t, &sctx.prof, &sctx.stats) {
             return false;
@@ -14082,7 +14115,15 @@ fn is_strongly_disliked(t: &Track, prof: &TasteProfile, stats: &HashMap<String, 
         return true;
     }
     let st = stats.get(&t.id).copied().unwrap_or_default();
-    st.skip_count >= st.play_count + 2 && !prof.starred.contains(&t.id) && !prof.manual_playlist_ids.contains(&t.id)
+    // The client records a "play" when a track starts and a "skip" when it is
+    // skipped early, so every skip also bumped `play_count`. Listens that were not
+    // skipped are therefore `play_count - skip_count`; the track is disliked once
+    // skips outnumber those by 2 (e.g. skipped twice and never finished, or a
+    // single full listen followed by 4 quick skips).
+    let unskipped_plays = (st.play_count - st.skip_count).max(0);
+    st.skip_count >= unskipped_plays + 2
+        && !prof.starred.contains(&t.id)
+        && !prof.manual_playlist_ids.contains(&t.id)
 }
 
 fn is_familiar_track(
@@ -20984,5 +21025,47 @@ mod tests {
         let excl: HashSet<String> = [mine.id.clone()].into_iter().collect();
         taste.prefer_listener_copies(u.id, &sctx, &excl, &mut pool);
         assert_eq!(pool[0].id, live_copy.id);
+    }
+
+    #[test]
+    fn repeated_early_skips_mark_a_track_strongly_disliked() {
+        // The client sends "play" on start and "skip" on an early skip, so a skip
+        // also bumps play_count.
+        let t = topic_track("Skip Me", "Single", "Pop");
+        let prof = TasteProfile::default();
+        let with = |play_count: i32, skip_count: i32| {
+            let mut stats = HashMap::new();
+            stats.insert(
+                t.id.clone(),
+                UserTrackStats {
+                    play_count,
+                    skip_count,
+                    last_played: 1,
+                },
+            );
+            is_strongly_disliked(&t, &prof, &stats)
+        };
+        assert!(!with(1, 1), "a single early skip is not a dislike");
+        assert!(with(2, 2), "skipped twice, never finished");
+        assert!(!with(2, 0), "one full listen (play + complete)");
+        assert!(!with(5, 3), "one full listen then three skips");
+        assert!(with(6, 4), "one full listen then four skips");
+        // Starred tracks are never auto-disliked.
+        let mut starred = TasteProfile::default();
+        starred.starred.insert(t.id.clone());
+        let mut stats = HashMap::new();
+        stats.insert(t.id.clone(), UserTrackStats { play_count: 3, skip_count: 3, last_played: 1 });
+        assert!(!is_strongly_disliked(&t, &starred, &stats));
+    }
+
+    #[test]
+    fn anchored_searches_only_lock_seasonal_topic_on_unambiguous_words() {
+        assert_eq!(unambiguous_topic_for_text("zombie cranberries"), None);
+        assert_eq!(unambiguous_topic_for_text("holiday madonna"), None);
+        assert_eq!(unambiguous_topic_for_text("santa monica everclear"), None);
+        assert_eq!(unambiguous_topic_for_text("mariah carey christmas"), Some("christmas"));
+        assert_eq!(unambiguous_topic_for_text("monster mash"), Some("halloween"));
+        // Theme searches stay permissive.
+        assert_eq!(strict_topic_for_text("zombie songs"), Some("halloween"));
     }
 }
