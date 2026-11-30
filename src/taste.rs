@@ -614,6 +614,8 @@ const MIX4U_REFRESH_HOUR: i64 = 4;
 const MIX4U_MOOD_RECHECK_SECS: i64 = 6 * 3600;
 /// Minimum gap between rebuild attempts, so a failing rebuild is not retried every tick.
 const MIX4U_RETRY_SECS: i64 = 30 * 60;
+/// Retry gap for listeners whose very first "Mixed for you" build failed.
+const MIX4U_FIRST_BUILD_RETRY_SECS: i64 = 5 * 60;
 /// The listener's very best picks stay in the mixes day after day; the rest rotate.
 const MIX4U_KEEP_TOP: usize = 12;
 
@@ -1434,7 +1436,12 @@ impl TasteEngine {
         let mut seen = HashSet::new();
 
         for (t, at) in starred {
-            let lp = sctx.stats.get(&t.id).map(|s| s.last_played).unwrap_or(at);
+            let lp = sctx
+                .stats
+                .get(&t.id)
+                .map(|s| s.last_played)
+                .filter(|lp| *lp > 0)
+                .unwrap_or(at);
             if lp < cutoff && !is_strongly_disliked(&t, &sctx.prof, &sctx.stats) && seen.insert(t.id.clone()) {
                 pool.push((10.0, t));
             }
@@ -1479,6 +1486,19 @@ impl TasteEngine {
             return vec![];
         }
         let sctx = self.build_scoring_context(user_id);
+        self.discover_weekly_with_ctx(user_id, limit, candidates, &sctx)
+    }
+
+    fn discover_weekly_with_ctx(
+        &self,
+        user_id: i64,
+        limit: usize,
+        candidates: Vec<Track>,
+        sctx: &ScoringContext,
+    ) -> Vec<Track> {
+        if candidates.is_empty() {
+            return vec![];
+        }
 
         // Exclude cross-source duplicates (e.g., Deezer vs YTM) of any track the user already heard.
         let heard_keys: HashSet<String> = candidates
@@ -1507,7 +1527,7 @@ impl TasteEngine {
         let (n_scores, n_w) = if has_user_taste {
             (
                 self.neural_scores(user_id, &[], None, &[], &[], &filtered),
-                self.neural_blend_weight(0.95, &sctx),
+                self.neural_blend_weight(0.95, sctx),
             )
         } else {
             (Vec::new(), 0.0)
@@ -1575,8 +1595,12 @@ impl TasteEngine {
             .filter_map(|t| {
                 let key = t.song_key();
                 let st = sctx.stats.get(&t.id).copied().unwrap_or_default();
-                let heard = st.play_count > 0 || st.skip_count > 0 || heard_keys.contains(&key);
+                let heard = st.play_count > 0
+                    || st.skip_count > 0
+                    || heard_keys.contains(&key)
+                    || sctx.prof.played_song_keys.contains_key(&key);
                 let known_fav = sctx.prof.starred.contains(&t.id)
+                    || sctx.prof.starred_song_keys.contains(&key)
                     || sctx.prof.manual_playlist_ids.contains(&t.id)
                     || sctx.prof.manual_playlist_song_keys.contains(&key);
                 if heard || known_fav {
@@ -1967,6 +1991,10 @@ impl TasteEngine {
         if user_id <= 0 {
             return;
         }
+        // Clear the dirty flag *before* reading the profile: a star/skip that lands
+        // while the (slow) rebuild runs re-marks it and gets picked up next time,
+        // instead of being wiped by a clear at the end.
+        self.store.kv_set(&format!("taste:dirty:{}", user_id), "0");
         let specs: [(&str, &str, &str, &str, Vec<String>); 6] = [
             (
                 "supermix",
@@ -2060,7 +2088,6 @@ impl TasteEngine {
             }
         }
 
-        self.store.kv_set(&format!("taste:dirty:{}", user_id), "0");
         self.store.kv_set(
             &format!("taste:rebuilt_at:{}", user_id),
             &Utc::now().timestamp().to_string(),
@@ -2172,11 +2199,6 @@ impl TasteEngine {
         if user_id <= 0 {
             return false;
         }
-        // Brand-new listeners get their mixes as soon as the catalog allows.
-        if !self.has_mixed_for_you(user_id) {
-            return true;
-        }
-
         let now = Utc::now().timestamp();
         let kv_ts = |key: String| {
             self.store
@@ -2184,8 +2206,17 @@ impl TasteEngine {
                 .and_then(|v| v.parse::<i64>().ok())
                 .unwrap_or(0)
         };
+        let last_attempt = kv_ts(format!("mix4u:v4:attempt_at:{user_id}"));
+
+        // Brand-new listeners get their mixes as soon as the catalog allows. A first
+        // build sits on the request path, so when it keeps failing (thin catalog) only
+        // retry every few minutes instead of stalling every home load.
+        if !self.has_mixed_for_you(user_id) {
+            return now - last_attempt >= MIX4U_FIRST_BUILD_RETRY_SECS;
+        }
+
         // Don't hammer a rebuild that keeps failing (e.g. a thin catalog).
-        if now - kv_ts(format!("mix4u:v4:attempt_at:{user_id}")) < MIX4U_RETRY_SECS {
+        if now - last_attempt < MIX4U_RETRY_SECS {
             return false;
         }
 
@@ -2240,23 +2271,12 @@ impl TasteEngine {
             return;
         }
         let prep_engine = self.clone();
-        let Ok((mood, slug, previous_ids)) = tokio::task::spawn_blocking(move || {
+        let Ok((mood, slug, previous_ids, previous_mood)) = tokio::task::spawn_blocking(move || {
             let mood = prep_engine.featured_mixed_for_you_mood(user_id);
             let slug = mood.slug();
 
-            // If the user's dominant mood changed, drop the old theme's cards so a
-            // single rail never shows two different moods at once.
             let previous = prep_engine.store.kv_get(&format!("mix4u:mood:{user_id}"));
             let same_mood = previous.as_deref() == Some(slug);
-            if let Some(old) = previous {
-                if old != slug {
-                    for part in Self::MIXED_FOR_YOU_PARTS {
-                        let _ = prep_engine
-                            .store
-                            .delete_playlist(&Self::mixed_for_you_playlist_id(user_id, &old, part));
-                    }
-                }
-            }
 
             // Yesterday's tracks, so today's mixes can lead with something new.
             let mut previous_ids: HashSet<String> = HashSet::new();
@@ -2268,7 +2288,7 @@ impl TasteEngine {
                     }
                 }
             }
-            (mood, slug, previous_ids)
+            (mood, slug, previous_ids, previous)
         })
         .await
         else {
@@ -2327,6 +2347,16 @@ impl TasteEngine {
                 &super_ids,
             );
 
+            // The dominant mood changed: only now that the new theme's mixes exist,
+            // drop the old theme's cards so a single rail never shows two moods at
+            // once (and a failed build never leaves the rail empty).
+            if let Some(old) = previous_mood.filter(|old| old != slug) {
+                for part in Self::MIXED_FOR_YOU_PARTS {
+                    let _ = save_engine
+                        .store
+                        .delete_playlist(&Self::mixed_for_you_playlist_id(user_id, &old, part));
+                }
+            }
             save_engine
                 .store
                 .kv_set(&format!("mix4u:mood:{user_id}"), slug);
@@ -3250,9 +3280,16 @@ impl TasteEngine {
             pl_queries.truncate(3);
         }
 
+        // Fetch all playlist queries concurrently (callers run this under a short
+        // timeout; sequential fetches often timed out before the 2nd/3rd query ran).
         let mut curated_batches = Vec::new();
-        for pq in &pl_queries {
-            let batches = self.sources.fetch_curated_mix_tracks(pq, 3, 25).await;
+        let pl_results = futures::future::join_all(
+            pl_queries
+                .iter()
+                .map(|pq| self.sources.fetch_curated_mix_tracks(pq, 3, 25)),
+        )
+        .await;
+        for batches in pl_results {
             for (pl_title, batch) in batches {
                 if !batch.is_empty() {
                     curated_batches.push((pl_title, batch));
@@ -3732,19 +3769,8 @@ impl TasteEngine {
 
         // 1. Materialize the 4 custom-named Daily Mixes ("Mixed for you" rail).
         if !exp.daily_mixes.is_empty() {
-            // Clean up any legacy non-llm mixed_for_you playlists so the rail never mixes old & new.
-            if let Some(old_mood) = self.store.kv_get(&format!("mix4u:mood:{user_id}")) {
-                if old_mood != "llm" {
-                    for part in Self::MIXED_FOR_YOU_PARTS {
-                        let _ = self.store.delete_playlist(&Self::mixed_for_you_playlist_id(
-                            user_id, &old_mood, part,
-                        ));
-                    }
-                }
-            }
-
             let mut used_keys: HashSet<String> = HashSet::new();
-            let mut built_any = false;
+            let mut built_parts: HashSet<&str> = HashSet::new();
             for spec in &exp.daily_mixes {
                 let is_super = spec.part == "supermix";
                 let target_len = if is_super { 40 } else { 30 };
@@ -3797,9 +3823,26 @@ impl TasteEngine {
                     &Self::mixed_for_you_kind("llm", &spec.part),
                     &ids,
                 );
-                built_any = true;
+                built_parts.insert(spec.part.as_str());
             }
-            if built_any {
+            if !built_parts.is_empty() {
+                // Only once today's edition exists: clean up legacy non-llm mixes so the
+                // rail never mixes old & new, and drop parts of an older LLM edition that
+                // today's edition did not rebuild (they would show today's title over
+                // yesterday's tracks). A failed edition leaves the current rail intact.
+                let old_mood = self.store.kv_get(&format!("mix4u:mood:{user_id}"));
+                for part in Self::MIXED_FOR_YOU_PARTS {
+                    if let Some(old) = old_mood.as_deref().filter(|m| *m != "llm") {
+                        let _ = self
+                            .store
+                            .delete_playlist(&Self::mixed_for_you_playlist_id(user_id, old, part));
+                    }
+                    if !built_parts.contains(part) {
+                        let _ = self
+                            .store
+                            .delete_playlist(&Self::mixed_for_you_playlist_id(user_id, "llm", part));
+                    }
+                }
                 self.store
                     .kv_set(&format!("mix4u:mood:{user_id}"), "llm");
                 self.store.kv_set(
@@ -4429,7 +4472,11 @@ impl TasteEngine {
         let mut seen_ids = HashSet::new();
         let mut seen_keys = HashSet::new();
 
-        if user_id > 0 {
+        // The listener's own tracks may only join through a real category constraint
+        // (mood, genre or era); a spec with none would otherwise admit everything.
+        let has_category_constraint =
+            category_mood.is_some() || !intent.genres.is_empty() || intent.year_range.is_some();
+        if user_id > 0 && has_category_constraint {
             let user_cands = self
                 .store
                 .candidate_tracks_for_user(user_id, 900)
@@ -6394,20 +6441,23 @@ fn is_title_word_playlist(tracks: &[Track], mood: Mood) -> bool {
         // Preserve any previously verified chart/catalog matches if remote returned sparse results,
         // and only persist the curated pool when we have a solid verified set.
         if curated_tracks.len() < 6 {
-            let chart_fallback = self
+            // Charts first, then catalog tracks already tagged with this mood: a chart
+            // list with few matches for this mood must not hide the tagged catalog.
+            let fallback_pool: Vec<Track> = self
                 .store
                 .popular_chart_tracks_for_new_user(80)
-                .unwrap_or_default();
-            let fallback_pool: Vec<Track> = if !chart_fallback.is_empty() {
-                chart_fallback
-            } else {
-                self.store.tracks_by_mood(mood, 60, 0).unwrap_or_default()
-            };
+                .unwrap_or_default()
+                .into_iter()
+                .chain(self.store.tracks_by_mood(mood, 60, 0).unwrap_or_default())
+                .collect();
             for t in fallback_pool {
                 if is_mood_clutter_track(&t)
                     || is_mood_title_trap(&t, mood)
                     || track_matches_topic(&t, "christmas")
                     || track_matches_topic(&t, "halloween")
+                    // Same global-pool guards as the remote path above.
+                    || has_any_non_latin_script(&t)
+                    || !is_track_compatible_with_mood(&t, "", mood)
                 {
                     continue;
                 }
@@ -6998,6 +7048,14 @@ fn strict_topic_keywords(topic: &str) -> &'static [&'static str] {
             "hang your lights",
             "santa claus",
             "grandma got run over",
+            "jingle bell",
+            "jingle bells",
+            "frosty the snowman",
+            "carol of the bells",
+            "happy holiday",
+            "happy holidays",
+            "home for the holidays",
+            "holiday season",
         ],
         "halloween" => &[
             "halloween",
@@ -7096,8 +7154,58 @@ fn strict_topic_secondary_title_keywords(topic: &str) -> &'static [&'static str]
     }
 }
 
+/// Words from `strict_topic_keywords` that are seasonal only in context: "Holiday"
+/// (Madonna), "Zombie" (The Cranberries), "Spooky" (Dusty Springfield), "Joy to the
+/// World" (Three Dog Night) or "Oh! Carol" are everyday songs. On a track they only
+/// count with corroboration (a genre/mood tag, or two different seasonal words).
+fn topic_weak_keywords(topic: &str) -> &'static [&'static str] {
+    match topic {
+        "christmas" => &["holiday", "holidays", "carol", "jingle", "frosty", "joy to the world"],
+        "halloween" => &["spooky", "witch", "zombie"],
+        _ => &[],
+    }
+}
+
+fn is_weak_topic_keyword(topic: &str, kw: &str) -> bool {
+    topic_weak_keywords(topic).contains(&kw)
+}
+
+/// Everyday names that contain a seasonal word; blanked out before matching.
+const TOPIC_NEUTRAL_PHRASES: &[&str] = &[
+    "santa monica",
+    "santa fe",
+    "santa barbara",
+    "santa cruz",
+    "santa maria",
+    "santa rosa",
+    "santa clara",
+    "santa ana",
+    "santa lucia",
+    "santa teresa",
+    "santa catalina",
+    "santa cecilia",
+    "santa muerte",
+    "santa esmeralda",
+    "noel gallagher",
+    "billie holiday",
+    "summer holiday",
+];
+
+fn neutralize_topic_text(low: &str) -> String {
+    let mut out = low.to_string();
+    for phrase in TOPIC_NEUTRAL_PHRASES {
+        if out.contains(phrase) {
+            out = out.replace(phrase, " ");
+        }
+    }
+    out
+}
+
+/// Detects a seasonal topic in free text the listener chose (a search, a playlist
+/// name, an LLM mix prompt). Intent text is deliberate, so ambiguous words count too.
+/// Use `track_seed_topic` for a track.
 fn strict_topic_for_text(text: &str) -> Option<&'static str> {
-    let low = text.to_lowercase();
+    let low = neutralize_topic_text(&text.to_lowercase());
     for topic in ["christmas", "halloween"] {
         if strict_topic_keywords(topic)
             .iter()
@@ -7112,10 +7220,31 @@ fn strict_topic_for_text(text: &str) -> Option<&'static str> {
 /// High-recall topic check across title, album, genre, and moods. Used to
 /// exclude holiday tracks from non-holiday mixes and radios.
 fn track_matches_topic(t: &Track, topic: &str) -> bool {
-    let hay = format!("{} {} {} {}", t.title, t.album, t.genre, t.moods).to_lowercase();
-    strict_topic_keywords(topic)
+    let tags = neutralize_topic_text(&format!("{} {}", t.genre, t.moods).to_lowercase());
+    let text = neutralize_topic_text(&format!("{} {}", t.title, t.album).to_lowercase());
+    let all = strict_topic_keywords(topic);
+    if all.iter().any(|kw| contains_term(&tags, kw)) {
+        return true;
+    }
+    if all
         .iter()
-        .any(|kw| contains_term(&hay, kw))
+        .any(|kw| !is_weak_topic_keyword(topic, kw) && contains_term(&text, kw))
+    {
+        return true;
+    }
+    topic_weak_keywords(topic)
+        .iter()
+        .filter(|kw| contains_term(&text, kw))
+        .count()
+        >= 2
+}
+
+/// The seasonal topic of a radio seed, judged as a track (not as intent text), so
+/// radio from "Zombie" or "Holiday" doesn't turn into a Halloween/Christmas station.
+fn track_seed_topic(t: &Track) -> Option<&'static str> {
+    ["christmas", "halloween"]
+        .into_iter()
+        .find(|topic| track_matches_topic(t, topic))
 }
 
 /// High-precision topic check for *admitting* tracks into a strict topic radio
@@ -7125,10 +7254,8 @@ fn track_matches_topic(t: &Track, topic: &str) -> bool {
 /// carry either a primary topic keyword or (when backed by holiday album/genre
 /// metadata) a secondary festive/seasonal cue.
 fn track_is_strict_topic_track(t: &Track, topic: &str) -> bool {
-    let title_low = t.title.to_lowercase();
-    let is_ambiguous_title_word = |kw: &str| {
-        topic == "christmas" && matches!(kw, "holiday" | "holidays")
-    };
+    let title_low = neutralize_topic_text(&t.title.to_lowercase());
+    let is_ambiguous_title_word = |kw: &str| is_weak_topic_keyword(topic, kw);
     if strict_topic_keywords(topic)
         .iter()
         .any(|kw| !is_ambiguous_title_word(kw) && contains_term(&title_low, kw))
@@ -7524,13 +7651,12 @@ impl RadioScope {
             scope.artists.insert(pa);
         }
 
-        let seed_text = format!("{} {} {} {}", seed.title, seed.album, seed.genre, seed.moods);
-        scope.topic_key = strict_topic_for_text(&seed_text).or_else(|| {
-            ["christmas", "halloween"].into_iter().find(|topic| {
-                let hits = sims.iter().filter(|t| track_matches_topic(t, topic)).count();
-                hits >= 3 && hits * 2 >= sims.len().max(1)
-            })
-        });
+        scope.topic_key = track_seed_topic(seed).or_else(|| {
+                ["christmas", "halloween"].into_iter().find(|topic| {
+                    let hits = sims.iter().filter(|t| track_matches_topic(t, topic)).count();
+                    hits >= 3 && hits * 2 >= sims.len().max(1)
+                })
+            });
 
         let mut genres = split_genres(&seed.genre);
         if genres.is_empty() {
@@ -8088,8 +8214,15 @@ impl TasteEngine {
         want_familiar: bool,
         count: usize,
     ) -> Vec<Track> {
+        // Reuse the caller's scoring context and load the candidate pool once (radio
+        // calls this up to twice per request; rebuilding the profile each time is slow).
+        let catalog = self
+            .store
+            .candidate_tracks_for_user(user_id, 1800)
+            .unwrap_or_default();
         let mut primary = if want_familiar {
-            let mut fam_pool = self.for_you_tracks(user_id, (count * 5).max(90));
+            let mut fam_pool =
+                self.for_you_tracks_with_ctx(user_id, (count * 5).max(90), &catalog, sctx);
             if user_id > 0 {
                 for (t, _) in self.store.starred_tracks(user_id).unwrap_or_default() {
                     fam_pool.push(t);
@@ -8104,12 +8237,8 @@ impl TasteEngine {
             }
             fam_pool
         } else {
-            self.discover_weekly(user_id, (count * 5).max(90))
+            self.discover_weekly_with_ctx(user_id, (count * 5).max(90), catalog.clone(), sctx)
         };
-        let catalog = self
-            .store
-            .candidate_tracks_for_user(user_id, 1800)
-            .unwrap_or_default();
         let mut seen_ids = HashSet::new();
         let mut seen_keys = exclude_keys.clone();
         let mut out = Vec::new();
@@ -8135,6 +8264,49 @@ impl TasteEngine {
             }
         }
         out
+    }
+
+    /// Live radio often returns another release of a song the listener already owns
+    /// (e.g. "Take Five (previously unreleased)" for their starred "Take Five"); the
+    /// first copy seen wins dedup, so swap in the listener's own starred / most-played
+    /// copy. They hear the version they chose, and its star/stats show correctly.
+    fn prefer_listener_copies(
+        &self,
+        user_id: i64,
+        sctx: &ScoringContext,
+        exclude_ids: &HashSet<String>,
+        pool: &mut [Track],
+    ) {
+        if user_id <= 0 || pool.is_empty() {
+            return;
+        }
+        let mut own: HashMap<String, Track> = HashMap::new();
+        let starred = self.store.starred_tracks(user_id).unwrap_or_default();
+        let frequent = self
+            .store
+            .user_frequent_tracks(user_id, 120, 0)
+            .unwrap_or_default();
+        for t in starred
+            .into_iter()
+            .map(|(t, _)| t)
+            .chain(frequent.into_iter().map(|(t, _)| t))
+        {
+            if exclude_ids.contains(&t.id) || is_strongly_disliked(&t, &sctx.prof, &sctx.stats) {
+                continue;
+            }
+            own.entry(t.song_key()).or_insert(t);
+        }
+        if own.is_empty() {
+            return;
+        }
+        let pool_ids: HashSet<String> = pool.iter().map(|t| t.id.clone()).collect();
+        for slot in pool.iter_mut() {
+            if let Some(mine) = own.get(&slot.song_key()) {
+                if mine.id != slot.id && !pool_ids.contains(&mine.id) {
+                    *slot = mine.clone();
+                }
+            }
+        }
     }
 
     fn resolve_excluded_song_keys(&self, exclude_ids: &HashSet<String>) -> HashSet<String> {
@@ -8274,18 +8446,33 @@ impl TasteEngine {
         let scope = RadioScope::from_playlist(&pl.name, &pl.comment, &pl_tracks);
         let sctx = self.build_scoring_context(user_id);
 
-        // Sample up to 3 diverse artists from the playlist to pull fresh related candidates.
-        let mut seeds = Vec::new();
-        let mut seen_artists = HashSet::new();
+        // Sample up to 3 diverse artists from the playlist to pull fresh related candidates:
+        // the playlist's most represented artist anchors the radio, the other two rotate
+        // across the whole playlist so continued radio doesn't keep hopping from the
+        // same first three artists.
+        let mut by_artist: Vec<(String, usize, Track)> = Vec::new();
         for t in &pl_tracks {
             let ak = slug(&primary_artist(&t.artist));
-            if seen_artists.insert(ak) {
-                seeds.push(t.clone());
-                if seeds.len() >= 3 {
-                    break;
-                }
+            if let Some(e) = by_artist.iter_mut().find(|(a, _, _)| *a == ak) {
+                e.1 += 1;
+            } else {
+                by_artist.push((ak, 1, t.clone()));
             }
         }
+        let mut seeds = Vec::new();
+        if let Some(top_idx) = by_artist
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1 .1.cmp(&b.1 .1).then_with(|| b.0.cmp(&a.0)))
+            .map(|(i, _)| i)
+        {
+            seeds.push(by_artist.remove(top_idx).2);
+        }
+        {
+            use rand::seq::SliceRandom;
+            by_artist.shuffle(&mut rand::thread_rng());
+        }
+        seeds.extend(by_artist.into_iter().take(2).map(|(_, _, t)| t));
 
         let live_futs = seeds.iter().map(|s| self.similar_songs_async(s, 8));
         let mut live_pool: Vec<Track> = futures::future::join_all(live_futs)
@@ -8634,6 +8821,7 @@ impl TasteEngine {
             };
             return self.rank_fallback_with_recent(fallback, &recent_penalties, count);
         }
+        self.prefer_listener_copies(user_id, &sctx, exclude_ids, &mut combined);
         if mode == RadioMode::Default {
             dedup_and_interleave_fill_with_min_cap(combined, count, 1)
         } else {
@@ -8766,10 +8954,7 @@ impl TasteEngine {
         // or Sinatra "Have Yourself A Merry Little Christmas") because Deezer
         // artist radio is artist-level (80s pop / jazz) whereas YTM track radio
         // is song-level (actual Christmas songs).
-        let seed_topic = strict_topic_for_text(&format!(
-            "{} {} {} {}",
-            seed.title, seed.album, seed.genre, seed.moods
-        ));
+        let seed_topic = track_seed_topic(seed);
         let dz_on_topic_count = if let Some(tp) = seed_topic {
             dz_radio_tracks
                 .iter()
@@ -9435,6 +9620,11 @@ impl TasteEngine {
                 }
 
                 if !pool.is_empty() {
+                    let mut tracks: Vec<Track> = pool.iter().map(|c| c.track.clone()).collect();
+                    self.prefer_listener_copies(user_id, &sctx, exclude_ids, &mut tracks);
+                    for (cand, t) in pool.iter_mut().zip(tracks) {
+                        cand.track = t;
+                    }
                     return self.rank_verified_radio_pool(
                         user_id,
                         s,
@@ -9559,6 +9749,7 @@ impl TasteEngine {
                 }
             }
 
+            self.prefer_listener_copies(user_id, &sctx, exclude_ids, &mut filtered);
             if !filtered.is_empty() {
                 let cands: Vec<VerifiedCandidate> = filtered
                     .into_iter()
@@ -9718,8 +9909,14 @@ impl TasteEngine {
                 let mut familiar_scored: Vec<(f64, Track)> = Vec::new();
                 let mut recent_scored: Vec<(f64, Track)> = Vec::new();
 
-                let disc_pool = self.discover_weekly(user_id, (count * 4).max(72));
-                let for_you_pool = self.for_you_tracks(user_id, (count * 4).max(72));
+                let catalog = self
+                    .store
+                    .candidate_tracks_for_user(user_id, 1800)
+                    .unwrap_or_default();
+                let for_you_pool =
+                    self.for_you_tracks_with_ctx(user_id, (count * 4).max(72), &catalog, &sctx);
+                let disc_pool =
+                    self.discover_weekly_with_ctx(user_id, (count * 4).max(72), catalog, &sctx);
                 let disc_total = disc_pool.len().max(1) as f64;
                 let fy_total = for_you_pool.len().max(1) as f64;
 
@@ -20530,5 +20727,262 @@ mod tests {
             &artist_existing,
             false,
         ));
+    }
+
+    fn topic_track(title: &str, album: &str, genre: &str) -> Track {
+        Track {
+            id: format!("loc:{}", slug(title)),
+            source: "local".into(),
+            title: title.into(),
+            artist: "Someone".into(),
+            album: album.into(),
+            genre: genre.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn ambiguous_everyday_titles_are_not_seasonal_tracks() {
+        // Everyday songs that merely contain a seasonal word.
+        for (title, album) in [
+            ("Zombie", "No Need to Argue"),
+            ("Holiday", "Madonna"),
+            ("Holidays in the Sun", "Never Mind the Bollocks"),
+            ("Santa Monica", "So Much for the Afterglow"),
+            ("Joy to the World", "Naturally"),
+            ("Spooky", "Dusty in Memphis"),
+            ("Oh! Carol", "Neil Sedaka Sings"),
+            ("Strange Fruit", "The Best of Billie Holiday"),
+        ] {
+            let t = topic_track(title, album, "Rock");
+            assert!(!track_matches_topic(&t, "christmas"), "{title} flagged as christmas");
+            assert!(!track_matches_topic(&t, "halloween"), "{title} flagged as halloween");
+        }
+        // Real holiday songs still match, via unambiguous phrases, tags, or two cues.
+        assert!(track_matches_topic(&topic_track("Santa Baby", "Single", "Pop"), "christmas"));
+        assert!(track_matches_topic(&topic_track("Jingle Bell Rock", "Single", "Rock"), "christmas"));
+        assert!(track_matches_topic(&topic_track("Holiday", "Single", "Holiday"), "christmas"));
+        // Anything strict holiday-radio admission accepts must also count as on-topic.
+        let happy = topic_track("Happy Holiday", "Holiday Inn", "");
+        assert!(track_is_strict_topic_track(&happy, "christmas"));
+        assert!(track_matches_topic(&happy, "christmas"));
+        assert_eq!(track_seed_topic(&topic_track("Zombie", "No Need to Argue", "")), None);
+        assert!(!track_is_strict_topic_track(&topic_track("Santa Monica", "Single", "Rock"), "christmas"));
+        assert!(track_matches_topic(
+            &topic_track("Joy to the World", "Holiday Carols", "Pop"),
+            "christmas"
+        ));
+        assert!(track_matches_topic(&topic_track("Spooky", "Single", "Halloween"), "halloween"));
+        assert!(track_matches_topic(&topic_track("Thriller", "Halloween Hits", "Pop"), "halloween"));
+
+        // Intent text (searches, playlist names, prompts) stays permissive.
+        assert_eq!(strict_topic_for_text("holiday party"), Some("christmas"));
+        assert_eq!(strict_topic_for_text("zombie apocalypse playlist"), Some("halloween"));
+        assert_eq!(strict_topic_for_text("Summer Holiday Road Trip"), None);
+    }
+
+    #[test]
+    fn radio_seeded_from_zombie_is_not_halloween_radio() {
+        let seed = topic_track("Zombie", "No Need to Argue", "Alternative");
+        let sims = vec![
+            topic_track("Linger", "Everybody Else Is Doing It", "Alternative"),
+            topic_track("Dreams", "Everybody Else Is Doing It", "Alternative"),
+        ];
+        let scope = RadioScope::from_seed(&seed, &sims);
+        assert_eq!(scope.topic_key, None);
+        assert!(!scope.is_off_topic_or_clashing(&sims[0]));
+
+        let xmas_seed = topic_track("Last Christmas", "Music from the Edge of Heaven", "Pop");
+        assert_eq!(RadioScope::from_seed(&xmas_seed, &sims).topic_key, Some("christmas"));
+    }
+
+    #[test]
+    fn auto_playlist_rebuild_clears_dirty_before_scoring() {
+        let store = Store::open_memory().unwrap();
+        let (u, _) = store.authenticate_or_create_user("dirtyfan", "pw").unwrap();
+        let sources = SourceRegistry::new(
+            crate::sources::deezer::DeezerSource::new(),
+            crate::sources::ytm::YtmSource::new(),
+            crate::sources::archive::ArchiveSource::new(),
+            Arc::new(crate::sources::local::LocalSource::new(store.clone(), vec![])),
+            crate::sources::soulseek::SoulseekSource::new(store.clone(), std::env::temp_dir()),
+        );
+        let taste = TasteEngine::new(store.clone(), sources);
+        taste.mark_taste_dirty(u.id);
+        taste.rebuild_auto_playlists(u.id);
+        assert_eq!(store.kv_get(&format!("taste:dirty:{}", u.id)).as_deref(), Some("0"));
+        // A signal recorded after the profile was read must survive (not be cleared at the end).
+        taste.mark_taste_dirty(u.id);
+        assert!(taste.auto_playlists_need_refresh(u.id, i64::MAX));
+    }
+
+    #[tokio::test]
+    async fn failed_mixed_for_you_rebuild_keeps_existing_mixes_and_throttles_first_builds() {
+        let store = Store::open_memory().unwrap();
+        let (u, _) = store.authenticate_or_create_user("mixkeeper", "pw").unwrap();
+        let sources = SourceRegistry::new(
+            crate::sources::deezer::DeezerSource::new(),
+            crate::sources::ytm::YtmSource::new(),
+            crate::sources::archive::ArchiveSource::new(),
+            Arc::new(crate::sources::local::LocalSource::new(store.clone(), vec![])),
+            crate::sources::soulseek::SoulseekSource::new(store.clone(), std::env::temp_dir()),
+        );
+        let taste = TasteEngine::new(store.clone(), sources);
+
+        // Yesterday's mixes were built for a mood the listener has since moved away from.
+        let t = Track {
+            id: "loc:keep1".into(),
+            source: "local".into(),
+            title: "Keep Me".into(),
+            artist: "Old Artist".into(),
+            ..Default::default()
+        };
+        store.upsert_tracks(&[t.clone()]).unwrap();
+        let old_pid = TasteEngine::mixed_for_you_playlist_id(u.id, "melancholy", "1");
+        store
+            .upsert_auto_playlist(
+                &old_pid,
+                u.id,
+                "Daily Mix 1",
+                "A Melancholy mix picked for you",
+                &TasteEngine::mixed_for_you_kind("melancholy", "1"),
+                &[t.id.clone()],
+            )
+            .unwrap();
+        store.kv_set(&format!("mix4u:mood:{}", u.id), "melancholy");
+
+        // Whether or not the (live) sources can build today's mixes, the rail is never
+        // left empty: the old mood's mixes are only retired once the new ones exist,
+        // and the stored mood always names mixes that are actually there.
+        taste.rebuild_mixed_for_you(u.id).await;
+        let mood_now = store.kv_get(&format!("mix4u:mood:{}", u.id)).unwrap();
+        let mixes: Vec<Playlist> = store
+            .list_playlists(u.id, false)
+            .unwrap()
+            .into_iter()
+            .filter(|p| p.kind.starts_with("mixed_for_you:"))
+            .collect();
+        assert!(!mixes.is_empty(), "rebuild left the Mixed for you rail empty");
+        assert!(
+            mixes
+                .iter()
+                .all(|p| p.kind.starts_with(&format!("mixed_for_you:{mood_now}:"))),
+            "rail mixes two moods or does not match stored mood {mood_now}"
+        );
+        if mood_now == "melancholy" {
+            assert!(store.get_playlist(&old_pid).unwrap().is_some());
+        }
+        for part in TasteEngine::MIXED_FOR_YOU_PARTS {
+            let _ = store.delete_playlist(&TasteEngine::mixed_for_you_playlist_id(u.id, &mood_now, part));
+        }
+
+        // A listener without any mixes whose first build just failed is not retried
+        // on every request.
+        let _ = store.delete_playlist(&old_pid);
+        store.kv_set(
+            &format!("mix4u:v4:attempt_at:{}", u.id),
+            &Utc::now().timestamp().to_string(),
+        );
+        assert!(!taste.mixed_for_you_needs_refresh(u.id));
+        store.kv_set(
+            &format!("mix4u:v4:attempt_at:{}", u.id),
+            &(Utc::now().timestamp() - MIX4U_FIRST_BUILD_RETRY_SECS - 1).to_string(),
+        );
+        assert!(taste.mixed_for_you_needs_refresh(u.id));
+    }
+
+    #[test]
+    fn discover_weekly_skips_cross_source_copies_of_profile_heard_songs() {
+        let store = Store::open_memory().unwrap();
+        let (u, _) = store.authenticate_or_create_user("discoverer", "pw").unwrap();
+        let sources = SourceRegistry::new(
+            crate::sources::deezer::DeezerSource::new(),
+            crate::sources::ytm::YtmSource::new(),
+            crate::sources::archive::ArchiveSource::new(),
+            Arc::new(crate::sources::local::LocalSource::new(store.clone(), vec![])),
+            crate::sources::soulseek::SoulseekSource::new(store.clone(), std::env::temp_dir()),
+        );
+        let taste = TasteEngine::new(store.clone(), sources);
+        let heard = Track {
+            id: "dz:heard".into(),
+            source: "deezer".into(),
+            title: "Same Song".into(),
+            artist: "Shared Artist".into(),
+            genre: "Indie".into(),
+            ..Default::default()
+        };
+        let copy = Track {
+            id: "ytm:heard-copy".into(),
+            source: "ytm".into(),
+            ..heard.clone()
+        };
+        let fresh = Track {
+            id: "dz:fresh".into(),
+            source: "deezer".into(),
+            title: "Brand New".into(),
+            artist: "Shared Artist".into(),
+            genre: "Indie".into(),
+            ..Default::default()
+        };
+        store.upsert_tracks(&[heard.clone(), copy.clone(), fresh.clone()]).unwrap();
+        store.record_event(u.id, &heard.id, "complete", 1.0).unwrap();
+
+        let sctx = taste.build_scoring_context(u.id);
+        // Only the copy and the fresh track are in this candidate window.
+        let picks = taste.discover_weekly_with_ctx(u.id, 10, vec![copy.clone(), fresh.clone()], &sctx);
+        let ids: Vec<&str> = picks.iter().map(|t| t.id.as_str()).collect();
+        assert!(!ids.contains(&"ytm:heard-copy"), "{ids:?}");
+        assert!(ids.contains(&"dz:fresh"), "{ids:?}");
+    }
+
+    #[test]
+    fn radio_prefers_the_listeners_own_copy_of_a_duplicate_song() {
+        let store = Store::open_memory().unwrap();
+        let (u, _) = store.authenticate_or_create_user("owncopy", "pw").unwrap();
+        let sources = SourceRegistry::new(
+            crate::sources::deezer::DeezerSource::new(),
+            crate::sources::ytm::YtmSource::new(),
+            crate::sources::archive::ArchiveSource::new(),
+            Arc::new(crate::sources::local::LocalSource::new(store.clone(), vec![])),
+            crate::sources::soulseek::SoulseekSource::new(store.clone(), std::env::temp_dir()),
+        );
+        let taste = TasteEngine::new(store.clone(), sources);
+        let mine = Track {
+            id: "loc:take-five".into(),
+            source: "local".into(),
+            title: "Take Five".into(),
+            artist: "Dave Brubeck".into(),
+            genre: "Jazz".into(),
+            ..Default::default()
+        };
+        let live_copy = Track {
+            id: "dz:take-five-unreleased".into(),
+            source: "deezer".into(),
+            title: "Take Five (previously unreleased)".into(),
+            ..mine.clone()
+        };
+        let other = Track {
+            id: "dz:tutu".into(),
+            source: "deezer".into(),
+            title: "Tutu".into(),
+            artist: "Miles Davis".into(),
+            genre: "Jazz".into(),
+            ..Default::default()
+        };
+        assert_eq!(mine.song_key(), live_copy.song_key());
+        store.upsert_tracks(&[mine.clone(), live_copy.clone(), other.clone()]).unwrap();
+        store.star_track(u.id, &mine.id).unwrap();
+
+        let sctx = taste.build_scoring_context(u.id);
+        let mut pool = vec![live_copy.clone(), other.clone()];
+        taste.prefer_listener_copies(u.id, &sctx, &HashSet::new(), &mut pool);
+        let ids: Vec<&str> = pool.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["loc:take-five", "dz:tutu"]);
+
+        // Never swap in a copy the client already has queued.
+        let mut pool = vec![live_copy.clone()];
+        let excl: HashSet<String> = [mine.id.clone()].into_iter().collect();
+        taste.prefer_listener_copies(u.id, &sctx, &excl, &mut pool);
+        assert_eq!(pool[0].id, live_copy.id);
     }
 }
