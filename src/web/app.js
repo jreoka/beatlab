@@ -3288,8 +3288,6 @@
     const recommendedArtists = d.recommendedArtists || [];
     const moods = d.moods || [];
     const llm = d.llm || null;
-    const sec = (llm && llm.sections) || {};
-    const secTitle = (key, fallback) => (sec[key] && String(sec[key]).trim()) || fallback;
     if (llm && Array.isArray(llm.searchPrompts) && llm.searchPrompts.length) {
       state.llmSearchPrompts = llm.searchPrompts;
     }
@@ -3314,7 +3312,7 @@
     if (mixedForYou.length > 0) {
       html += `<section class="section">
         <div class="section-head">
-          <h2>${esc(secTitle('mixedForYou', 'Mixed for you'))}</h2>
+          <h2>Mixed for you</h2>
         </div>
         <div class="mixed-for-you-grid rail">${mixedForYou.map(renderMixedForYouCard).join('')}</div>
       </section>`;
@@ -3322,7 +3320,7 @@
 
     if (mixes.length > 0) {
       html += `<section class="section">
-        <div class="section-head"><h2>${esc(secTitle('madeForYou', 'Made For You'))}</h2></div>
+        <div class="section-head"><h2>Made For You</h2></div>
         <div class="card-grid rail">${mixes.map(renderPlaylistCard).join('')}</div>
       </section>`;
     }
@@ -3345,49 +3343,49 @@
 
     if (recent.length > 0) {
       html += `<section class="section">
-        <div class="section-head"><h2>${esc(secTitle('recent', 'Recently Played'))}</h2></div>
+        <div class="section-head"><h2>Recently Played</h2></div>
         <div class="card-grid rail">${recent.slice(0, 8).map(renderTrackCard).join('')}</div>
       </section>`;
     }
 
     if (relatedTracks.length > 0) {
       html += `<section class="section">
-        <div class="section-head"><h2>${esc(secTitle('relatedTracks', 'Related Tracks For You'))}</h2><button class="mini-btn" onclick="App.playListByIds(${esc(JSON.stringify(relatedTracks.map((t) => t.id)))}, 0)">Play All</button></div>
+        <div class="section-head"><h2>Related Tracks For You</h2><button class="mini-btn" onclick="App.playListByIds(${esc(JSON.stringify(relatedTracks.map((t) => t.id)))}, 0)">Play All</button></div>
         <div class="track-table">${renderTrackRows(relatedTracks.slice(0, 10), relatedTracks)}</div>
       </section>`;
     }
 
     if (recommendedArtists.length > 0) {
       html += `<section class="section">
-        <div class="section-head"><h2>${esc(secTitle('recommendedArtists', 'Artists You Might Like'))}</h2></div>
+        <div class="section-head"><h2>Artists You Might Like</h2></div>
         <div class="card-grid rail">${recommendedArtists.map(renderArtistCard).join('')}</div>
       </section>`;
     }
 
     if (moods.length > 0) {
       html += `<section class="section">
-        <div class="section-head"><h2>${esc(secTitle('moods', 'Moods & Vibes'))}</h2><button class="text-btn" onclick="App.navigate('explore')">See all</button></div>
+        <div class="section-head"><h2>Moods &amp; Vibes</h2><button class="text-btn" onclick="App.navigate('explore')">See all</button></div>
         <div class="mood-grid">${moods.slice(0, 5).map(renderMoodTile).join('')}</div>
       </section>`;
     }
 
     if (trending.length > 0) {
       html += `<section class="section">
-        <div class="section-head"><h2>${esc(secTitle('trending', 'Trending Now'))}</h2><button class="mini-btn" onclick="App.playListByIds(${esc(JSON.stringify(trending.map((t) => t.id)))}, 0)">Play All</button></div>
+        <div class="section-head"><h2>Trending Now</h2><button class="mini-btn" onclick="App.playListByIds(${esc(JSON.stringify(trending.map((t) => t.id)))}, 0)">Play All</button></div>
         <div class="track-table">${renderTrackRows(trending.slice(0, 12))}</div>
       </section>`;
     }
 
     if (albums.length > 0) {
       html += `<section class="section">
-        <div class="section-head"><h2>${esc(secTitle('albums', 'Popular Albums'))}</h2></div>
+        <div class="section-head"><h2>Popular Albums</h2></div>
         <div class="card-grid rail">${albums.map(renderAlbumCard).join('')}</div>
       </section>`;
     }
 
     if (artists.length > 0) {
       html += `<section class="section">
-        <div class="section-head"><h2>${esc(secTitle('artists', 'Top Artists'))}</h2></div>
+        <div class="section-head"><h2>Top Artists</h2></div>
         <div class="card-grid rail">${artists.map(renderArtistCard).join('')}</div>
       </section>`;
     }
@@ -3513,14 +3511,9 @@
       const recommendedArtists = d.recommendedArtists || [];
       const curator = d.curator || null;
       const llm = d.llm || null;
-      const sec = (llm && llm.sections) || {};
-      const secTitle = (key, fallback) => (sec[key] && String(sec[key]).trim()) || fallback;
       if (llm && Array.isArray(llm.searchPrompts) && llm.searchPrompts.length) {
         state.llmSearchPrompts = llm.searchPrompts;
       }
-      const exploreHeading = (llm && llm.exploreTitle && String(llm.exploreTitle).trim())
-        ? String(llm.exploreTitle).trim()
-        : 'Explore';
       const featuredGenres = (llm && Array.isArray(llm.featuredGenres)) ? llm.featuredGenres : [];
       const curatorBadge = curator
         ? `<span class="curator-pill" title="Server continuously curates moods, decades, and discovery pools in the background"><span class="curator-dot"></span>Live Curator · ${Number(curator.catalogTracks || 0).toLocaleString()} tracks · ${curator.readyMoods || 0}/${curator.totalMoods || 9} moods ready</span>`
@@ -3528,7 +3521,7 @@
 
       let html = `<div class="section-head" style="margin-bottom:${llm && llm.exploreTagline ? '8px' : '18px'};gap:12px;flex-wrap:wrap">
         <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
-          <h1 class="page-greeting" style="margin-bottom:0">${esc(exploreHeading)}</h1>
+          <h1 class="page-greeting" style="margin-bottom:0">Explore</h1>
           ${curatorBadge}
         </div>
         <button class="btn-secondary" onclick="App.promptInstantMix()">Create Instant Mix</button>
@@ -3554,48 +3547,48 @@
       }
 
       html += `<section class="section">
-        <div class="section-head"><h2>${esc(secTitle('moods', 'Moods & Vibes'))}</h2></div>
+        <div class="section-head"><h2>Moods &amp; Vibes</h2></div>
         <div class="mood-grid">${(d.moods || []).map(renderMoodTile).join('')}</div>
       </section>`;
 
       if (decades.length > 0) {
         html += `<section class="section">
-          <div class="section-head"><h2>${esc(secTitle('decades', 'Decades & Time Machine'))}</h2></div>
+          <div class="section-head"><h2>Decades &amp; Time Machine</h2></div>
           <div class="explore-mix-grid">${decades.map(renderExploreMixCard).join('')}</div>
         </section>`;
       }
 
       if (discoveryPicks.length > 0) {
         html += `<section class="section">
-          <div class="section-head"><h2>${esc(secTitle('discovery', 'Fresh Discovery Picks'))}</h2><button class="mini-btn" onclick="App.playListByIds(${esc(JSON.stringify(discoveryPicks.map((t) => t.id)))}, 0)">Play All</button></div>
+          <div class="section-head"><h2>Fresh Discovery Picks</h2><button class="mini-btn" onclick="App.playListByIds(${esc(JSON.stringify(discoveryPicks.map((t) => t.id)))}, 0)">Play All</button></div>
           <div class="track-table">${renderTrackRows(discoveryPicks)}</div>
         </section>`;
       }
 
       if (relatedTracks.length > 0) {
         html += `<section class="section">
-          <div class="section-head"><h2>${esc(secTitle('relatedTracks', 'Related Tracks'))}</h2><button class="mini-btn" onclick="App.playListByIds(${esc(JSON.stringify(relatedTracks.map((t) => t.id)))}, 0)">Play All</button></div>
+          <div class="section-head"><h2>Related Tracks</h2><button class="mini-btn" onclick="App.playListByIds(${esc(JSON.stringify(relatedTracks.map((t) => t.id)))}, 0)">Play All</button></div>
           <div class="track-table">${renderTrackRows(relatedTracks)}</div>
         </section>`;
       }
 
       if (recommendedArtists.length > 0) {
         html += `<section class="section">
-          <div class="section-head"><h2>${esc(secTitle('recommendedArtists', 'Artists You Might Like'))}</h2></div>
+          <div class="section-head"><h2>Artists You Might Like</h2></div>
           <div class="card-grid">${recommendedArtists.map(renderArtistCard).join('')}</div>
         </section>`;
       }
 
       if (artists.length > 0) {
         html += `<section class="section">
-          <div class="section-head"><h2>${esc(secTitle('featuredArtists', 'Featured Artists'))}</h2></div>
+          <div class="section-head"><h2>Featured Artists</h2></div>
           <div class="card-grid">${artists.map(renderArtistCard).join('')}</div>
         </section>`;
       }
 
       if (featuredGenres.length > 0) {
         html += `<section class="section">
-          <div class="section-head"><h2>${esc(secTitle('genres', 'Scenes & Genres'))}</h2></div>
+          <div class="section-head"><h2>Scenes &amp; Genres</h2></div>
           <div class="llm-genre-grid">${featuredGenres.map((g) => `
             <div class="llm-genre-card" style="background:${esc(g.c2 || '#1e293b')};border-color:${esc(g.c1 || '#38bdf8')}55;border-left:4px solid ${esc(g.c1 || '#38bdf8')}" onclick="App.navigate('genre/${encodeURIComponent(g.name)}')">
               <div class="llm-genre-name">${esc(g.name)}</div>
@@ -3604,7 +3597,7 @@
         </section>`;
       } else if ((d.genres || []).length > 0) {
         html += `<section class="section">
-          <div class="section-head"><h2>${esc(secTitle('genres', 'Genres'))}</h2></div>
+          <div class="section-head"><h2>Genres</h2></div>
           <div class="card-grid">${d.genres.slice(0, 24).map((g) => `
             <div class="media-card" onclick="App.navigate('genre/${encodeURIComponent(g.name)}')">
               <div class="card-art-wrap"><img src="${esc(g.coverUrl)}" loading="lazy" alt="${esc(g.name)}" /></div>
@@ -3616,14 +3609,14 @@
 
       if ((d.newAlbums || []).length > 0) {
         html += `<section class="section">
-          <div class="section-head"><h2>${esc(secTitle('chartAlbums', 'Chart Albums'))}</h2></div>
+          <div class="section-head"><h2>Chart Albums</h2></div>
           <div class="card-grid">${d.newAlbums.map(renderAlbumCard).join('')}</div>
         </section>`;
       }
 
       if (charts.length > 0) {
         html += `<section class="section">
-          <div class="section-head"><h2>${esc(secTitle('charts', 'Top 30 Charts'))}</h2><button class="mini-btn" onclick="App.playListByIds(${esc(JSON.stringify(charts.map((t) => t.id)))}, 0)">Play Charts</button></div>
+          <div class="section-head"><h2>Top 30 Charts</h2><button class="mini-btn" onclick="App.playListByIds(${esc(JSON.stringify(charts.map((t) => t.id)))}, 0)">Play Charts</button></div>
           <div class="track-table">${renderTrackRows(charts)}</div>
         </section>`;
       }
