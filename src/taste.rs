@@ -7151,6 +7151,7 @@ fn track_in_scene_realm(t: &Track, fam: &SceneFamily) -> bool {
 }
 
 impl RadioScope {
+    #[cfg(test)]
     fn from_seed(seed: &Track, sims: &[Track]) -> Self {
         Self::from_seed_with_catalog(seed, sims, &[])
     }
