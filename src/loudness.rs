@@ -20,14 +20,16 @@ use tokio::process::Command;
 /// to match.
 #[cfg(test)]
 pub const TARGET_LUFS: f64 = -7.0;
-/// True-peak reference ceiling (dBTP) before the transparent safety peak limiter.
+/// True-peak ceiling (dBTP) of the player's look-ahead limiter
+/// (`web/limiter-worklet.js`).
 #[cfg(test)]
-pub const TRUE_PEAK_CEILING_DB: f64 = -0.3;
-/// Maximum allowed peak overshoot (dB) into the transparent lookahead peak
-/// limiter + soft ceiling so older/dynamic 0-dBFS-normalized tracks (`-14` to
-/// `-20 LUFS`) can still be lifted all the way to match modern tracks cleanly.
+pub const TRUE_PEAK_CEILING_DB: f64 = -1.0;
+/// How far (dB) a track's measured true peak may be pushed past the ceiling.
+/// Kept small so the limiter only catches the odd transient; boosting peaks
+/// further makes it (or, before it existed, a clipper) audibly distort dense
+/// masters such as electronic music.
 #[cfg(test)]
-pub const MAX_PEAK_CATCH_DB: f64 = 13.5;
+pub const LIMITER_DEPTH_DB: f64 = 1.0;
 /// Minimum/maximum allowed gain adjustment (dB) so corrupt/near-silent files
 /// can never produce extreme attenuation or noise-floor amplification.
 #[cfg(test)]
@@ -63,10 +65,10 @@ impl TrackLoudness {
 }
 
 /// Computes the peak-safe linear output gain for a track at a given user volume
-/// (`0.0..=1.0`). Uses one fixed scalar multiplier across the whole track so
-/// internal dynamic range stays intact; when boosting quiet tracks, allows at
-/// most `MAX_PEAK_CATCH_DB` into the transparent `-1 dBFS` peak catcher so rare
-/// millisecond transients never hard-clip.
+/// (`0.0..=1.0`), mirroring `computeNormalizedOutputGain` in `web/app.js`. Uses
+/// one fixed scalar multiplier across the whole track so internal dynamic range
+/// stays intact; quiet tracks are lifted only until their true peak reaches
+/// `TRUE_PEAK_CEILING_DB + LIMITER_DEPTH_DB`, so nothing is clipped.
 #[cfg(test)]
 pub fn compute_output_gain(lufs: f64, true_peak_db: f64, user_volume: f64) -> f64 {
     let vol = user_volume.clamp(0.0, 1.0);
@@ -81,7 +83,7 @@ pub fn compute_output_gain(lufs: f64, true_peak_db: f64, user_volume: f64) -> f6
         0.0
     };
     let tp_lin = 10.0_f64.powf(tp_db / 20.0).clamp(0.01, 4.0);
-    let ceiling_lin = 10.0_f64.powf((TRUE_PEAK_CEILING_DB + MAX_PEAK_CATCH_DB) / 20.0);
+    let ceiling_lin = 10.0_f64.powf((TRUE_PEAK_CEILING_DB + LIMITER_DEPTH_DB) / 20.0);
     let max_safe_total = ceiling_lin / tp_lin;
     (vol * track_gain).min(max_safe_total)
 }
@@ -431,27 +433,35 @@ mod tests {
 
     #[test]
     fn output_gain_matches_loudness_and_never_clips_peaks() {
-        // Ultra-loud modern master (-5.0 LUFS, 0 dBTP) at 100% volume -> attenuated by -2 dB (~0.794)
-        let loud = compute_output_gain(-5.0, 0.0, 1.0);
-        assert!((loud - 10.0_f64.powf(-2.0 / 20.0)).abs() < 0.005);
+        let db = |g: f64| 20.0 * g.log10();
+        let max_peak_db = TRUE_PEAK_CEILING_DB + LIMITER_DEPTH_DB;
 
-        // Reference modern master (-7.0 LUFS, 0 dBTP) at 100% volume -> unity (1.0)
-        let ref_track = compute_output_gain(-7.0, 0.0, 1.0);
+        // Ultra-loud master (-5.0 LUFS, -3 dBTP) -> attenuated by 2 dB to the target.
+        let loud = compute_output_gain(-5.0, -3.0, 1.0);
+        assert!((db(loud) - (-2.0)).abs() < 0.01);
+
+        // Reference master at the target with headroom (-7.0 LUFS, -2 dBTP) -> unity.
+        let ref_track = compute_output_gain(-7.0, -2.0, 1.0);
         assert!((ref_track - 1.0).abs() < 0.001);
 
-        // Older 80s dynamic track (-17.0 LUFS, 0 dBTP) at 100% volume -> lifted full +10 dB (~3.162)
-        let eighties = compute_output_gain(-17.0, 0.0, 1.0);
-        assert!((eighties - 10.0_f64.powf(10.0 / 20.0)).abs() < 0.01);
+        // Dynamic track with lots of headroom (-17 LUFS, -12 dBTP) -> lifted the full +10 dB.
+        let dynamic = compute_output_gain(-17.0, -12.0, 1.0);
+        assert!((db(dynamic) - 10.0).abs() < 0.01);
 
-        // Very quiet dynamic track (-20.0 LUFS, -0.5 dBTP) at 90% volume -> lifted full +13 dB
-        let quiet_90 = compute_output_gain(-20.0, -0.5, 0.9);
-        assert!((quiet_90 - (0.9 * 10.0_f64.powf(13.0 / 20.0))).abs() < 0.01);
+        // Typical loud electronic master (-9.9 LUFS, +1.2 dBTP, e.g. lossy overs):
+        // the +2.9 dB loudness boost is capped so its peaks stay at the limit.
+        let edm = compute_output_gain(-9.9, 1.2, 1.0);
+        assert!((db(edm) + 1.2 - max_peak_db).abs() < 0.01);
 
-        // Extremely quiet track (-26.0 LUFS, 0 dBTP) at 100% volume -> capped by safe peak-catch budget
-        let ultra_quiet = compute_output_gain(-26.0, 0.0, 1.0);
-        let max_lin = 10.0_f64.powf((TRUE_PEAK_CEILING_DB + MAX_PEAK_CATCH_DB) / 20.0);
-        assert!(ultra_quiet <= max_lin + 1e-6);
-        assert!((ultra_quiet - max_lin).abs() < 0.001);
+        // Whatever the input, boosted peaks never exceed ceiling + limiter depth.
+        for lufs in [-30.0, -20.0, -14.0, -10.0, -7.0, -5.0] {
+            for tp in [-12.0, -6.0, -1.0, 0.0, 0.5, 2.0, 4.0] {
+                for vol in [0.25, 0.9, 1.0] {
+                    let g = compute_output_gain(lufs, tp, vol);
+                    assert!(db(g) + tp <= max_peak_db + 1e-9, "lufs={lufs} tp={tp} vol={vol}");
+                }
+            }
+        }
 
         // Muted / zero volume always produces silence.
         assert_eq!(compute_output_gain(-20.0, -6.0, 0.0), 0.0);

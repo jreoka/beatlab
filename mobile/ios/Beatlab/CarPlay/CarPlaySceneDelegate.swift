@@ -3,8 +3,9 @@ import Combine
 import UIKit
 
 /// CarPlay audio app: Home / Mixes / Library tabs that drill into playlists,
-/// albums and artists, with playback on the shared `Player` and the system
-/// Now Playing screen (driven by MPNowPlayingInfoCenter + remote commands).
+/// albums and artists. Choosing something plays it in the web player
+/// (`WebBridge`), and the system Now Playing screen mirrors it through
+/// MPNowPlayingInfoCenter + remote commands.
 final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate {
     private var interfaceController: CPInterfaceController?
     private var tokenObserver: AnyCancellable?
@@ -13,6 +14,7 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
     func templateApplicationScene(_ templateApplicationScene: CPTemplateApplicationScene,
                                   didConnect interfaceController: CPInterfaceController) {
         self.interfaceController = interfaceController
+        _ = WebBridge.shared // make sure the web player is running
         CPNowPlayingTemplate.shared.isUpNextButtonEnabled = false
         CPNowPlayingTemplate.shared.isAlbumArtistButtonEnabled = false
         // Rebuild when the user signs in or out on the phone.
@@ -120,9 +122,9 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
         let maxItems = min(limit, CPListTemplate.maximumItemCount)
         let items = tracks.prefix(maxItems).enumerated().map { i, t -> CPListItem in
             let item = CPListItem(text: t.title, detailText: t.artist)
-            item.isPlaying = Player.shared.current?.id == t.id
+            item.isPlaying = WebBridge.shared.state.title == t.title && WebBridge.shared.state.artist == t.artist
             item.handler = { [weak self] _, done in
-                Player.shared.play(tracks, startAt: i)
+                WebBridge.shared.play(tracks, startAt: i)
                 self?.showNowPlaying()
                 done()
             }
@@ -155,9 +157,9 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
         var sections: [CPListSection] = []
         if !tracks.isEmpty {
             let play = CPListItem(text: "Play", detailText: nil, image: UIImage(systemName: "play.fill"))
-            play.handler = { [weak self] _, done in Player.shared.play(tracks); self?.showNowPlaying(); done() }
+            play.handler = { [weak self] _, done in WebBridge.shared.play(tracks); self?.showNowPlaying(); done() }
             let shuffle = CPListItem(text: "Shuffle", detailText: nil, image: UIImage(systemName: "shuffle"))
-            shuffle.handler = { [weak self] _, done in Player.shared.play(tracks, shuffle: true); self?.showNowPlaying(); done() }
+            shuffle.handler = { [weak self] _, done in WebBridge.shared.play(tracks, shuffle: true); self?.showNowPlaying(); done() }
             sections.append(CPListSection(items: [play, shuffle]))
             sections.append(trackSection(nil, tracks))
         } else {

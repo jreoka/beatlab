@@ -1,0 +1,99 @@
+name: Desktop apps
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "desktop/**"
+      - ".github/workflows/desktop.yml"
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux
+            os: ubuntu-22.04
+            args: ""
+            bundles: |
+              desktop/src-tauri/target/release/bundle/deb/*.deb
+              desktop/src-tauri/target/release/bundle/rpm/*.rpm
+              desktop/src-tauri/target/release/bundle/appimage/*.AppImage
+          - name: Windows
+            os: windows-latest
+            args: ""
+            bundles: |
+              desktop/src-tauri/target/release/bundle/nsis/*.exe
+              desktop/src-tauri/target/release/bundle/msi/*.msi
+          - name: macOS
+            os: macos-15
+            args: "--target universal-apple-darwin"
+            bundles: |
+              desktop/src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev libssl-dev \
+            libayatana-appindicator3-dev librsvg2-dev patchelf file \
+            gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ runner.os == 'macOS' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build
+        working-directory: desktop
+        shell: bash
+        run: |
+          npm ci --no-audit --no-fund
+          npx tauri build ${{ matrix.args }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: beatlab-desktop-${{ matrix.name }}
+          path: ${{ matrix.bundles }}
+          if-no-files-found: error
+
+  # On main, publish the installers to a rolling "desktop-latest" GitHub Release.
+  release:
+    name: Publish release
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Replace desktop-latest release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          ls -la dist
+          gh release delete desktop-latest --cleanup-tag --yes || true
+          gh release create desktop-latest dist/* \
+            --target "$GITHUB_SHA" \
+            --title "Beatlab desktop (build ${{ github.run_number }})" \
+            --notes "Desktop app for beatlab.dill.moe, built from \`${GITHUB_SHA::7}\`.
+
+          - **Windows**: \`*-setup.exe\` (installer) or \`.msi\`
+          - **macOS**: \`.dmg\` (Apple Silicon and Intel). It isn't notarized: the first time, right-click the app and choose Open.
+          - **Linux**: \`.AppImage\` (any distro), \`.deb\` (Debian/Ubuntu) or \`.rpm\` (Fedora/openSUSE)"

@@ -2,20 +2,16 @@ package com.beatlab.app.playback
 
 import android.app.PendingIntent
 import android.content.Intent
-import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
-import androidx.media3.common.Player
-import androidx.media3.datasource.DefaultDataSource
-import androidx.media3.datasource.okhttp.OkHttpDataSource
-import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.LibraryResult
 import androidx.media3.session.MediaLibraryService
 import androidx.media3.session.MediaSession
 import com.beatlab.app.api.Api
 import com.beatlab.app.ui.MainActivity
+import com.beatlab.app.web.WebHost
 import com.google.common.collect.ImmutableList
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
@@ -24,40 +20,27 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.guava.future
-import kotlinx.coroutines.launch
 
 /**
- * Hosts the ExoPlayer and exposes the browse tree to the phone UI, the
- * notification / lock screen, Bluetooth controls and Android Auto.
+ * Exposes the web player (via [WebPlayer]) to the media notification, lock
+ * screen, Bluetooth controls and Android Auto, and provides Android Auto's
+ * browse tree and search from the Beatlab API.
+ *
+ * When Android Auto connects while the app isn't open, this starts the web
+ * player in the background so playback works without touching the phone.
  */
+@UnstableApi
 class PlaybackService : MediaLibraryService() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
-    private lateinit var player: ExoPlayer
+    private lateinit var player: WebPlayer
     private var session: MediaLibrarySession? = null
-    private var radioLoading = false
-    private var lastTrackId: String? = null
-    private var lastTrackStartedAtMs = 0L
 
     override fun onCreate() {
         super.onCreate()
         Api.init(this)
-
-        val httpFactory = OkHttpDataSource.Factory(Api.http)
-        val dataSourceFactory = DefaultDataSource.Factory(this, httpFactory)
-        player = ExoPlayer.Builder(this)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(C.USAGE_MEDIA)
-                    .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
-                    .build(),
-                /* handleAudioFocus = */ true,
-            )
-            .setHandleAudioBecomingNoisy(true)
-            .setWakeMode(C.WAKE_MODE_NETWORK)
-            .build()
-        player.addListener(listener)
+        WebHost.ensure(this)
+        player = WebPlayer()
 
         val openApp = PendingIntent.getActivity(
             this, 0, Intent(this, MainActivity::class.java),
@@ -71,7 +54,8 @@ class PlaybackService : MediaLibraryService() {
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo) = session
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        if (!player.playWhenReady || player.mediaItemCount == 0) stopSelf()
+        // Keep playing in the background; stop the service only if idle.
+        if (!player.playWhenReady) stopSelf()
     }
 
     override fun onDestroy() {
@@ -80,48 +64,6 @@ class PlaybackService : MediaLibraryService() {
         player.release()
         session = null
         super.onDestroy()
-    }
-
-    // ---- Listening events & endless radio ----------------------------------
-
-    private val listener = object : Player.Listener {
-        override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
-            val now = System.currentTimeMillis()
-            lastTrackId?.let { prev ->
-                val listenedMs = now - lastTrackStartedAtMs
-                when {
-                    reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO ->
-                        scope.launch { Api.event(prev, "complete") }
-                    reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK && listenedMs < 30_000 ->
-                        scope.launch { Api.event(prev, "skip") }
-                }
-            }
-            val id = Catalog.trackIdOf(mediaItem)
-            lastTrackId = id
-            lastTrackStartedAtMs = now
-            if (id != null) scope.launch { Api.event(id, "play") }
-            maybeExtendWithRadio()
-        }
-    }
-
-    /** When the queue is about to run out, append radio picks seeded by the current song. */
-    private fun maybeExtendWithRadio() {
-        if (radioLoading || player.mediaItemCount == 0) return
-        if (player.mediaItemCount - player.currentMediaItemIndex > 2) return
-        val seed = Catalog.trackIdOf(player.currentMediaItem) ?: return
-        radioLoading = true
-        scope.launch {
-            try {
-                val queued = (0 until player.mediaItemCount).mapNotNull { Catalog.trackIdOf(player.getMediaItemAt(it)) }
-                val next = Api.radio(seed, queued).filter { it.id !in queued }
-                Catalog.append("radio", next)
-                player.addMediaItems(next.map { Catalog.playable("radio", it) })
-            } catch (_: Exception) {
-                // Radio is best-effort; playback just stops at the end of the queue.
-            } finally {
-                radioLoading = false
-            }
-        }
     }
 
     // ---- Library callback (phone UI + Android Auto) -------------------------

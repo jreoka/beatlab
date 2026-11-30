@@ -1150,24 +1150,17 @@ pub fn render_share_html(
     }};
 
     let masterVolume = 0.9;
+    // Loudness normalization: one gain per track, turned up only as far as the
+    // measured true peak allows (plus 1 dB caught by the look-ahead limiter
+    // worklet), so loud songs never clip. Same rules as the main web player.
     const NORM_TARGET_LUFS = -7.0;
-    const NORM_MAX_CEILING_LIN = Math.pow(10, (-0.3 + 13.5) / 20);
+    const NORM_CEILING_LIN = Math.pow(10, -1.0 / 20);
+    const NORM_LIMITER_DEPTH_LIN = Math.pow(10, 1.0 / 20);
     const NORM_DEFAULT_GAIN = 1.0;
     const normState = {{
-      ctx: null, source: null, gainNode: null, limiterNode: null, softClipNode: null, ready: false, failed: false, connecting: false,
+      ctx: null, source: null, gainNode: null, limiterNode: null, ready: false, failed: false, connecting: false,
       trackId: '', loudness: null, metaRetryDoneFor: '', reqToken: 0, retryTimer: null, inFlight: false,
     }};
-
-    function createSoftClipCurve(kneeStart = 0.94, ceiling = 0.996, samples = 4096) {{
-      const curve = new Float32Array(samples);
-      const headroom = ceiling - kneeStart;
-      for (let i = 0; i < samples; i++) {{
-        const x = (i * 2) / (samples - 1) - 1;
-        const ax = Math.abs(x);
-        curve[i] = ax <= kneeStart ? x : Math.sign(x) * (kneeStart + headroom * Math.tanh((ax - kneeStart) / headroom));
-      }}
-      return curve;
-    }}
 
     function computeNormGain(vol, loudness) {{
       if (vol <= 0) return 0;
@@ -1176,24 +1169,27 @@ pub fn render_share_html(
         const trackGain = Math.pow(10, gainDb / 20);
         const tpDb = Number.isFinite(loudness.truePeakDb) ? loudness.truePeakDb : 0;
         const tpLin = Math.max(0.01, Math.min(4.0, Math.pow(10, tpDb / 20)));
-        return Math.min(vol * trackGain, NORM_MAX_CEILING_LIN / tpLin);
+        const maxSafe = (NORM_CEILING_LIN * (normState.limiterNode ? NORM_LIMITER_DEPTH_LIN : 1)) / tpLin;
+        return Math.min(vol * trackGain, maxSafe);
       }}
       return Math.min(vol * NORM_DEFAULT_GAIN, 1.0);
     }}
 
-    function updateLimiterParams(targetGain, loudness, now) {{
-      const lim = normState.limiterNode;
-      if (!lim) return;
-      const tpDb = loudness && Number.isFinite(loudness.truePeakDb) ? loudness.truePeakDb : 0;
-      const tpLin = Math.max(0.01, Math.min(4.0, Math.pow(10, tpDb / 20)));
-      const engage = targetGain * tpLin > 1.25;
-      try {{
-        lim.threshold.setValueAtTime(engage ? -0.3 : 0.0, now);
-        lim.knee.setValueAtTime(0.0, now);
-        lim.ratio.setValueAtTime(engage ? 20.0 : 1.0, now);
-        lim.attack.setValueAtTime(0.001, now);
-        lim.release.setValueAtTime(0.025, now);
-      }} catch {{}}
+    function attachLimiter(ctx, gainNode) {{
+      if (!ctx.audioWorklet || typeof AudioWorkletNode === 'undefined') return;
+      ctx.audioWorklet.addModule('/web/limiter-worklet.js').then(() => {{
+        if (normState.limiterNode || normState.gainNode !== gainNode) return;
+        const lim = new AudioWorkletNode(ctx, 'beatlab-limiter', {{
+          numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [2],
+          processorOptions: {{ lookaheadMs: 5, releaseMs: 300 }},
+        }});
+        lim.parameters.get('ceiling').value = NORM_CEILING_LIN;
+        lim.connect(ctx.destination);
+        gainNode.disconnect(ctx.destination);
+        gainNode.connect(lim);
+        normState.limiterNode = lim;
+        applyOutputVolume(0.05);
+      }}).catch(() => {{}});
     }}
 
     function ensureNormGraph() {{
@@ -1213,33 +1209,14 @@ pub fn render_share_html(
           normState.source = ctx.createMediaElementSource(audio);
           normState.gainNode = ctx.createGain();
           normState.source.connect(normState.gainNode);
-          let tail = normState.gainNode;
-          if (typeof ctx.createDynamicsCompressor === 'function') {{
-            const lim = ctx.createDynamicsCompressor();
-            lim.threshold.value = 0.0;
-            lim.knee.value = 0.0;
-            lim.ratio.value = 1.0;
-            lim.attack.value = 0.001;
-            lim.release.value = 0.025;
-            tail.connect(lim);
-            tail = lim;
-            normState.limiterNode = lim;
-          }}
-          if (typeof ctx.createWaveShaper === 'function') {{
-            const shaper = ctx.createWaveShaper();
-            shaper.curve = createSoftClipCurve();
-            shaper.oversample = '2x';
-            tail.connect(shaper);
-            tail = shaper;
-            normState.softClipNode = shaper;
-          }}
-          tail.connect(ctx.destination);
+          normState.gainNode.connect(ctx.destination);
           normState.ready = true;
           normState.connecting = false;
           ctx.addEventListener('statechange', () => {{
             if (ctx.state !== 'running' && !audio.paused && !audio.ended) ctx.resume().catch(() => {{}});
           }});
           applyOutputVolume(0);
+          attachLimiter(ctx, normState.gainNode);
         }} catch {{
           normState.failed = true;
           normState.connecting = false;
@@ -1264,7 +1241,6 @@ pub fn render_share_html(
         audio.volume = 1;
         const p = normState.gainNode.gain;
         const now = normState.ctx.currentTime;
-        updateLimiterParams(target, normState.loudness, now);
         try {{
           p.cancelScheduledValues(now);
           if (rampSec > 0.05) {{

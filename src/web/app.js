@@ -893,26 +893,28 @@
   // ---------------------------------------------------------------------------
   // Playback output & always-on EBU R128 loudness normalization
   // ---------------------------------------------------------------------------
-  // Single constant scalar gain per track (ITU-R BS.1770-4 -> -7.0 LUFS) so
-  // max-volume playback matches YouTube Music's full punchy output. Modern
-  // masters (~-7 LUFS) pass through at unity with the peak limiter bypassed
-  // (1:1 ratio, zero unintended attenuation), while ultra-hot masters are tamed
-  // and older/dynamic tracks (-14 to -20 LUFS) lift cleanly up to match through
-  // a lookahead peak limiter + transparent soft ceiling.
+  // One constant gain per track, from the server's ITU-R BS.1770-4 measurement:
+  // hot masters are turned down towards NORM_TARGET_LUFS, and quieter tracks
+  // are turned up only as far as their measured true peak allows. A track is
+  // never pushed more than NORM_LIMITER_DEPTH_DB past the -1 dBTP ceiling, and
+  // that last dB is caught by a transparent look-ahead limiter (AudioWorklet,
+  // /web/limiter-worklet.js), so loud songs never clip or distort. Without the
+  // worklet, gain stops at the ceiling instead.
   const NORM_TARGET_LUFS = -7.0;
-  const NORM_MAX_CEILING_LIN = Math.pow(10, (-0.3 + 13.5) / 20);
+  const NORM_CEILING_DBTP = -1.0;
+  const NORM_LIMITER_DEPTH_DB = 1.0;
   const NORM_MIN_GAIN_DB = -18.0;
   const NORM_MAX_GAIN_DB = 16.0;
   // Matches a typical -7 LUFS modern master normalized to -7.0 LUFS (0 dB) so
   // unmeasured tracks start at full listening volume without dipping quietly.
   const NORM_DEFAULT_UNMEASURED_GAIN = 1.0;
+  const NORM_CEILING_LIN = Math.pow(10, NORM_CEILING_DBTP / 20);
 
   const audioNorm = {
     ctx: null,
     source: null,
     gainNode: null,
     limiterNode: null,
-    softClipNode: null,
     ready: false,
     failed: false,
     connecting: false,
@@ -925,21 +927,6 @@
     retryTimer: null,
     inFlight: false,
   };
-
-  function createSoftClipCurve(kneeStart = 0.94, ceiling = 0.996, samples = 4096) {
-    const curve = new Float32Array(samples);
-    const headroom = ceiling - kneeStart;
-    for (let i = 0; i < samples; i++) {
-      const x = (i * 2) / (samples - 1) - 1;
-      const ax = Math.abs(x);
-      if (ax <= kneeStart) {
-        curve[i] = x;
-      } else {
-        curve[i] = Math.sign(x) * (kneeStart + headroom * Math.tanh((ax - kneeStart) / headroom));
-      }
-    }
-    return curve;
-  }
 
   function isValidLoudness(l) {
     return (
@@ -967,29 +954,41 @@
       const trackGain = Math.pow(10, gainDb / 20);
       const tpDb = Number.isFinite(loudness.truePeakDb) ? loudness.truePeakDb : 0;
       const tpLin = Math.max(0.01, Math.min(4.0, Math.pow(10, tpDb / 20)));
-      const maxSafeTotal = NORM_MAX_CEILING_LIN / tpLin;
+      // Peaks may reach the ceiling, plus the limiter's small catch range when
+      // the limiter is running.
+      const headroomDb = audioNorm.limiterNode ? NORM_LIMITER_DEPTH_DB : 0;
+      const maxSafeTotal = (NORM_CEILING_LIN * Math.pow(10, headroomDb / 20)) / tpLin;
       return Math.min(userVol * trackGain, maxSafeTotal);
     }
     return Math.min(userVol * NORM_DEFAULT_UNMEASURED_GAIN, 1.0);
   }
 
-  function updateAudioNormLimiter(targetGain, loudness, now) {
-    const lim = audioNorm.limiterNode;
-    if (!lim) return;
-    const tpDb = loudness && Number.isFinite(loudness.truePeakDb) ? loudness.truePeakDb : 0;
-    const tpLin = Math.max(0.01, Math.min(4.0, Math.pow(10, tpDb / 20)));
-    // Only engage lookahead peak limiting when boosting peaks past ~+2 dBFS;
-    // keep 1:1 bypass on modern/attenuated tracks so DynamicsCompressor never
-    // ducks bright mixes, and use fast 25ms release so boosted older tracks
-    // keep their full loudness between drum hits.
-    const engage = targetGain * tpLin > 1.25;
-    try {
-      lim.threshold.setValueAtTime(engage ? -0.3 : 0.0, now);
-      lim.knee.setValueAtTime(0.0, now);
-      lim.ratio.setValueAtTime(engage ? 20.0 : 1.0, now);
-      lim.attack.setValueAtTime(0.001, now);
-      lim.release.setValueAtTime(0.025, now);
-    } catch {}
+  // Loads the look-ahead limiter and splices it in after the gain node. The
+  // graph already plays (gain -> destination) while this loads.
+  function attachAudioNormLimiter(ctx, gainNode) {
+    if (!ctx.audioWorklet || typeof AudioWorkletNode === 'undefined') return;
+    ctx.audioWorklet
+      .addModule('/web/limiter-worklet.js')
+      .then(() => {
+        if (audioNorm.limiterNode || audioNorm.gainNode !== gainNode) return;
+        const limiter = new AudioWorkletNode(ctx, 'beatlab-limiter', {
+          numberOfInputs: 1,
+          numberOfOutputs: 1,
+          outputChannelCount: [2],
+          processorOptions: { lookaheadMs: 5, releaseMs: 300 },
+        });
+        limiter.parameters.get('ceiling').value = NORM_CEILING_LIN;
+        limiter.connect(ctx.destination);
+        // Same task, so the audio thread sees both changes together; removing
+        // the direct path first means a failure can only drop, never double, it.
+        gainNode.disconnect(ctx.destination);
+        gainNode.connect(limiter);
+        audioNorm.limiterNode = limiter;
+        applyOutputVolume(0.05);
+      })
+      .catch(() => {
+        // No worklet support: gain alone keeps peaks under the ceiling.
+      });
   }
 
   function ensureAudioNormGraph() {
@@ -1029,31 +1028,9 @@
         const source = ctx.createMediaElementSource(audio);
         const gainNode = ctx.createGain();
         source.connect(gainNode);
-        let tail = gainNode;
-        let limiterNode = null;
-        if (typeof ctx.createDynamicsCompressor === 'function') {
-          limiterNode = ctx.createDynamicsCompressor();
-          limiterNode.threshold.value = 0.0;
-          limiterNode.knee.value = 0.0;
-          limiterNode.ratio.value = 1.0;
-          limiterNode.attack.value = 0.001;
-          limiterNode.release.value = 0.025;
-          tail.connect(limiterNode);
-          tail = limiterNode;
-        }
-        let softClipNode = null;
-        if (typeof ctx.createWaveShaper === 'function') {
-          softClipNode = ctx.createWaveShaper();
-          softClipNode.curve = createSoftClipCurve();
-          softClipNode.oversample = '2x';
-          tail.connect(softClipNode);
-          tail = softClipNode;
-        }
-        tail.connect(ctx.destination);
+        gainNode.connect(ctx.destination);
         audioNorm.source = source;
         audioNorm.gainNode = gainNode;
-        audioNorm.limiterNode = limiterNode;
-        audioNorm.softClipNode = softClipNode;
         audioNorm.ready = true;
         audioNorm.connecting = false;
         ctx.addEventListener('statechange', () => {
@@ -1062,6 +1039,7 @@
           }
         });
         applyOutputVolume(0);
+        attachAudioNormLimiter(ctx, gainNode);
       } catch {
         audioNorm.failed = true;
         audioNorm.connecting = false;
@@ -1111,7 +1089,6 @@
       audio.volume = 1;
       const param = audioNorm.gainNode.gain;
       const now = audioNorm.ctx.currentTime;
-      updateAudioNormLimiter(target, audioNorm.currentLoudness, now);
       try {
         param.cancelScheduledValues(now);
         if (rampSec > 0.05) {
@@ -14252,6 +14229,19 @@
       }
     },
   };
+
+  // Hook for the Beatlab Android/iOS apps: lets Android Auto and CarPlay start
+  // a list of tracks (WebTrack objects from the API) in this player, exactly
+  // as if they had been tapped in the UI.
+  window.BeatlabNative = Object.freeze({
+    playTracks(list, startIndex = 0) {
+      const tracks = cacheTracks(Array.isArray(list) ? list.filter((t) => t && t.id) : []);
+      if (!tracks.length) return false;
+      const start = Math.max(0, Math.min(Number(startIndex) | 0, tracks.length - 1));
+      playListByIds(tracks.map((t) => t.id), start);
+      return true;
+    },
+  });
 
   init();
 })();

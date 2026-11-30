@@ -31,6 +31,7 @@ use webauthn_rs::prelude::{
 const INDEX_HTML: &str = include_str!("web/index.html");
 const STYLES_CSS: &str = include_str!("web/styles.css");
 const APP_JS: &str = include_str!("web/app.js");
+const LIMITER_WORKLET_JS: &str = include_str!("web/limiter-worklet.js");
 const FAVICON_SVG: &str = include_str!("web/favicon.svg");
 const MANIFEST_JSON: &str = include_str!("web/manifest.webmanifest");
 const SW_JS_TEMPLATE: &str = include_str!("web/sw.js");
@@ -140,6 +141,11 @@ fn css_asset() -> &'static CachedAsset {
 fn js_asset() -> &'static CachedAsset {
     static ASSET: OnceLock<CachedAsset> = OnceLock::new();
     ASSET.get_or_init(|| asset_from_str(APP_JS))
+}
+
+fn limiter_worklet_asset() -> &'static CachedAsset {
+    static ASSET: OnceLock<CachedAsset> = OnceLock::new();
+    ASSET.get_or_init(|| asset_from_str(LIMITER_WORKLET_JS))
 }
 
 fn favicon_asset() -> &'static CachedAsset {
@@ -258,6 +264,12 @@ pub async fn serve_css(headers: HeaderMap) -> Response {
 
 pub async fn serve_js(headers: HeaderMap) -> Response {
     serve_asset(&headers, "application/javascript; charset=utf-8", js_asset())
+}
+
+/// AudioWorklet module for the output peak limiter, shared by the web player,
+/// share pages and Listen Together pages.
+pub async fn serve_limiter_worklet(headers: HeaderMap) -> Response {
+    serve_asset(&headers, "application/javascript; charset=utf-8", limiter_worklet_asset())
 }
 
 pub async fn serve_favicon(headers: HeaderMap) -> Response {

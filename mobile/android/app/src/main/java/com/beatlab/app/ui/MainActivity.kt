@@ -1,147 +1,115 @@
 package com.beatlab.app.ui
 
 import android.Manifest
+import android.content.ActivityNotFoundException
+import android.content.ComponentName
+import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.webkit.WebStorage
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
+import android.webkit.WebView
+import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
-import androidx.activity.compose.BackHandler
-import androidx.activity.compose.setContent
-import androidx.activity.enableEdgeToEdge
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.padding
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Home
-import androidx.compose.material.icons.filled.LibraryMusic
-import androidx.compose.material.icons.filled.Search
-import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Text
-import androidx.compose.material3.darkColorScheme
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
-import com.beatlab.app.api.Api
-import com.beatlab.app.api.Collection
-import kotlinx.coroutines.launch
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.media3.session.MediaController
+import androidx.media3.session.SessionToken
+import com.beatlab.app.playback.PlaybackService
+import com.beatlab.app.web.WebHost
+import com.google.common.util.concurrent.ListenableFuture
 
-val Accent = Color(0xFF1ED760)
-
-private val BeatlabColors = darkColorScheme(
-    primary = Accent,
-    onPrimary = Color.Black,
-    background = Color(0xFF0B0B0D),
-    surface = Color(0xFF0B0B0D),
-    surfaceVariant = Color(0xFF1A1A1F),
-    surfaceContainer = Color(0xFF141418),
-    onBackground = Color.White,
-    onSurface = Color.White,
-)
-
+/**
+ * Shows the Beatlab web player full screen. The WebView itself belongs to
+ * [WebHost] so playback survives this activity being closed.
+ */
 class MainActivity : ComponentActivity() {
-    private lateinit var player: PlayerConnection
+    private lateinit var container: FrameLayout
+    private var controller: ListenableFuture<MediaController>? = null
+    private var fileCallback: ValueCallback<Array<Uri>>? = null
 
-    private val webSignIn = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {}
+    private val pickFiles = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        fileCallback?.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data))
+        fileCallback = null
+    }
     private val notifPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {}
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
-        player = PlayerConnection(this)
-        if (Build.VERSION.SDK_INT >= 33) notifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        WindowCompat.getInsetsController(window, window.decorView).apply {
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = false
+        }
 
-        setContent {
-            MaterialTheme(colorScheme = BeatlabColors) {
-                val token by Api.token.collectAsState()
-                if (token.isNullOrEmpty()) {
-                    SignInScreen(onWebSignIn = {
-                        webSignIn.launch(android.content.Intent(this, WebSignInActivity::class.java))
-                    })
-                } else {
-                    MainScreen(player, onSignOut = {
-                        player.stop()
-                        WebStorage.getInstance().deleteAllData()
-                    })
+        container = FrameLayout(this).apply { setBackgroundColor(0xFF0B0B0D.toInt()) }
+        // Keep the web player clear of the status bar, navigation bar, cutouts and keyboard.
+        ViewCompat.setOnApplyWindowInsetsListener(container) { v, insets ->
+            val bars = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout() or WindowInsetsCompat.Type.ime()
+            )
+            v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            WindowInsetsCompat.CONSUMED
+        }
+        setContentView(container)
+
+        WebHost.openExternal = { uri ->
+            try {
+                startActivity(Intent(Intent.ACTION_VIEW, uri))
+            } catch (_: ActivityNotFoundException) {}
+        }
+        WebHost.chromeClient = object : WebChromeClient() {
+            override fun onShowFileChooser(
+                view: WebView,
+                callback: ValueCallback<Array<Uri>>,
+                params: FileChooserParams,
+            ): Boolean {
+                fileCallback?.onReceiveValue(null)
+                fileCallback = callback
+                return try {
+                    pickFiles.launch(params.createIntent())
+                    true
+                } catch (_: ActivityNotFoundException) {
+                    fileCallback = null
+                    false
                 }
             }
         }
+        WebHost.attach(container, this)
+
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                // Back navigates inside Beatlab; at the start it leaves the app
+                // in the background so music keeps playing.
+                if (WebHost.canGoBack()) WebHost.goBack() else moveTaskToBack(true)
+            }
+        })
+
+        if (Build.VERSION.SDK_INT >= 33) notifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        // Binding a controller keeps the playback service (and its media
+        // notification) running alongside the UI.
+        controller = MediaController.Builder(this, SessionToken(this, ComponentName(this, PlaybackService::class.java)))
+            .buildAsync()
+    }
+
+    override fun onStop() {
+        controller?.let(MediaController::releaseFuture)
+        controller = null
+        super.onStop()
     }
 
     override fun onDestroy() {
-        player.release()
+        if (WebHost.chromeClient != null) WebHost.chromeClient = null
+        WebHost.openExternal = null
+        WebHost.detach(this)
         super.onDestroy()
-    }
-}
-
-private enum class Tab(val label: String) { HOME("Home"), SEARCH("Search"), LIBRARY("Library") }
-
-@Composable
-private fun MainScreen(player: PlayerConnection, onSignOut: () -> Unit) {
-    var tab by rememberSaveable { mutableStateOf(Tab.HOME) }
-    // A simple back stack of opened playlists/albums/artists.
-    var stack by remember { mutableStateOf(listOf<Collection>()) }
-    var nowPlayingOpen by rememberSaveable { mutableStateOf(false) }
-    val np by player.state.collectAsState()
-    val scope = rememberCoroutineScope()
-
-    BackHandler(enabled = nowPlayingOpen || stack.isNotEmpty()) {
-        if (nowPlayingOpen) nowPlayingOpen = false else stack = stack.dropLast(1)
-    }
-    val open: (Collection) -> Unit = { stack = stack + it }
-
-    if (nowPlayingOpen && np.mediaId.isNotEmpty()) {
-        NowPlayingScreen(np, player, onClose = { nowPlayingOpen = false })
-        return
-    }
-
-    Scaffold(
-        containerColor = MaterialTheme.colorScheme.background,
-        bottomBar = {
-            Column {
-                if (np.mediaId.isNotEmpty()) MiniPlayer(np, player, onOpen = { nowPlayingOpen = true })
-                NavigationBar(containerColor = MaterialTheme.colorScheme.surfaceContainer) {
-                    Tab.entries.forEach { t ->
-                        NavigationBarItem(
-                            selected = tab == t,
-                            onClick = { tab = t; stack = emptyList() },
-                            icon = {
-                                Icon(when (t) {
-                                    Tab.HOME -> Icons.Filled.Home
-                                    Tab.SEARCH -> Icons.Filled.Search
-                                    Tab.LIBRARY -> Icons.Filled.LibraryMusic
-                                }, contentDescription = t.label)
-                            },
-                            label = { Text(t.label) },
-                        )
-                    }
-                }
-            }
-        },
-    ) { padding ->
-        Box(Modifier.fillMaxSize().padding(padding)) {
-            val top = stack.lastOrNull()
-            when {
-                top != null -> CollectionScreen(top, player, onOpen = open, onBack = { stack = stack.dropLast(1) })
-                tab == Tab.HOME -> HomeScreen(player, onOpen = open)
-                tab == Tab.SEARCH -> SearchScreen(player, onOpen = open)
-                tab == Tab.LIBRARY -> LibraryScreen(player, onOpen = open, onSignOut = {
-                    onSignOut()
-                    scope.launch { Api.signOut() }
-                })
-            }
-        }
     }
 }

@@ -51,6 +51,7 @@ fn web_ui_routes<S: Clone + Send + Sync + 'static>() -> Router<S> {
         .route("/web", get(webapp::serve_index))
         .route("/web/styles.css", get(webapp::serve_css))
         .route("/web/app.js", get(webapp::serve_js))
+        .route("/web/limiter-worklet.js", get(webapp::serve_limiter_worklet))
         .route("/web/favicon.svg", get(webapp::serve_favicon))
         .route("/favicon.svg", get(webapp::serve_favicon))
         .route("/manifest.webmanifest", get(webapp::serve_manifest))
