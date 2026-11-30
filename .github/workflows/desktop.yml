@@ -33,9 +33,6 @@ jobs:
             bundles: |
               desktop/src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
     runs-on: ${{ matrix.os }}
-    env:
-      # Discord application ID for Rich Presence (Settings → Variables → DISCORD_CLIENT_ID).
-      BEATLAB_DISCORD_CLIENT_ID: ${{ vars.DISCORD_CLIENT_ID }}
     steps:
       - uses: actions/checkout@v4
 
@@ -95,7 +92,7 @@ jobs:
           gh release create desktop-latest dist/* \
             --target "$GITHUB_SHA" \
             --title "Beatlab desktop (build ${{ github.run_number }})" \
-            --notes "Desktop app for beatlab.dill.moe with Discord Rich Presence, built from \`${GITHUB_SHA::7}\`.
+            --notes "Desktop app for beatlab.dill.moe, built from \`${GITHUB_SHA::7}\`.
 
           - **Windows**: \`*-setup.exe\` (installer) or \`.msi\`
           - **macOS**: \`.dmg\` (Apple Silicon and Intel). It isn't notarized: the first time, right-click the app and choose Open.

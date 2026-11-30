@@ -10,41 +10,10 @@ that uses the system's own web engine, so installers stay small:
 
 ## Features
 
-- **Discord Rich Presence.** Shows "Listening to *song*" on your Discord
-  profile, with the artist, cover art, a progress bar and a
-  **Listen on Beatlab** button. The status clears when you pause and comes
-  back when you resume. You can switch it off from the tray menu.
 - **Single instance.** Opening Beatlab again focuses the existing window.
 - **Remembers the window.** Size and position are restored on the next launch.
-- **Tray icon** with Show, the Discord toggle, and Quit.
+- **Tray icon** with Show and Quit.
 - **Links to other websites** open in your normal browser.
-
-## How it works
-
-`src-tauri/src/lib.rs` opens the server in the main window and injects a small
-script. Every 2 seconds the script reads what the player is doing (Media
-Session metadata plus the `#audio-el` element) and sends it to the Rust
-`presence_update` command.
-
-`src-tauri/capabilities/default.json` allows only `https://beatlab.dill.moe/*`
-to call that command. `src-tauri/src/presence.rs` forwards the state to Discord
-over its local IPC socket from a background thread. It only sends an update
-when the song changes or the playback position jumps. If Discord isn't
-running, it tries again every 15 seconds.
-
-## Discord application ID
-
-Rich Presence needs a Discord application ID. The application's name is what
-Discord shows, as in "Listening to **Beatlab**".
-
-1. Go to https://discord.com/developers/applications, choose **New
-   Application**, and name it `Beatlab`.
-2. Copy its **Application ID**.
-3. In GitHub, add it as the repository **variable** `DISCORD_CLIENT_ID`
-   (Settings → Secrets and variables → Actions → Variables). For local builds,
-   export it as `BEATLAB_DISCORD_CLIENT_ID` instead.
-
-Without an ID the app still works, but Rich Presence is turned off.
 
 ## Building
 
@@ -55,7 +24,7 @@ https://tauri.app/start/prerequisites/. On Debian/Ubuntu that's
 ```bash
 cd desktop
 npm ci
-BEATLAB_DISCORD_CLIENT_ID=<id> npx tauri build
+npx tauri build
 ```
 
 The installers end up in `src-tauri/target/release/bundle/`.
