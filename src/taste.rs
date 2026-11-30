@@ -6168,47 +6168,40 @@ impl TasteEngine {
         let seed_moods: HashSet<Mood> = seed.mood_list().into_iter().collect();
         let seed_genres: HashSet<String> = split_genres(&seed.genre).into_iter().collect();
         let seed_key = crate::models::artist_taste_key(&seed.artist);
-        let require_affinity = !out.is_empty();
         let all = self.store.all_tracks(500, 0).unwrap_or_default();
 
         let mut scored: Vec<(i32, Track)> = all
             .into_iter()
             .filter(|t| !seen_keys.contains(&t.song_key()))
             .filter_map(|t| {
-                let mut aff = 0i32;
                 let same_artist = !seed_key.is_empty()
                     && seed_key != "unknown"
                     && crate::models::artist_taste_key(&t.artist) == seed_key
                     && !crate::models::tracks_conflict_artist(seed, &t);
-                if same_artist {
-                    aff += 45;
-                }
                 let t_genres = split_genres(&t.genre);
                 let genre_overlap = !seed_genres.is_empty()
                     && t_genres.iter().any(|g| seed_genres.contains(g));
+                // Only same-artist or same-genre tracks belong in a seed's radio
+                // neighborhood. Mood-only matches (especially the legacy default
+                // "upbeat,chill") used to drag unrelated library tracks — holiday
+                // compilations, old jazz records — into the radio when live sources
+                // returned little or nothing.
+                if !same_artist && !genre_overlap {
+                    return None;
+                }
+                let mut aff = 0i32;
+                if same_artist {
+                    aff += 45;
+                }
                 if genre_overlap {
                     aff += 60;
                 }
-                let conflicting_explicit_genres = !same_artist
-                    && !seed_genres.is_empty()
-                    && !t_genres.is_empty()
-                    && !genre_overlap;
-                if !conflicting_explicit_genres {
-                    let shared_m = t
-                        .mood_list()
-                        .iter()
-                        .filter(|m| seed_moods.contains(m))
-                        .count() as i32;
-                    let legacy_fallback_collision = !same_artist
-                        && seed.genre.trim().is_empty()
-                        && t.genre.trim().is_empty()
-                        && seed.moods == "upbeat,chill"
-                        && t.moods == "upbeat,chill";
-                    aff += shared_m * if legacy_fallback_collision { 4 } else { 22 };
-                }
-                if require_affinity && aff == 0 {
-                    return None;
-                }
+                let shared_m = t
+                    .mood_list()
+                    .iter()
+                    .filter(|m| seed_moods.contains(m))
+                    .count() as i32;
+                aff += shared_m * 22;
                 Some((aff + t.quality_score() / 50, t))
             })
             .collect();
@@ -8060,13 +8053,11 @@ impl TasteEngine {
                     })
                     .collect(),
             };
-            if !scoped_fallback.is_empty()
-                || scope.topic_key.is_some()
-                || scope.scene.is_some()
-                || !scope.genres.is_empty()
-            {
-                return self.rank_fallback_with_recent(scoped_fallback, &recent_penalties, count);
-            }
+            // A seeded radio must stay in the seed's neighborhood. Never fall through
+            // to the unscoped seedless mix below — that pulls the listener's global
+            // favorites (old holiday/jazz records) into a specific artist's radio when
+            // the seed has little or no related catalog/live material.
+            return self.rank_fallback_with_recent(scoped_fallback, &recent_penalties, count);
         }
         let picks: Vec<Track> = match mode {
             RadioMode::Discover => {
@@ -13401,6 +13392,74 @@ mod tests {
 
         assert!(out.iter().any(|t| t.id == "ytm:related"));
         assert!(!out.iter().any(|t| t.id == "dz:unrelated"));
+    }
+
+    #[test]
+    fn radio_catalog_supplement_excludes_unrelated_noise_when_radio_empty() {
+        let store = Store::open_memory().unwrap();
+        let sources = SourceRegistry::new(
+            crate::sources::deezer::DeezerSource::new(),
+            crate::sources::ytm::YtmSource::new(),
+            crate::sources::archive::ArchiveSource::new(),
+            Arc::new(crate::sources::local::LocalSource::new(store.clone(), vec![])),
+            crate::sources::soulseek::SoulseekSource::new(store.clone(), std::env::temp_dir()),
+        );
+        let taste = TasteEngine::new(store.clone(), sources);
+
+        // Romanized J-pop seed with no genre and the legacy default mood — the exact
+        // shape that used to let unrelated library tracks flood the radio when live
+        // sources returned nothing.
+        let seed = Track {
+            id: "ytm:yoasobi-idol".into(),
+            source: "ytm".into(),
+            title: "Idol".into(),
+            artist: "YOASOBI".into(),
+            moods: "upbeat,chill".into(),
+            ..Default::default()
+        };
+        let related = Track {
+            id: "ytm:yoasobi-night".into(),
+            source: "ytm".into(),
+            title: "Racing into the Night".into(),
+            artist: "YOASOBI".into(),
+            moods: "upbeat,chill".into(),
+            ..Default::default()
+        };
+        // Holiday compilation track sharing the default mood (legacy collision case).
+        let christmas = Track {
+            id: "dz:christmas".into(),
+            source: "deezer".into(),
+            title: "All I Want for Christmas Is You".into(),
+            artist: "Mariah Carey".into(),
+            moods: "upbeat,chill".into(),
+            bitrate: 1411,
+            format: "flac".into(),
+            ..Default::default()
+        };
+        // Unrelated old jazz record, high quality.
+        let judith = Track {
+            id: "dz:judith".into(),
+            source: "deezer".into(),
+            title: "Something from 2005".into(),
+            artist: "Judith Owen".into(),
+            genre: "Jazz".into(),
+            moods: "chill".into(),
+            bitrate: 1411,
+            format: "flac".into(),
+            ..Default::default()
+        };
+        store
+            .upsert_tracks(&[seed.clone(), related.clone(), christmas, judith])
+            .unwrap();
+
+        // Live radio yielded nothing, so the supplement starts from an empty pool.
+        let mut seen: HashSet<String> = HashSet::from([seed.song_key()]);
+        let mut out: Vec<Track> = Vec::new();
+        taste.supplement_radio_from_catalog(&seed, 10, &mut seen, &mut out);
+
+        assert!(out.iter().any(|t| t.id == "ytm:yoasobi-night"));
+        assert!(!out.iter().any(|t| t.id == "dz:christmas"));
+        assert!(!out.iter().any(|t| t.id == "dz:judith"));
     }
 
     #[test]
