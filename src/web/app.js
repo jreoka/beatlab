@@ -9411,6 +9411,8 @@
       const cur = currentTrack();
       if (state.repeat === 'one') {
         state.intentionalPause = false;
+        // Each loop is a fresh listen: let the next pass past 75% count as complete.
+        state.lastScrobbleCompleteId = '';
         audio.currentTime = 0;
         audio.play().catch(() => {});
         return;
