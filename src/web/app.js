@@ -3306,11 +3306,11 @@
     }
 
     if (quickPicks.length > 0) {
-      html += quickPicksSectionHtml(quickPicks, secTitle('quickPicks', 'Quick Picks'));
+      html += quickPicksSectionHtml(quickPicks, 'Quick Picks');
     }
 
     // New releases from artists the user listens to sit right under Quick Picks.
-    const newReleasesTitle = secTitle('newReleases', 'New Releases');
+    const newReleasesTitle = 'New Releases';
     html += `<div id="new-releases-slot">${newReleasesSectionHtml(newReleases, newReleasesTitle)}</div>`;
 
     if (mixedForYou.length > 0) {
