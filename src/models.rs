@@ -625,6 +625,59 @@ pub fn allow_case_insensitive_artist_merge(name: &str) -> bool {
     sl.contains('-') || sl.chars().count() >= 6
 }
 
+/// Key for per-artist taste maps (affinities, related-artist links, neural links).
+/// Distinctive names collapse to their slug so casing variants merge; short ambiguous
+/// names keep their exact casing (`"asu:ASU"` vs `"asu:Asu"`) so listening to one
+/// homonym never boosts the other in Quick Picks, mixes, or radio.
+pub fn artist_taste_key(artist: &str) -> String {
+    let pa = primary_artist(artist);
+    let name = if pa.trim().is_empty() {
+        artist.trim()
+    } else {
+        pa.trim()
+    };
+    let sl = slug(name);
+    if sl == "unknown" || allow_case_insensitive_artist_merge(name) {
+        sl
+    } else {
+        format!("{}:{}", sl, name)
+    }
+}
+
+/// Recovers a searchable artist name from an `artist_taste_key`.
+pub fn artist_taste_key_name(key: &str) -> String {
+    match key.split_once(':') {
+        Some((_, name)) if !name.trim().is_empty() => name.to_string(),
+        _ => key.replace('-', " "),
+    }
+}
+
+/// Picks the Deezer artist search result for `name`. Exact names always win. Case-
+/// insensitive slug matches (and, when `allow_first`, the top result) are only
+/// accepted for distinctive names: for short names like `"ASU"`, a differently-cased
+/// `"Asu"` is a different artist and must not be used for radio or top tracks.
+pub fn pick_deezer_artist_by_name<'a>(
+    candidates: &'a [ArtistSummary],
+    name: &str,
+    allow_first: bool,
+) -> Option<&'a ArtistSummary> {
+    let want = name.trim();
+    if want.is_empty() {
+        return None;
+    }
+    if let Some(exact) = candidates.iter().find(|a| a.name.trim() == want) {
+        return Some(exact);
+    }
+    if !allow_case_insensitive_artist_merge(want) {
+        return None;
+    }
+    let want_slug = slug(want);
+    candidates
+        .iter()
+        .find(|a| slug(&a.name) == want_slug)
+        .or_else(|| if allow_first { candidates.first() } else { None })
+}
+
 /// Returns true for common share bucket folder names that are not artist names.
 pub fn is_generic_folder_name(s: &str) -> bool {
     let clean = strip_release_tags(s).trim().to_lowercase();

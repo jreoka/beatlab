@@ -33,12 +33,23 @@ RUN mkdir -p /data
 
 ENV BEATLAB_ADDR=0.0.0.0:4533 \
     BEATLAB_DATA=/data \
-    BEATLAB_CACHE_GB=5.0 \
     RUST_LOG=info
 
 WORKDIR /data
 VOLUME ["/data"]
 EXPOSE 4533
+
+ENV BEATLAB_ADDR="0.0.0.0:4533"
+ENV BEATLAB_CACHE_GB="5"
+ENV URL="https://beatlab.dill.moe"
+ENV BEATLAB_ORIGIN="https://beatlab.dill.moe"
+ENV ADMIN_USERNAME="cross"
+ENV BEATLAB_S3_BUCKET="beatlab"
+ENV BEATLAB_S3_REGION="auto"
+ENV BEATLAB_S3_MAX_GB="100"
+ENV BEATLAB_LLM_ENDPOINT="https://openrouter.ai/api/v1"
+ENV BEATLAB_LLM_MODEL="baidu/ernie-5.5-flash-preview:free"
+ENV MALLOC_ARENA_MAX="2"
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
     CMD curl -fsS http://127.0.0.1:4533/health >/dev/null || exit 1

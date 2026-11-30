@@ -9018,9 +9018,13 @@
         } else if (cur?.id) {
           params.set('seed', cur.id);
         }
-        if (cur?.id) {
-          params.set('exclude', cur.id);
-        }
+        const playedIds = state.queue
+          .slice(0, state.queueIndex + 1)
+          .slice(-80)
+          .map((t) => t.id)
+          .filter(Boolean);
+        if (cur?.id && !playedIds.includes(cur.id)) playedIds.push(cur.id);
+        if (playedIds.length) params.set('exclude', playedIds.join(','));
         params.set('mode', cleanMode);
         const recentParam = buildRecentRadioParam(cur?.id || '');
         if (recentParam) params.set('recent', recentParam);

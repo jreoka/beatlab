@@ -747,6 +747,28 @@ impl DeezerSource {
         self.fetch_track_list(&url, "").await
     }
 
+    /// Fetch Deezer's curated related-artist graph for `deezer_artist_id`.
+    /// Cached in memory via `get_json`.
+    pub async fn fetch_artist_related(
+        &self,
+        deezer_artist_id: &str,
+        limit: usize,
+    ) -> Vec<ArtistSummary> {
+        let eid = deezer_artist_id.trim();
+        if eid.is_empty() {
+            return vec![];
+        }
+        let url = format!(
+            "https://api.deezer.com/artist/{}/related?limit={}",
+            urlencoding::encode(eid),
+            limit.clamp(5, 30)
+        );
+        self.get_json::<DzDataList<DzArtist>>(&url)
+            .await
+            .map(|d| d.data.into_iter().filter_map(|a| a.into_summary()).collect())
+            .unwrap_or_default()
+    }
+
     pub async fn search_playlists(&self, query: &str, limit: usize) -> Vec<DzPlaylist> {
         let q = query.trim();
         if q.is_empty() {

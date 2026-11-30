@@ -870,7 +870,7 @@ impl ExpandedSeedBatch {
         if t.id != seed_id {
             self.track_links.push((t.id.clone(), track_w));
         }
-        let ak = slug(&primary_artist(&t.artist));
+        let ak = crate::models::artist_taste_key(&t.artist);
         if !ak.is_empty() {
             self.artist_links.push((ak, artist_w));
         }
@@ -903,6 +903,7 @@ pub struct TasteEngine {
     rec_artists_cache:
         std::sync::Arc<std::sync::Mutex<HashMap<i64, (std::time::Instant, Vec<ArtistSummary>)>>>,
     slsk_checked: std::sync::Arc<std::sync::Mutex<HashMap<String, i64>>>,
+    artist_supplement_checked: std::sync::Arc<std::sync::Mutex<HashMap<String, i64>>>,
 }
 
 impl TasteEngine {
@@ -916,6 +917,7 @@ impl TasteEngine {
             rebuilding_auto_users: std::sync::Arc::new(std::sync::Mutex::new(HashSet::new())),
             rec_artists_cache: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
             slsk_checked: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
+            artist_supplement_checked: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 
@@ -961,18 +963,17 @@ impl TasteEngine {
         if !self.sources.soulseek.available_or_connecting() {
             return false;
         }
-        let now = Utc::now().timestamp();
-        let mut guard = self.slsk_checked.lock().unwrap_or_else(|p| p.into_inner());
-        if guard.len() > 2048 {
-            guard.retain(|_, ts| now - *ts < 1800);
-        }
-        if let Some(&ts) = guard.get(cache_key) {
-            if now - ts < 1800 {
-                return false;
-            }
-        }
-        guard.insert(cache_key.to_string(), now);
-        true
+        claim_recheck_slot(&self.slsk_checked, cache_key, 1800)
+    }
+
+    /// True (and records the attempt) unless this artist had a background
+    /// search supplement in the last `ARTIST_SUPPLEMENT_RECHECK_SECS`.
+    fn claim_artist_supplement(&self, artist_id: &str) -> bool {
+        claim_recheck_slot(
+            &self.artist_supplement_checked,
+            artist_id,
+            ARTIST_SUPPLEMENT_RECHECK_SECS,
+        )
     }
 
     pub fn mark_taste_dirty(&self, user_id: i64) {
@@ -1334,7 +1335,11 @@ impl TasteEngine {
         }
         let filtered: Vec<Track> = candidates
             .iter()
-            .filter(|t| !is_strongly_disliked(t, &sctx.prof, &sctx.stats))
+            .filter(|t| {
+                !is_strongly_disliked(t, &sctx.prof, &sctx.stats)
+                    && (is_familiar_track(t, &sctx.prof, &sctx.stats)
+                        || !is_mix_clutter_track(t, ""))
+            })
             .cloned()
             .collect();
         let session_ctx: Vec<Track> = if user_id > 0 {
@@ -1510,18 +1515,12 @@ impl TasteEngine {
             .filter(|t| {
                 let st = sctx.stats.get(&t.id).copied().unwrap_or_default();
                 let key = t.song_key();
-                // Cross-source copies of songs heard outside this candidate window still
-                // count as heard (the profile tracks played/starred songs by song key).
-                let heard = st.play_count > 0
-                    || st.skip_count > 0
-                    || heard_keys.contains(&key)
-                    || sctx.prof.played_song_keys.contains_key(&key);
-                let known_fav = sctx.prof.starred.contains(&t.id)
-                    || sctx.prof.starred_song_keys.contains(&key)
-                    || sctx.prof.manual_playlist_ids.contains(&t.id)
-                    || sctx.prof.manual_playlist_song_keys.contains(&key)
-                    || sctx.prof.ratings.contains_key(&t.id);
-                !heard && !known_fav && !is_strongly_disliked(t, &sctx.prof, &sctx.stats)
+                let heard = st.play_count > 0 || st.skip_count > 0 || heard_keys.contains(&key);
+                let familiar = is_familiar_track(t, &sctx.prof, &sctx.stats);
+                !heard
+                    && !familiar
+                    && !is_strongly_disliked(t, &sctx.prof, &sctx.stats)
+                    && !is_mix_clutter_track(t, "")
             })
             .collect();
         let has_user_taste = !sctx.stats.is_empty() || profile_has_taste(&sctx.prof);
@@ -1776,7 +1775,7 @@ impl TasteEngine {
                     && !crate::store::is_junk_featured_artist_name(&a.name)
             })
             .filter_map(|a| {
-                let ak = slug(&primary_artist(&a.name));
+                let ak = crate::models::artist_taste_key(&a.name);
                 if ak.is_empty() {
                     return None;
                 }
@@ -4682,7 +4681,7 @@ impl TasteEngine {
 
         let mut seed_by_artist: HashMap<String, (f64, Track)> = HashMap::new();
         let mut add_seed = |t: Track, bonus: f64| {
-            let ak = slug(&primary_artist(&t.artist));
+            let ak = crate::models::artist_taste_key(&t.artist);
             if ak.is_empty() || ak == "unknown-artist" {
                 return;
             }
@@ -4767,7 +4766,7 @@ impl TasteEngine {
                 {
                     continue;
                 }
-                unexpanded_followed.push((ak.clone(), ak.replace('-', " ")));
+                unexpanded_followed.push((ak.clone(), crate::models::artist_taste_key_name(&ak)));
                 added_neural += 1;
             }
         }
@@ -4882,15 +4881,7 @@ impl TasteEngine {
         let (ytm_radio, dz_artists) = tokio::join!(ytm_fut, dz_search_fut);
 
         let resolved_dz_artist_id = seed_dz_artist_id.or_else(|| {
-            let exact = dz_artists.iter().find(|a| a.name == pa);
-            let matched_dz = if !is_ytm {
-                exact
-                    .or_else(|| dz_artists.iter().find(|a| slug(&a.name) == pa_slug))
-                    .or_else(|| dz_artists.first())
-            } else {
-                exact.or_else(|| dz_artists.iter().find(|a| slug(&a.name) == pa_slug))
-            };
-            matched_dz
+            crate::models::pick_deezer_artist_by_name(&dz_artists, &pa, !is_ytm)
                 .map(|a| a.deezer_id.clone())
                 .filter(|id| !id.is_empty())
         });
@@ -4918,9 +4909,10 @@ impl TasteEngine {
                         .take(2)
                         .cloned()
                         .collect();
+                    let seed_key = crate::models::artist_taste_key(&pa);
                     for rel in related {
-                        let rs = slug(&rel.name);
-                        if !rs.is_empty() && rs != pa_slug {
+                        let rs = crate::models::artist_taste_key(&rel.name);
+                        if !rs.is_empty() && rs != seed_key {
                             out.artist_links.push((rs, 1.45));
                         }
                         out.artist_metas.push(rel);
@@ -4983,12 +4975,9 @@ impl TasteEngine {
         if clean.is_empty() {
             return out;
         }
-        let target_slug = slug(clean);
+        let target_key = crate::models::artist_taste_key(clean);
         let found = self.sources.deezer.search_artists(clean, 3).await;
-        let matched = found
-            .iter()
-            .find(|a| slug(&a.name) == target_slug)
-            .or_else(|| found.first());
+        let matched = crate::models::pick_deezer_artist_by_name(&found, clean, true);
         if let Some(art) = matched {
             if !art.deezer_id.is_empty() {
                 let (artist_res, radio_res) = tokio::join!(
@@ -5000,8 +4989,8 @@ impl TasteEngine {
                         out.push_track(t, "", 1.5, 1.25);
                     }
                     for rel in related {
-                        let rs = slug(&rel.name);
-                        if !rs.is_empty() && rs != target_slug {
+                        let rs = crate::models::artist_taste_key(&rel.name);
+                        if !rs.is_empty() && rs != target_key {
                             out.artist_links.push((rs, 1.45));
                         }
                         out.artist_metas.push(rel);
@@ -5548,6 +5537,29 @@ impl TasteEngine {
         user_id: i64,
         name_hint: Option<&str>,
     ) -> Option<(ArtistSummary, Vec<Track>, Vec<AlbumSummary>, Vec<ArtistSummary>)> {
+        let page = self.hydrate_artist(artist_id, user_id, name_hint, 0).await?;
+        Some((page.artist, page.tracks, page.albums, page.related))
+    }
+
+    /// Everything the artist page shows, including up to `related_limit`
+    /// related tracks, which are fetched alongside the rest of the hydration.
+    pub async fn get_or_hydrate_artist_page(
+        &self,
+        artist_id: &str,
+        user_id: i64,
+        name_hint: Option<&str>,
+        related_limit: usize,
+    ) -> Option<ArtistPage> {
+        self.hydrate_artist(artist_id, user_id, name_hint, related_limit).await
+    }
+
+    async fn hydrate_artist(
+        &self,
+        artist_id: &str,
+        user_id: i64,
+        name_hint: Option<&str>,
+        related_limit: usize,
+    ) -> Option<ArtistPage> {
         let local_summary = self.store.artist_summary_by_id(artist_id).ok().flatten();
         let stored_for_id = self.store.artist_tracks(artist_id).unwrap_or_default();
         let hint_clean = name_hint
@@ -5723,6 +5735,15 @@ impl TasteEngine {
             }
         }
 
+        // Related tracks only need the related artists, so fetch them while the
+        // album walk and the rest of the hydration run.
+        let related_pool = (related_limit > 0).then(|| {
+            let this = self.clone();
+            let rel = related.clone();
+            let anchor_dz_id = meta.deezer_id.clone();
+            tokio::spawn(async move { this.artist_related_pool(&anchor_dz_id, &rel, related_limit).await })
+        });
+
         let mut combined_local = self.store.artist_tracks(&meta.id).unwrap_or_default();
         if !stored_for_id.is_empty() {
             combined_local.extend(stored_for_id);
@@ -5783,119 +5804,136 @@ impl TasteEngine {
         // would only show a handful of songs until the user happened to search
         // for the rest (which is how they entered the local catalog). Walk the
         // artist's albums and collect their tracks so the full discography is
-        // present on the first visit. Results are persisted below, making
-        // subsequent loads instant.
+        // present on the first visit.
+        //
+        // Albums already walked are read back from SQLite instead of being
+        // fetched again, and the remaining fetches get a time budget: each task
+        // persists its own result, so anything that misses the budget still
+        // lands in the store for the next visit without holding up this one.
         let album_ids = artist_album_ids(&dz_albums, 60);
         if !album_ids.is_empty() {
-            let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
-            let mut tasks = Vec::with_capacity(album_ids.len());
-            for id in album_ids {
-                let dz = self.sources.deezer.clone();
-                let sem = sem.clone();
-                tasks.push(tokio::spawn(async move {
-                    let _permit = sem.acquire().await.ok()?;
-                    let (_album, tracks) = dz.fetch_album(&id).await?;
-                    Some(tracks)
-                }));
+            // Only Deezer's own copies, matching what a fresh fetch would merge.
+            let stored: Vec<Track> = self
+                .store
+                .tracks_by_deezer_album_ids(&album_ids)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|t| t.source == "deezer")
+                .collect();
+            let mut stored_count: HashMap<String, usize> = HashMap::new();
+            for t in &stored {
+                if let Some(id) = t.deezer_album_id() {
+                    *stored_count.entry(id).or_insert(0) += 1;
+                }
             }
-            let mut album_tracks = Vec::new();
-            for task in tasks {
-                if let Ok(Some(tracks)) = task.await {
-                    album_tracks.extend(tracks);
+            let expected: HashMap<&str, usize> = dz_albums
+                .iter()
+                .map(|a| (a.deezer_id.trim(), a.song_count))
+                .collect();
+            let now = Utc::now().timestamp();
+            let to_fetch: Vec<String> = album_ids
+                .into_iter()
+                .filter(|id| {
+                    let have = stored_count.get(id).copied().unwrap_or(0);
+                    if have == 0 {
+                        return true;
+                    }
+                    let want = expected.get(id.as_str()).copied().unwrap_or(0);
+                    if want > 0 && have >= want {
+                        return false;
+                    }
+                    !album_walk_is_fresh(&self.store, id, now)
+                })
+                .collect();
+            let mut album_tracks = stored;
+            if !to_fetch.is_empty() {
+                let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<Track>>();
+                let pending = to_fetch.len();
+                for id in to_fetch {
+                    let dz = self.sources.deezer.clone();
+                    let store = self.store.clone();
+                    let sem = sem.clone();
+                    let tx = tx.clone();
+                    tokio::spawn(async move {
+                        let Ok(_permit) = sem.acquire().await else {
+                            return;
+                        };
+                        let Some((_album, tracks)) = dz.fetch_album(&id).await else {
+                            return;
+                        };
+                        if tracks.is_empty() {
+                            return;
+                        }
+                        let _ = store.upsert_tracks(&tracks);
+                        mark_album_walked(&store, &id);
+                        let _ = tx.send(tracks);
+                    });
+                }
+                drop(tx);
+                let deadline = tokio::time::Instant::now() + ARTIST_ALBUM_WALK_BUDGET;
+                let mut received = 0;
+                while received < pending {
+                    match tokio::time::timeout_at(deadline, rx.recv()).await {
+                        Ok(Some(tracks)) => {
+                            received += 1;
+                            album_tracks.extend(tracks);
+                        }
+                        // All senders finished (some fetches failed), or out of time.
+                        Ok(None) | Err(_) => break,
+                    }
                 }
             }
             if !album_tracks.is_empty() {
-                let _ = self.store.upsert_tracks(&album_tracks);
                 merged_tracks = merge_tracks_dedup(merged_tracks, album_tracks);
             }
         }
 
-        // When Deezer returned few/no tracks (or was offline/rate-limited), supplement from YTM & Deezer track search.
+        // When Deezer returned few/no tracks (or was offline/rate-limited), supplement
+        // from YTM & Deezer track search; also probe Soulseek for lossless copies.
+        // Both can take seconds, so unless the page would be nearly empty without
+        // them they run in the background and persist for the next visit.
         let artist_name_for_search = if !meta.name.trim().is_empty() {
             meta.name.clone()
         } else {
             search_name
         };
-        if merged_tracks.len() < 15 && !artist_name_for_search.trim().is_empty() {
-            use crate::sources::MusicSource;
-            let want_dz = (!meta.deezer_id.is_empty()).then(|| meta.deezer_id.as_str());
-            let want_ytm: Option<String> = meta
-                .id
-                .strip_prefix("ar:ytm:")
-                .or_else(|| artist_id.strip_prefix("ar:ytm:"))
-                .map(str::to_string)
-                .or_else(|| {
-                    let mut ids: HashSet<String> =
-                        merged_tracks.iter().filter_map(Track::ytm_artist_id).collect();
-                    (ids.len() == 1).then(|| ids.drain().next().unwrap())
-                });
-            let existing_song_keys: HashSet<String> =
-                merged_tracks.iter().map(|t| t.song_key()).collect();
-            let songs_query = format!("{} songs", artist_name_for_search);
-            let (ytm_hits, dz_hits, ytm_songs, dz_songs) = tokio::join!(
-                tokio::time::timeout(
-                    std::time::Duration::from_millis(3500),
-                    self.sources.ytm.search(&artist_name_for_search, 50),
-                ),
-                tokio::time::timeout(
-                    std::time::Duration::from_millis(3500),
-                    self.sources.deezer.search_tracks(&artist_name_for_search, 50),
-                ),
-                tokio::time::timeout(
-                    std::time::Duration::from_millis(3500),
-                    self.sources.ytm.search(&songs_query, 50),
-                ),
-                tokio::time::timeout(
-                    std::time::Duration::from_millis(3500),
-                    self.sources.deezer.search_tracks(&songs_query, 50),
-                ),
-            );
-            let mut extra = Vec::new();
-            let meta_pa = primary_artist(&meta.name);
-            let allow_ci_meta = !meta_pa.is_empty()
-                && crate::models::allow_case_insensitive_artist_merge(&meta_pa);
-            for mut t in dz_hits
-                .unwrap_or_default()
-                .into_iter()
-                .chain(ytm_hits.unwrap_or_default())
-                .chain(dz_songs.unwrap_or_default())
-                .chain(ytm_songs.unwrap_or_default())
-            {
-                if !artist_supplement_candidate_matches(
-                    &t,
-                    &artist_name_for_search,
-                    want_dz,
-                    want_ytm.as_deref(),
-                    &existing_song_keys,
-                    merged_tracks.is_empty(),
-                ) {
-                    continue;
-                }
-                if let Some(want) = want_dz {
-                    let verified_same_artist = allow_ci_meta
-                        || want_ytm
-                            .as_deref()
-                            .is_some_and(|wy| t.ytm_artist_id().as_deref() == Some(wy))
-                        || existing_song_keys.contains(&t.song_key());
-                    if verified_same_artist
-                        && t.deezer_artist_id().is_none()
-                        && !meta_pa.is_empty()
-                        && primary_artist(&t.artist) == meta_pa
-                    {
-                        t.set_deezer_artist_id(want);
-                    }
-                }
-                extra.push(t);
-            }
-            if !extra.is_empty() {
-                let _ = self.store.upsert_tracks(&extra);
+        let wants_supplement = merged_tracks.len() < ARTIST_SUPPLEMENT_BELOW_TRACKS
+            && !artist_name_for_search.trim().is_empty();
+        let upgraded_tracks = if merged_tracks.len() < ARTIST_BLOCKING_BELOW_TRACKS {
+            if wants_supplement {
+                let extra = self
+                    .supplement_artist_tracks(&meta, artist_id, &artist_name_for_search, &merged_tracks)
+                    .await;
                 merged_tracks = merge_tracks_dedup(merged_tracks, extra);
             }
-        }
-
-        let upgraded_tracks = self
-            .upgrade_artist_from_soulseek(&meta, merged_tracks)
-            .await;
+            self.upgrade_artist_from_soulseek(&meta, merged_tracks).await
+        } else {
+            let supplement = wants_supplement && self.claim_artist_supplement(&meta.id);
+            let upgrade = !merged_tracks.iter().any(|t| t.is_lossless());
+            if supplement || upgrade {
+                let this = self.clone();
+                let bg_meta = meta.clone();
+                let bg_artist_id = artist_id.to_string();
+                let mut bg_tracks = merged_tracks.clone();
+                tokio::spawn(async move {
+                    if supplement {
+                        let extra = this
+                            .supplement_artist_tracks(
+                                &bg_meta,
+                                &bg_artist_id,
+                                &artist_name_for_search,
+                                &bg_tracks,
+                            )
+                            .await;
+                        bg_tracks = merge_tracks_dedup(bg_tracks, extra);
+                    }
+                    // Persists any lossless matches; the result itself isn't needed.
+                    let _ = this.upgrade_artist_from_soulseek(&bg_meta, bg_tracks).await;
+                });
+            }
+            merged_tracks
+        };
         let final_tracks = merge_tracks_dedup(upgraded_tracks, vec![]);
         let merged_albums = merge_albums_dedup(
             dz_albums,
@@ -5918,10 +5956,113 @@ impl TasteEngine {
         if final_tracks.is_empty() && merged_albums.is_empty() && local_summary.is_none() && !had_hydrated {
             return None;
         }
-        Some((meta, final_tracks, merged_albums, related))
+        let related_tracks = match related_pool {
+            Some(handle) => filter_artist_related_pool(
+                handle.await.unwrap_or_default(),
+                &meta,
+                &final_tracks,
+                related_limit,
+            ),
+            None => vec![],
+        };
+        Some(ArtistPage {
+            artist: meta,
+            tracks: final_tracks,
+            albums: merged_albums,
+            related,
+            related_tracks,
+        })
+    }
+
+    /// Extra tracks for an artist with a thin Deezer catalogue, from YTM and
+    /// Deezer track search. Matches are persisted before being returned.
+    async fn supplement_artist_tracks(
+        &self,
+        meta: &ArtistSummary,
+        artist_id: &str,
+        artist_name: &str,
+        merged_tracks: &[Track],
+    ) -> Vec<Track> {
+        use crate::sources::MusicSource;
+        let want_dz = (!meta.deezer_id.is_empty()).then(|| meta.deezer_id.as_str());
+        let want_ytm: Option<String> = meta
+            .id
+            .strip_prefix("ar:ytm:")
+            .or_else(|| artist_id.strip_prefix("ar:ytm:"))
+            .map(str::to_string)
+            .or_else(|| {
+                let mut ids: HashSet<String> =
+                    merged_tracks.iter().filter_map(Track::ytm_artist_id).collect();
+                (ids.len() == 1).then(|| ids.drain().next().unwrap())
+            });
+        let existing_song_keys: HashSet<String> =
+            merged_tracks.iter().map(|t| t.song_key()).collect();
+        let songs_query = format!("{} songs", artist_name);
+        let (ytm_hits, dz_hits, ytm_songs, dz_songs) = tokio::join!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(3500),
+                self.sources.ytm.search(artist_name, 50),
+            ),
+            tokio::time::timeout(
+                std::time::Duration::from_millis(3500),
+                self.sources.deezer.search_tracks(artist_name, 50),
+            ),
+            tokio::time::timeout(
+                std::time::Duration::from_millis(3500),
+                self.sources.ytm.search(&songs_query, 50),
+            ),
+            tokio::time::timeout(
+                std::time::Duration::from_millis(3500),
+                self.sources.deezer.search_tracks(&songs_query, 50),
+            ),
+        );
+        let mut extra = Vec::new();
+        let meta_pa = primary_artist(&meta.name);
+        let allow_ci_meta = !meta_pa.is_empty()
+            && crate::models::allow_case_insensitive_artist_merge(&meta_pa);
+        for mut t in dz_hits
+            .unwrap_or_default()
+            .into_iter()
+            .chain(ytm_hits.unwrap_or_default())
+            .chain(dz_songs.unwrap_or_default())
+            .chain(ytm_songs.unwrap_or_default())
+        {
+            if !artist_supplement_candidate_matches(
+                &t,
+                &artist_name,
+                want_dz,
+                want_ytm.as_deref(),
+                &existing_song_keys,
+                merged_tracks.is_empty(),
+            ) {
+                continue;
+            }
+            if let Some(want) = want_dz {
+                let verified_same_artist = allow_ci_meta
+                    || want_ytm
+                        .as_deref()
+                        .is_some_and(|wy| t.ytm_artist_id().as_deref() == Some(wy))
+                    || existing_song_keys.contains(&t.song_key());
+                if verified_same_artist
+                    && t.deezer_artist_id().is_none()
+                    && !meta_pa.is_empty()
+                    && primary_artist(&t.artist) == meta_pa
+                {
+                    t.set_deezer_artist_id(want);
+                }
+            }
+            extra.push(t);
+        }
+        if !extra.is_empty() {
+            let _ = self.store.upsert_tracks(&extra);
+        }
+        extra
     }
 
     /// Collects related tracks for an artist page from related artists' catalogs and track radio.
+    /// Only used by tests; production prefetches `artist_related_pool` so it can run
+    /// concurrently with the rest of the artist page build.
+    #[cfg(test)]
     pub async fn artist_related_tracks(
         &self,
         anchor: &ArtistSummary,
@@ -5932,11 +6073,21 @@ impl TasteEngine {
         if limit == 0 {
             return vec![];
         }
-        let anchor_slug = slug(&primary_artist(&anchor.name));
-        let mut pool: Vec<Track> = Vec::new();
+        let pool = self.artist_related_pool(&anchor.deezer_id, related_artists, limit).await;
+        filter_artist_related_pool(pool, anchor, anchor_tracks, limit)
+    }
 
-        for rel in related_artists.iter().take(6) {
-            let local_rel = self.store.artist_tracks(&rel.id).unwrap_or_default();
+    /// Unfiltered candidates for an artist's related tracks: related artists'
+    /// stored tracks, topped up from Deezer, with artist radio as a last resort.
+    async fn artist_related_pool(
+        &self,
+        anchor_deezer_id: &str,
+        related_artists: &[ArtistSummary],
+        limit: usize,
+    ) -> Vec<Track> {
+        let mut pool: Vec<Track> = Vec::new();
+        let rel_ids: Vec<&str> = related_artists.iter().take(6).map(|r| r.id.as_str()).collect();
+        for local_rel in self.store.artist_tracks_many(&rel_ids).unwrap_or_default() {
             pool.extend(local_rel.into_iter().take(4));
         }
 
@@ -5966,10 +6117,10 @@ impl TasteEngine {
             }
         }
 
-        if pool.len() < 4 && !anchor.deezer_id.is_empty() {
+        if pool.len() < 4 && !anchor_deezer_id.is_empty() {
             if let Ok(radio) = tokio::time::timeout(
                 std::time::Duration::from_millis(2500),
-                self.sources.deezer.fetch_artist_radio(&anchor.deezer_id),
+                self.sources.deezer.fetch_artist_radio(anchor_deezer_id),
             )
             .await
             {
@@ -5980,17 +6131,7 @@ impl TasteEngine {
             }
         }
 
-        let filtered: Vec<Track> = pool
-            .into_iter()
-            .filter(|t| {
-                let ts = slug(&primary_artist(&t.artist));
-                !ts.is_empty()
-                    && ts != anchor_slug
-                    && !is_same_or_featured_artist(&t.artist, &anchor.name)
-                    && !anchor_tracks.iter().any(|at| at.song_key() == t.song_key())
-            })
-            .collect();
-        dedup_and_interleave(filtered, limit, 2)
+        pool
     }
 
     pub async fn similar_songs_async(&self, seed: &Track, count: usize) -> Vec<Track> {
@@ -5999,7 +6140,6 @@ impl TasteEngine {
         seen_keys.insert(seed.song_key());
 
         let pa = primary_artist(&seed.artist);
-        let pa_slug = slug(&pa);
         let is_ytm_seed = seed.source == "ytm" || seed.id.starts_with("ytm:");
         let target_fetch = (count * 2).max(24);
 
@@ -6017,15 +6157,7 @@ impl TasteEngine {
                 Some(id) => Some(id),
                 None => {
                     let artists = self.sources.deezer.search_artists(&pa, 5).await;
-                    let exact = artists.iter().find(|a| a.name == pa);
-                    let matched = if !is_ytm_seed {
-                        exact
-                            .or_else(|| artists.iter().find(|a| slug(&a.name) == pa_slug))
-                            .or_else(|| artists.first())
-                    } else {
-                        exact.or_else(|| artists.iter().find(|a| slug(&a.name) == pa_slug))
-                    };
-                    matched
+                    crate::models::pick_deezer_artist_by_name(&artists, &pa, !is_ytm_seed)
                         .map(|a| a.deezer_id.clone())
                         .filter(|id| !id.is_empty())
                 }
@@ -6086,45 +6218,41 @@ impl TasteEngine {
     ) {
         let seed_moods: HashSet<Mood> = seed.mood_list().into_iter().collect();
         let seed_genres: HashSet<String> = split_genres(&seed.genre).into_iter().collect();
-        let pa_slug = slug(&primary_artist(&seed.artist));
-        let require_affinity = !out.is_empty();
+        let seed_key = crate::models::artist_taste_key(&seed.artist);
         let all = self.store.all_tracks(500, 0).unwrap_or_default();
 
         let mut scored: Vec<(i32, Track)> = all
             .into_iter()
             .filter(|t| !seen_keys.contains(&t.song_key()))
             .filter_map(|t| {
-                let mut aff = 0i32;
-                let same_artist = !pa_slug.is_empty() && slug(&primary_artist(&t.artist)) == pa_slug;
-                if same_artist {
-                    aff += 45;
-                }
+                let same_artist = !seed_key.is_empty()
+                    && seed_key != "unknown"
+                    && crate::models::artist_taste_key(&t.artist) == seed_key
+                    && !crate::models::tracks_conflict_artist(seed, &t);
                 let t_genres = split_genres(&t.genre);
                 let genre_overlap = !seed_genres.is_empty()
                     && t_genres.iter().any(|g| seed_genres.contains(g));
+                // Only same-artist or same-genre tracks belong in a seed's radio
+                // neighborhood. Mood-only matches (especially the legacy default
+                // "upbeat,chill") used to drag unrelated library tracks — holiday
+                // compilations, old jazz records — into the radio when live sources
+                // returned little or nothing.
+                if !same_artist && !genre_overlap {
+                    return None;
+                }
+                let mut aff = 0i32;
+                if same_artist {
+                    aff += 45;
+                }
                 if genre_overlap {
                     aff += 60;
                 }
-                let conflicting_explicit_genres = !same_artist
-                    && !seed_genres.is_empty()
-                    && !t_genres.is_empty()
-                    && !genre_overlap;
-                if !conflicting_explicit_genres {
-                    let shared_m = t
-                        .mood_list()
-                        .iter()
-                        .filter(|m| seed_moods.contains(m))
-                        .count() as i32;
-                    let legacy_fallback_collision = !same_artist
-                        && seed.genre.trim().is_empty()
-                        && t.genre.trim().is_empty()
-                        && seed.moods == "upbeat,chill"
-                        && t.moods == "upbeat,chill";
-                    aff += shared_m * if legacy_fallback_collision { 4 } else { 22 };
-                }
-                if require_affinity && aff == 0 {
-                    return None;
-                }
+                let shared_m = t
+                    .mood_list()
+                    .iter()
+                    .filter(|m| seed_moods.contains(m))
+                    .count() as i32;
+                aff += shared_m * 22;
                 Some((aff + t.quality_score() / 50, t))
             })
             .collect();
@@ -6784,34 +6912,29 @@ fn is_title_word_playlist(tracks: &[Track], mood: Mood) -> bool {
     }
 }
 
-/// Unambiguous seasonal phrases: one hit anywhere in a track's title/album/tags
-/// is enough to call it a holiday song.
-fn topic_strong_keywords(topic: &str) -> &'static [&'static str] {
+fn strict_topic_keywords(topic: &str) -> &'static [&'static str] {
     match topic {
         "christmas" => &[
             "christmas",
             "xmas",
-            "yuletide",
+            "holiday",
+            "holidays",
             "santa",
             "noel",
+            "yuletide",
+            "jingle",
             "silent night",
             "white christmas",
             "last christmas",
             "let it snow",
             "winter wonderland",
             "rudolph",
+            "frosty",
             "feliz navidad",
-            "navidad",
             "mistletoe",
             "sleigh",
             "holly jolly",
-            "jingle bell",
-            "jingle bells",
-            "frosty the snowman",
-            "carol of the bells",
-            "happy holidays",
-            "home for the holidays",
-            "holiday season",
+            "carol",
             "all i want for christmas",
             "rockin' around",
             "it's beginning to look",
@@ -6821,31 +6944,230 @@ fn topic_strong_keywords(topic: &str) -> &'static [&'static str] {
             "silver bells",
             "little drummer boy",
             "deck the halls",
+            "joy to the world",
             "blue christmas",
             "christmastime",
             "hanukkah",
             "kwanzaa",
+            // Traditional carols whose titles carry no "christmas"/"holiday" marker.
+            // Without these, a sparse-tagged carol seed (e.g. Sinatra's "It Came Upon
+            // a Midnight Clear") fails topic detection and the artist's non-holiday
+            // standards leak into the radio.
+            "it came upon",
+            "midnight clear",
+            "o little town",
+            "little town of bethlehem",
+            "hark the herald",
+            "herald angels",
+            "god rest ye",
+            "god rest you",
+            "all ye faithful",
+            "adeste fideles",
+            "we three kings",
+            "away in a manger",
+            "good king wenceslas",
+            "what child is this",
+            "angels we have heard",
+            "holly and the ivy",
+            "i saw three ships",
+            "bleak midwinter",
+            "once in royal",
+            "while shepherds",
+            "ding dong merrily",
+            "go tell it on the mountain",
+            "mary's boy child",
+            "do you hear what i hear",
+            "i heard the bells",
+            "o christmas tree",
+            "o tannenbaum",
+            "the most wonderful time",
+            "mele kalikimaka",
+            "silver and gold",
+            "the friendly beasts",
+            "o come o come emmanuel",
+            "the first noel",
+            "patapan",
+            "in dulci jubilo",
+            "good christian men rejoice",
+            "still still still",
+            "lo how a rose",
+            "a spotless rose",
+            "the infant king",
+            "the wexford carol",
+            "the sussex carol",
+            "the moon shines bright",
+            "a virgin most pure",
+            "the truth from above",
+            "the golden carol",
+            "the cherry tree carol",
+            "the holly bears a berry",
+            "the sans day carol",
+            "the seven joys of mary",
+            "the angel gabriel",
+            "gabriel's message",
+            "as with gladness",
+            "angels from the realms",
+            "children go where i send thee",
+            "rise up shepherd",
+            "a great and mighty wonder",
+            "unto us a child",
+            "i wonder as i wander",
+            "the snow lay round about",
+            "baby it's cold outside",
+            "baby, it's cold outside",
+            "chestnuts roasting",
+            "marshmallow world",
+            "have yourself a merry",
+            "merry little",
+            "merry gentlemen",
+            "we wish you a merry",
+            "st. nick",
+            "saint nick",
+            "kris kringle",
+            "north pole",
+            "reindeer",
+            "snowman",
+            "nutcracker",
+            "tannenbaum",
+            "bethlehem",
+            "manger",
+            "nativity",
+            "eggnog",
+            "fa la la",
+            "twelve days of",
+            "12 days of",
+            "joyeux noel",
+            "buon natale",
+            "weihnacht",
+            "navidad",
+            "nochebuena",
+            "noche de paz",
+            "underneath the tree",
+            "walking in the air",
+            "fairytale of new york",
+            "hang your lights",
+            "santa claus",
+            "grandma got run over",
+            "jingle bell",
+            "jingle bells",
+            "frosty the snowman",
+            "carol of the bells",
+            "happy holiday",
+            "happy holidays",
+            "home for the holidays",
+            "holiday season",
         ],
         "halloween" => &[
             "halloween",
+            "spooky",
             "monster mash",
             "ghostbusters",
+            "witch",
+            "zombie",
             "nightmare before",
         ],
         _ => &[],
     }
 }
 
-/// Words that are seasonal only in context: "Holiday" (Madonna), "Zombie" (The
-/// Cranberries), "Spooky" (Dusty Springfield), "Joy to the World" (Three Dog Night)
-/// or "Oh! Carol" are everyday songs. In a track's title/album they only count
-/// with corroboration (a genre/mood tag, or two different seasonal words).
+/// Secondary festive/seasonal title cues that confirm a track on a holiday album
+/// is actually a holiday song (e.g. "Hang Your Lights" on *The Pianoman at
+/// Christmas*), while keeping non-holiday bonus/compilation tracks like
+/// "Over the Rainbow" or "Somethin Stupid" out of Christmas radio.
+fn strict_topic_secondary_title_keywords(topic: &str) -> &'static [&'static str] {
+    match topic {
+        "christmas" => &[
+            "snow",
+            "winter",
+            "merry",
+            "lights",
+            "bells",
+            "bell",
+            "chimney",
+            "fireplace",
+            "hearth",
+            "festive",
+            "eve",
+            "angel",
+            "angels",
+            "shepherd",
+            "gloria",
+            "alleluia",
+            "hallelujah",
+            "emmanuel",
+            "presents",
+            "wrapping",
+            "wreath",
+            "holly",
+            "ivy",
+            "tinsel",
+            "gingerbread",
+            "candy cane",
+            "cocoa",
+            "roasting",
+            "frost",
+            "peace on earth",
+            "new year",
+            "auld lang syne",
+            "caroling",
+            "wassail",
+            "yule",
+            "solstice",
+            "star of wonder",
+            "silent",
+            "holy",
+            "wise men",
+            "three kings",
+            "tree",
+        ],
+        "halloween" => &[
+            "ghost",
+            "ghosts",
+            "vampire",
+            "dracula",
+            "frankenstein",
+            "werewolf",
+            "skeleton",
+            "skull",
+            "haunted",
+            "haunt",
+            "creep",
+            "creepy",
+            "scary",
+            "monster",
+            "goblin",
+            "ghoul",
+            "pumpkin",
+            "trick or treat",
+            "boo",
+            "thriller",
+            "nightmare",
+            "graveyard",
+            "cemetery",
+            "midnight",
+            "fright",
+            "broomstick",
+            "cauldron",
+            "spell",
+        ],
+        _ => &[],
+    }
+}
+
+/// Words from `strict_topic_keywords` that are seasonal only in context: "Holiday"
+/// (Madonna), "Zombie" (The Cranberries), "Spooky" (Dusty Springfield), "Joy to the
+/// World" (Three Dog Night) or "Oh! Carol" are everyday songs. On a track they only
+/// count with corroboration (a genre/mood tag, or two different seasonal words).
 fn topic_weak_keywords(topic: &str) -> &'static [&'static str] {
     match topic {
         "christmas" => &["holiday", "holidays", "carol", "jingle", "frosty", "joy to the world"],
         "halloween" => &["spooky", "witch", "zombie"],
         _ => &[],
     }
+}
+
+fn is_weak_topic_keyword(topic: &str, kw: &str) -> bool {
+    topic_weak_keywords(topic).contains(&kw)
 }
 
 /// Everyday names that contain a seasonal word; blanked out before matching.
@@ -6881,12 +7203,12 @@ fn neutralize_topic_text(low: &str) -> String {
 
 /// Detects a seasonal topic in free text the listener chose (a search, a playlist
 /// name, an LLM mix prompt). Intent text is deliberate, so ambiguous words count too.
+/// Use `track_seed_topic` for a track.
 fn strict_topic_for_text(text: &str) -> Option<&'static str> {
     let low = neutralize_topic_text(&text.to_lowercase());
     for topic in ["christmas", "halloween"] {
-        if topic_strong_keywords(topic)
+        if strict_topic_keywords(topic)
             .iter()
-            .chain(topic_weak_keywords(topic))
             .any(|kw| contains_term(&low, kw))
         {
             return Some(topic);
@@ -6895,46 +7217,441 @@ fn strict_topic_for_text(text: &str) -> Option<&'static str> {
     None
 }
 
+/// High-recall topic check across title, album, genre, and moods. Used to
+/// exclude holiday tracks from non-holiday mixes and radios.
 fn track_matches_topic(t: &Track, topic: &str) -> bool {
     let tags = neutralize_topic_text(&format!("{} {}", t.genre, t.moods).to_lowercase());
     let text = neutralize_topic_text(&format!("{} {}", t.title, t.album).to_lowercase());
-    let strong = topic_strong_keywords(topic);
-    let weak = topic_weak_keywords(topic);
-    if strong
+    let all = strict_topic_keywords(topic);
+    if all.iter().any(|kw| contains_term(&tags, kw)) {
+        return true;
+    }
+    if all
         .iter()
-        .chain(weak)
-        .any(|kw| contains_term(&tags, kw))
+        .any(|kw| !is_weak_topic_keyword(topic, kw) && contains_term(&text, kw))
     {
         return true;
     }
-    if strong.iter().any(|kw| contains_term(&text, kw)) {
+    topic_weak_keywords(topic)
+        .iter()
+        .filter(|kw| contains_term(&text, kw))
+        .count()
+        >= 2
+}
+
+/// The seasonal topic of a radio seed, judged as a track (not as intent text), so
+/// radio from "Zombie" or "Holiday" doesn't turn into a Halloween/Christmas station.
+fn track_seed_topic(t: &Track) -> Option<&'static str> {
+    ["christmas", "halloween"]
+        .into_iter()
+        .find(|topic| track_matches_topic(t, topic))
+}
+
+/// High-precision topic check for *admitting* tracks into a strict topic radio
+/// (e.g. Christmas or Halloween). Compilation albums and deluxe reissues often
+/// bundle non-holiday standards ("Over the Rainbow", "Somethin Stupid") under a
+/// "Christmas" album title or "Holiday" genre; require the track's own title to
+/// carry either a primary topic keyword or (when backed by holiday album/genre
+/// metadata) a secondary festive/seasonal cue.
+fn track_is_strict_topic_track(t: &Track, topic: &str) -> bool {
+    let title_low = neutralize_topic_text(&t.title.to_lowercase());
+    let is_ambiguous_title_word = |kw: &str| is_weak_topic_keyword(topic, kw);
+    if strict_topic_keywords(topic)
+        .iter()
+        .any(|kw| !is_ambiguous_title_word(kw) && contains_term(&title_low, kw))
+    {
         return true;
     }
-    weak.iter().filter(|kw| contains_term(&text, kw)).count() >= 2
+    if topic == "christmas"
+        && ["happy holiday", "happy holidays", "holiday season"]
+            .iter()
+            .any(|kw| contains_term(&title_low, kw))
+    {
+        return true;
+    }
+    if track_matches_topic(t, topic) {
+        return strict_topic_secondary_title_keywords(topic)
+            .iter()
+            .any(|kw| contains_term(&title_low, kw));
+    }
+    false
 }
 
 #[derive(Debug, Clone, Default)]
 struct RadioScope {
     topic_key: Option<&'static str>,
+    scene: Option<&'static SceneFamily>,
     genres: Vec<String>,
     artists: HashSet<String>,
     related_artists: HashSet<String>,
+    /// Inclusive `(min_year, max_year)` band inferred when the seed + verified
+    /// neighborhood cluster tightly in one era. Prevents 40-year-old catalog
+    /// outliers (e.g. 1984 Van Halen) from slipping into a 2020s radio.
+    era_bounds: Option<(i32, i32)>,
+}
+
+fn infer_era_bounds(seed_year: i32, tracks: &[Track]) -> Option<(i32, i32)> {
+    let mut years: Vec<i32> = Vec::with_capacity(tracks.len() + 2);
+    if (1920..=2035).contains(&seed_year) {
+        years.push(seed_year);
+        years.push(seed_year);
+    }
+    for t in tracks {
+        if (1920..=2035).contains(&t.year) {
+            years.push(t.year);
+        }
+    }
+    if years.len() < 5 {
+        return None;
+    }
+    years.sort_unstable();
+    let n = years.len();
+    let p15 = years[n * 15 / 100];
+    let p85 = years[(n * 85 / 100).min(n - 1)];
+    if p85 - p15 > 16 {
+        return None;
+    }
+    Some((p15 - 22, p85 + 22))
+}
+
+/// Curated related-artist names from Deezer often keep native Japanese/Korean/etc.
+/// scripts (e.g. `あいみょん`, `優里`, `米津玄師`) even when a romanized YTM seed
+/// and its YTM radio neighborhood are entirely Latin-script.
+fn infer_scene_from_related_artists(artists: &[ArtistSummary]) -> Option<&'static SceneFamily> {
+    if artists.is_empty() {
+        return None;
+    }
+    let min_hits = if artists.len() <= 6 { 2 } else { 3 };
+    let count = |sf: ScriptFamily| {
+        artists
+            .iter()
+            .filter(|a| non_latin_scripts_in_str(&a.name).contains(&sf))
+            .count()
+    };
+    let kana = count(ScriptFamily::Japanese);
+    let hangul = count(ScriptFamily::Korean);
+    let cjk = artists
+        .iter()
+        .filter(|a| {
+            let s = non_latin_scripts_in_str(&a.name);
+            s.contains(&ScriptFamily::Japanese) || s.contains(&ScriptFamily::Cjk)
+        })
+        .count();
+    if hangul >= min_hits && hangul >= kana {
+        return scene_family_for_script(ScriptFamily::Korean);
+    }
+    // Hiragana/Katakana is uniquely Japanese; even 2 kana related artists in a
+    // curated Deezer /related list is decisive proof of the Japanese scene.
+    if kana >= 2 || (cjk >= min_hits && kana > 0) {
+        return scene_family_for_script(ScriptFamily::Japanese);
+    }
+    if cjk >= min_hits {
+        return scene_family_for_script(ScriptFamily::Cjk);
+    }
+    for sf in [
+        ScriptFamily::Indic,
+        ScriptFamily::Arabic,
+        ScriptFamily::Cyrillic,
+        ScriptFamily::Greek,
+        ScriptFamily::Thai,
+    ] {
+        if count(sf) >= min_hits {
+            return scene_family_for_script(sf);
+        }
+    }
+    None
+}
+
+fn detect_playlist_scene(hint_text: &str, pl_tracks: &[Track]) -> Option<&'static SceneFamily> {
+    if let Some(fam) = requested_scene_families(&hint_text.to_lowercase())
+        .into_iter()
+        .find(|f| f.script.is_some())
+    {
+        return Some(fam);
+    }
+    if pl_tracks.is_empty() {
+        return None;
+    }
+    let genre_text = pl_tracks
+        .iter()
+        .map(|t| t.genre.to_lowercase())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut scene_genre_hits: HashMap<&'static str, usize> = HashMap::new();
+    for t in pl_tracks {
+        for fam in requested_scene_families(&t.genre.to_lowercase()) {
+            if fam.script.is_some() {
+                *scene_genre_hits.entry(fam.key).or_insert(0) += 1;
+            }
+        }
+    }
+    if let Some((key, hits)) = scene_genre_hits.into_iter().max_by_key(|(_, c)| *c) {
+        if hits >= 2 && hits * 2 >= pl_tracks.len() {
+            if let Some(fam) = SCENE_FAMILIES.iter().find(|f| f.key == key) {
+                return Some(fam);
+            }
+        }
+    }
+    let _ = genre_text;
+    let n = pl_tracks.len();
+    let count = |sf: ScriptFamily| {
+        pl_tracks
+            .iter()
+            .filter(|t| track_script_families(t).contains(&sf))
+            .count()
+    };
+    let kana = count(ScriptFamily::Japanese);
+    let hangul = count(ScriptFamily::Korean);
+    let cjk = pl_tracks
+        .iter()
+        .filter(|t| {
+            let s = track_script_families(t);
+            s.contains(&ScriptFamily::Japanese) || s.contains(&ScriptFamily::Cjk)
+        })
+        .count();
+    if hangul >= 3 && hangul * 2 >= n && hangul >= kana {
+        return scene_family_for_script(ScriptFamily::Korean);
+    }
+    if cjk >= 3 && cjk * 2 >= n {
+        if kana > 0 {
+            return scene_family_for_script(ScriptFamily::Japanese);
+        }
+        return scene_family_for_script(ScriptFamily::Cjk);
+    }
+    for sf in [
+        ScriptFamily::Indic,
+        ScriptFamily::Arabic,
+        ScriptFamily::Cyrillic,
+        ScriptFamily::Greek,
+        ScriptFamily::Thai,
+    ] {
+        let hits = count(sf);
+        if hits >= 3 && hits * 2 >= n {
+            return scene_family_for_script(sf);
+        }
+    }
+    None
+}
+
+fn scene_family_for_script(sf: ScriptFamily) -> Option<&'static SceneFamily> {
+    SCENE_FAMILIES.iter().find(|f| f.script == Some(sf))
+}
+
+fn track_script_families(t: &Track) -> HashSet<ScriptFamily> {
+    let mut s = non_latin_scripts_in_str(&t.title);
+    s.extend(non_latin_scripts_in_str(&t.artist));
+    s
+}
+
+/// Locks a track radio to the seed's language scene (e.g. Japanese) so unrelated
+/// Western pop can't leak in via live-radio hops or catalog supplements.
+fn detect_seed_scene(seed: &Track, sims: &[Track]) -> Option<&'static SceneFamily> {
+    if let Some(fam) = requested_scene_families(&seed.genre.to_lowercase())
+        .into_iter()
+        .find(|f| f.script.is_some())
+    {
+        return Some(fam);
+    }
+    let mut seed_scripts = track_script_families(seed);
+    seed_scripts.extend(non_latin_scripts_in_str(&seed.album));
+    for sf in [
+        ScriptFamily::Japanese,
+        ScriptFamily::Korean,
+        ScriptFamily::Indic,
+        ScriptFamily::Arabic,
+        ScriptFamily::Cyrillic,
+        ScriptFamily::Greek,
+        ScriptFamily::Thai,
+    ] {
+        if seed_scripts.contains(&sf) {
+            return scene_family_for_script(sf);
+        }
+    }
+    // Romanized or kanji-only seed: infer the scene from the radio neighborhood.
+    let n = sims.len();
+    let count = |sf: ScriptFamily| {
+        sims.iter()
+            .filter(|t| track_script_families(t).contains(&sf))
+            .count()
+    };
+    let kana = count(ScriptFamily::Japanese);
+    let hangul = count(ScriptFamily::Korean);
+    let cjk = sims
+        .iter()
+        .filter(|t| {
+            let s = track_script_families(t);
+            s.contains(&ScriptFamily::Japanese) || s.contains(&ScriptFamily::Cjk)
+        })
+        .count();
+    if hangul >= 3 && hangul * 2 >= n && hangul >= kana {
+        return scene_family_for_script(ScriptFamily::Korean);
+    }
+    if cjk >= 3 && cjk * 2 >= n {
+        if kana > 0 || seed_scripts.contains(&ScriptFamily::Cjk) {
+            return scene_family_for_script(ScriptFamily::Japanese);
+        }
+        return scene_family_for_script(ScriptFamily::Cjk);
+    }
+    for sf in [
+        ScriptFamily::Indic,
+        ScriptFamily::Arabic,
+        ScriptFamily::Cyrillic,
+        ScriptFamily::Greek,
+        ScriptFamily::Thai,
+    ] {
+        let hits = count(sf);
+        if hits >= 3 && hits * 2 >= n {
+            return scene_family_for_script(sf);
+        }
+    }
+    // Kanji-only seed with no neighborhood evidence: stay in the CJK realm.
+    if seed_scripts.contains(&ScriptFamily::Cjk) {
+        return scene_family_for_script(ScriptFamily::Japanese);
+    }
+    None
+}
+
+/// A romanized seed whose live neighborhood is also romanized (common for YTM
+/// rips) slips past `detect_seed_scene`, leaving the scope unscoped so off-scene
+/// live-radio drift (e.g. American rap into a J-pop seed) leaks in. The artist's
+/// own catalog discography is authoritative scene evidence: recover the language
+/// scene from its track scripts and genre cues.
+fn infer_artist_catalog_scene(tracks: &[Track]) -> Option<&'static SceneFamily> {
+    if tracks.is_empty() {
+        return None;
+    }
+    let genre_text = tracks
+        .iter()
+        .map(|t| t.genre.to_lowercase())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if let Some(fam) = requested_scene_families(&genre_text)
+        .into_iter()
+        .find(|f| f.script.is_some())
+    {
+        return Some(fam);
+    }
+    let n = tracks.len();
+    let count = |sf: ScriptFamily| {
+        tracks
+            .iter()
+            .filter(|t| track_script_families(t).contains(&sf))
+            .count()
+    };
+    let kana = count(ScriptFamily::Japanese);
+    let hangul = count(ScriptFamily::Korean);
+    let cjk = tracks
+        .iter()
+        .filter(|t| {
+            let s = track_script_families(t);
+            s.contains(&ScriptFamily::Japanese) || s.contains(&ScriptFamily::Cjk)
+        })
+        .count();
+    if hangul >= 2 && hangul * 2 >= n && hangul >= kana {
+        return scene_family_for_script(ScriptFamily::Korean);
+    }
+    // Lock the Japanese realm for a CJK-majority discography: it admits both kana
+    // and kanji tracks while still blocking off-scene Western drift.
+    if cjk >= 2 && cjk * 2 >= n {
+        return scene_family_for_script(ScriptFamily::Japanese);
+    }
+    for sf in [
+        ScriptFamily::Indic,
+        ScriptFamily::Arabic,
+        ScriptFamily::Cyrillic,
+        ScriptFamily::Greek,
+        ScriptFamily::Thai,
+    ] {
+        let hits = count(sf);
+        if hits >= 2 && hits * 2 >= n {
+            return scene_family_for_script(sf);
+        }
+    }
+    None
+}
+
+fn track_in_scene_realm(t: &Track, fam: &SceneFamily) -> bool {
+    // Script-based scenes (japanese, korean, chinese, ...) need strong proof: the
+    // track carries the scene's script, or is tagged with an explicit scene genre
+    // (j-pop/j-rock/city pop/k-pop/...). Loose textual cues like "anime" are
+    // deliberately not enough — a Western anisong cover (e.g. Jonathan Young's
+    // "99") still reads as an odd one out next to a ZUTOMAYO seed even though its
+    // metadata says anime.
+    if track_in_scene_script(t, fam) || track_has_scene_genre_tag(t, fam) {
+        return true;
+    }
+    // Script-less scenes (brazilian, french, latin, ...) can only be recognized by
+    // their genre cues, which are reliable there.
+    if fam.script.is_none() {
+        return track_matches_scene_family(t, "", fam);
+    }
+    false
+}
+
+/// The track's own title/artist/album actually write the scene's language.
+fn track_in_scene_script(t: &Track, fam: &SceneFamily) -> bool {
+    let Some(sf) = fam.script else {
+        return false;
+    };
+    let scripts = track_script_families(t);
+    // Kanji-only Japanese titles/artists (e.g. 米津玄師) register as Cjk, not kana.
+    if fam.key == "japanese" && scripts.contains(&ScriptFamily::Cjk) {
+        return true;
+    }
+    scripts.contains(&sf)
+}
+
+/// The track is explicitly tagged with one of the scene's genre labels.
+fn track_has_scene_genre_tag(t: &Track, fam: &SceneFamily) -> bool {
+    let g = t.genre.to_lowercase();
+    if g.trim().is_empty() {
+        return false;
+    }
+    scene_genre_tag_family_matches(&g, fam)
+}
+
+fn scene_genre_tag_family_matches(genre_low: &str, fam: &SceneFamily) -> bool {
+    split_genres(genre_low).into_iter().any(|g| match genre_family(&g) {
+        Some(9) => fam.key == "korean",
+        Some(10) | Some(11) => fam.key == "japanese",
+        Some(12) => fam.key == "chinese",
+        _ => false,
+    })
+}
+
+/// True when the track's genre gives something concrete to check against a scope.
+/// A bare "Anime" (or any other tag that maps to no known genre family) counts as
+/// no evidence at all.
+fn track_has_genre_evidence(t: &Track) -> bool {
+    split_genres(&t.genre)
+        .into_iter()
+        .any(|g| genre_family(&g).is_some())
 }
 
 impl RadioScope {
+    #[cfg(test)]
     fn from_seed(seed: &Track, sims: &[Track]) -> Self {
+        Self::from_seed_with_catalog(seed, sims, &[])
+    }
+
+    #[cfg(test)]
+    fn from_seed_with_catalog(seed: &Track, sims: &[Track], artist_catalog: &[Track]) -> Self {
+        Self::from_seed_with_graph(seed, sims, artist_catalog, &[])
+    }
+
+    fn from_seed_with_graph(
+        seed: &Track,
+        sims: &[Track],
+        artist_catalog: &[Track],
+        related_artists: &[ArtistSummary],
+    ) -> Self {
         let mut scope = Self::default();
         let pa = slug(&primary_artist(&seed.artist));
         if !pa.is_empty() {
             scope.artists.insert(pa);
         }
 
-        // Judge the seed as a track (not as intent text), so radio from "Zombie" or
-        // "Holiday" doesn't turn into a Halloween/Christmas station.
-        scope.topic_key = ["christmas", "halloween"]
-            .into_iter()
-            .find(|topic| track_matches_topic(seed, topic))
-            .or_else(|| {
+        scope.topic_key = track_seed_topic(seed).or_else(|| {
                 ["christmas", "halloween"].into_iter().find(|topic| {
                     let hits = sims.iter().filter(|t| track_matches_topic(t, topic)).count();
                     hits >= 3 && hits * 2 >= sims.len().max(1)
@@ -6943,10 +7660,19 @@ impl RadioScope {
 
         let mut genres = split_genres(&seed.genre);
         if genres.is_empty() {
+            // The seed artist's own catalog is authoritative; a drifted live-radio
+            // neighborhood must not be allowed to define the scope for it.
             let mut counts: HashMap<String, usize> = HashMap::new();
-            for t in sims {
+            for t in artist_catalog {
                 for g in split_genres(&t.genre) {
                     *counts.entry(g).or_insert(0) += 1;
+                }
+            }
+            if counts.is_empty() {
+                for t in sims {
+                    for g in split_genres(&t.genre) {
+                        *counts.entry(g).or_insert(0) += 1;
+                    }
                 }
             }
             let mut ranked: Vec<(String, usize)> = counts.into_iter().collect();
@@ -6959,14 +7685,31 @@ impl RadioScope {
                 .collect();
         }
         scope.genres = genres;
+        scope.scene = detect_seed_scene(seed, sims)
+            .or_else(|| infer_artist_catalog_scene(artist_catalog))
+            .or_else(|| infer_scene_from_related_artists(related_artists));
+        scope.era_bounds = infer_era_bounds(seed.year, sims);
+
+        // Curated related artists from Deezer's artist graph are directly verified
+        // neighbors, even when their track titles are romanized or untagged.
+        for a in related_artists {
+            let ak = slug(&primary_artist(&a.name));
+            if !ak.is_empty() {
+                scope.related_artists.insert(ak);
+            }
+        }
 
         // Track on-scope related artists from the seed's radio neighborhood so
         // untagged tracks (e.g. YTM) from those same artists can still qualify.
-        for t in sims {
-            if !scope.is_off_topic_or_clashing(t) {
-                let ak = slug(&primary_artist(&t.artist));
-                if !ak.is_empty() {
-                    scope.related_artists.insert(ak);
+        // When Deezer's curated related-artist graph is already present, don't
+        // widen `related_artists` with unverified single-source tracks.
+        if related_artists.is_empty() {
+            for t in sims {
+                if !scope.is_off_topic_or_clashing(t) {
+                    let ak = slug(&primary_artist(&t.artist));
+                    if !ak.is_empty() {
+                        scope.related_artists.insert(ak);
+                    }
                 }
             }
         }
@@ -7023,6 +7766,8 @@ impl RadioScope {
             }
         }
         scope.genres = genres;
+        scope.scene = detect_playlist_scene(&hint_text, pl_tracks);
+        scope.era_bounds = infer_era_bounds(0, pl_tracks);
         scope
     }
 
@@ -7035,27 +7780,426 @@ impl RadioScope {
         }
     }
 
+    fn in_neighborhood(&self, t: &Track) -> bool {
+        let pa = slug(&primary_artist(&t.artist));
+        !pa.is_empty() && (self.artists.contains(&pa) || self.related_artists.contains(&pa))
+    }
+
+    fn out_of_era(&self, t: &Track) -> bool {
+        let Some((min_y, max_y)) = self.era_bounds else {
+            return false;
+        };
+        if !(1920..=2035).contains(&t.year) {
+            return false;
+        }
+        // Never reject the seed artist's own discography for spanning eras.
+        let pa = slug(&primary_artist(&t.artist));
+        if !pa.is_empty() && self.artists.contains(&pa) {
+            return false;
+        }
+        t.year < min_y || t.year > max_y
+    }
+
+    fn out_of_scene(&self, t: &Track) -> bool {
+        let Some(fam) = self.scene else {
+            return false;
+        };
+        if track_in_scene_realm(t, fam) {
+            return false;
+        }
+        // Romanized/untagged tracks from artists already established in the
+        // seed's on-scene neighborhood still qualify.
+        !self.in_neighborhood(t)
+    }
+
+    // Holiday music is a strict topic: unless the radio locked onto it, keep
+    // Christmas/Halloween tracks out so a listener's seasonal favorites don't
+    // bleed into an unrelated artist/genre radio via the catalog supplement.
+    fn off_topic_holiday(&self, t: &Track) -> bool {
+        self.topic_key.is_none()
+            && ["christmas", "halloween"]
+                .iter()
+                .any(|topic| track_matches_topic(t, topic))
+    }
+
+    /// `has_genre_clash` treats a track with no usable genre tag as neutral, so an
+    /// untagged (or bare-"Anime"-tagged) track from an unrelated artist can drift
+    /// into a genre-locked radio as the occasional "odd one out" (live radio is
+    /// full of sparse YTM results). Only trust such a track when the seed's own
+    /// neighborhood or the scene's script independently proves its affinity.
+    fn genre_unproven(&self, t: &Track) -> bool {
+        if track_has_genre_evidence(t) {
+            return false;
+        }
+        if self.in_neighborhood(t) {
+            return false;
+        }
+        self.scene.map_or(true, |fam| !track_in_scene_script(t, fam))
+    }
+
     fn is_off_topic_or_clashing(&self, t: &Track) -> bool {
         if let Some(topic) = self.topic_key {
-            return !track_matches_topic(t, topic);
+            return !track_is_strict_topic_track(t, topic);
         }
-        !self.genres.is_empty() && has_genre_clash(t, "", &self.genres)
+        if self.off_topic_holiday(t) || self.out_of_scene(t) || self.out_of_era(t) {
+            return true;
+        }
+        if self.genres.is_empty() && self.scene.is_none() {
+            // Nothing locked: there is no scope to clash with.
+            return false;
+        }
+        if !self.genres.is_empty() && has_genre_clash(t, "", &self.genres) {
+            return true;
+        }
+        self.genre_unproven(t)
     }
 
     fn matches_external_candidate(&self, t: &Track) -> bool {
         if let Some(topic) = self.topic_key {
-            return track_matches_topic(t, topic);
+            return track_is_strict_topic_track(t, topic);
         }
-        let pa = slug(&primary_artist(&t.artist));
-        let in_neighborhood = !pa.is_empty()
-            && (self.artists.contains(&pa) || self.related_artists.contains(&pa));
-        if !self.genres.is_empty() {
-            if has_genre_clash(t, "", &self.genres) {
-                return false;
+        if self.off_topic_holiday(t) || self.out_of_scene(t) || self.out_of_era(t) {
+            return false;
+        }
+        if self.genres.is_empty() && self.scene.is_none() {
+            return self.in_neighborhood(t);
+        }
+        if !self.genres.is_empty() && has_genre_clash(t, "", &self.genres) {
+            return false;
+        }
+        !self.genre_unproven(t)
+    }
+
+    /// Drops every track that clashes with the locked topic/scene/genre/era. An
+    /// empty scope (e.g. a seed with no recoverable signal) leaves the pool
+    /// untouched; once the scope has any signal it is authoritative, even when
+    /// that means returning an empty pool rather than keeping off-scope drift.
+    fn filter_tracks(&self, tracks: Vec<Track>) -> Vec<Track> {
+        if self.topic_key.is_none()
+            && self.scene.is_none()
+            && self.genres.is_empty()
+            && self.era_bounds.is_none()
+        {
+            return tracks;
+        }
+        tracks
+            .into_iter()
+            .filter(|t| !self.is_off_topic_or_clashing(t))
+            .collect()
+    }
+}
+
+/// Raw multi-source signals gathered for a track-seeded radio before consensus
+/// verification and scoring. Keeping this separate from async I/O lets the
+/// verification logic be tested deterministically with realistic snapshots.
+#[derive(Debug, Clone, Default)]
+struct RawSeedNeighborhood {
+    ytm_tracks: Vec<Track>,
+    dz_radio_tracks: Vec<Track>,
+    dz_related_artists: Vec<ArtistSummary>,
+    co_occur_tracks: Vec<Track>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum CandidateTrust {
+    /// Verified by the curated artist graph (seed artist, Deezer related artist,
+    /// Deezer artist radio, or corroborated across 2+ independent sources).
+    VerifiedGraph,
+    /// Present only in a single noisy live source (e.g. YTM track radio) without
+    /// corroboration from Deezer's artist graph or user co-occurrence.
+    SingleSourceLive,
+}
+
+#[derive(Debug, Clone)]
+struct VerifiedCandidate {
+    track: Track,
+    trust: CandidateTrust,
+    /// True when the track's artist was corroborated by 2+ independent sources
+    /// (e.g. both YTM track radio and Deezer's related/radio graph).
+    corroborated: bool,
+}
+
+#[derive(Debug, Clone)]
+struct VerifiedNeighborhood {
+    scope: RadioScope,
+    candidates: Vec<VerifiedCandidate>,
+    verified_artist_slugs: HashSet<String>,
+    dz_related_artists: Vec<ArtistSummary>,
+    co_occur_tracks: Vec<Track>,
+    has_deezer_graph: bool,
+    has_live_neighborhood: bool,
+}
+
+/// Builds a graph-verified radio neighborhood from multi-source live signals.
+///
+/// Key invariants:
+/// 1. When Deezer's curated artist graph (`dz_related_artists` / `dz_radio_tracks`)
+///    is available, artists in that graph (plus the seed artist and user-playlist
+///    co-occurring artists) form the verified artist core.
+/// 2. Tracks whose artist appears in BOTH YTM radio and Deezer's graph get a
+///    cross-source corroboration boost.
+/// 3. Uncorroborated YTM-only tracks are checked against known artist genres and
+///    strict scope (topic/holiday/scene/era/genre). When a strong Deezer graph is
+///    present, uncorroborated YTM-only tracks that lack independent proof (not in
+///    the verified artist set, not in the locked scene's script/genre, and not
+///    corroborated) are dropped so single-source autoplay drift (e.g. Phix or
+///    American rap in a J-rock radio) cannot slip into the queue.
+fn build_verified_neighborhood(
+    seed: &Track,
+    raw: RawSeedNeighborhood,
+    artist_catalog: &[Track],
+    known_artist_genres: &HashMap<String, String>,
+) -> VerifiedNeighborhood {
+    let seed_artist_slug = slug(&primary_artist(&seed.artist));
+    let has_deezer_graph = !raw.dz_related_artists.is_empty() || !raw.dz_radio_tracks.is_empty();
+    let has_live_neighborhood = has_deezer_graph || !raw.ytm_tracks.is_empty();
+
+    let mut dz_related_slugs: HashSet<String> = HashSet::new();
+    for a in &raw.dz_related_artists {
+        let ak = slug(&primary_artist(&a.name));
+        if !ak.is_empty() {
+            dz_related_slugs.insert(ak);
+        }
+    }
+    let mut dz_radio_slugs: HashSet<String> = HashSet::new();
+    for t in &raw.dz_radio_tracks {
+        let ak = slug(&primary_artist(&t.artist));
+        if !ak.is_empty() {
+            dz_radio_slugs.insert(ak);
+        }
+    }
+    let mut ytm_slugs: HashSet<String> = HashSet::new();
+    for t in &raw.ytm_tracks {
+        let ak = slug(&primary_artist(&t.artist));
+        if !ak.is_empty() {
+            ytm_slugs.insert(ak);
+        }
+    }
+    let mut co_occur_slugs: HashSet<String> = HashSet::new();
+    for t in &raw.co_occur_tracks {
+        let ak = slug(&primary_artist(&t.artist));
+        if !ak.is_empty() {
+            co_occur_slugs.insert(ak);
+        }
+    }
+
+    // Build the trusted core sample used to infer scope (scene, genre, era)
+    // without letting noisy single-source YTM tail drift pollute it.
+    let mut scope_sample: Vec<Track> = Vec::new();
+    scope_sample.extend(raw.dz_radio_tracks.iter().cloned());
+    if has_deezer_graph {
+        for t in &raw.ytm_tracks {
+            let ak = slug(&primary_artist(&t.artist));
+            if ak == seed_artist_slug
+                || dz_related_slugs.contains(&ak)
+                || dz_radio_slugs.contains(&ak)
+                || co_occur_slugs.contains(&ak)
+            {
+                scope_sample.push(t.clone());
             }
-            return !split_genres(&t.genre).is_empty() || in_neighborhood;
         }
-        in_neighborhood
+        // If Deezer returned only related artists (no radio tracks) and none
+        // overlapped with YTM, still include YTM tracks for topic/era context.
+        if scope_sample.is_empty() {
+            scope_sample.extend(raw.ytm_tracks.iter().cloned());
+        }
+    } else {
+        scope_sample.extend(raw.ytm_tracks.iter().cloned());
+    }
+
+    let mut scope = RadioScope::from_seed_with_graph(
+        seed,
+        &scope_sample,
+        artist_catalog,
+        &raw.dz_related_artists,
+    );
+
+    // Verified artists: seed artist + Deezer related + Deezer radio + on-scope
+    // user playlist co-occurrence. (YTM-only artists are only promoted to verified
+    // when no Deezer graph exists and they pass scope in the top 12 positions.)
+    let mut verified_artist_slugs: HashSet<String> = HashSet::new();
+    if !seed_artist_slug.is_empty() {
+        verified_artist_slugs.insert(seed_artist_slug.clone());
+    }
+    for ak in &dz_related_slugs {
+        verified_artist_slugs.insert(ak.clone());
+        scope.related_artists.insert(ak.clone());
+    }
+    for t in &raw.dz_radio_tracks {
+        if !scope.off_topic_holiday(t)
+            && !scope.out_of_era(t)
+            && scope
+                .topic_key
+                .map_or(true, |tp| track_is_strict_topic_track(t, tp))
+        {
+            let ak = slug(&primary_artist(&t.artist));
+            if !ak.is_empty() {
+                verified_artist_slugs.insert(ak.clone());
+                scope.related_artists.insert(ak);
+            }
+        }
+    }
+    for t in &raw.co_occur_tracks {
+        if !scope.off_topic_holiday(t)
+            && !scope.out_of_era(t)
+            && scope
+                .topic_key
+                .map_or(true, |tp| track_is_strict_topic_track(t, tp))
+            && (scope.genres.is_empty() || !has_genre_clash(t, "", &scope.genres))
+            && !scope.out_of_scene(t)
+        {
+            let ak = slug(&primary_artist(&t.artist));
+            if !ak.is_empty() {
+                verified_artist_slugs.insert(ak.clone());
+                scope.related_artists.insert(ak);
+            }
+        }
+    }
+    if !has_deezer_graph {
+        for t in raw.ytm_tracks.iter().take(12) {
+            if !scope.is_off_topic_or_clashing(t) {
+                let ak = slug(&primary_artist(&t.artist));
+                if !ak.is_empty() {
+                    verified_artist_slugs.insert(ak.clone());
+                    scope.related_artists.insert(ak);
+                }
+            }
+        }
+    }
+
+    let enrich_genre_for_check = |t: &Track| -> Track {
+        if !t.genre.trim().is_empty() {
+            return t.clone();
+        }
+        let key = primary_artist(&t.artist).to_lowercase();
+        if let Some(g) = known_artist_genres.get(&key) {
+            let mut c = t.clone();
+            c.genre = g.clone();
+            return c;
+        }
+        t.clone()
+    };
+
+    let passes_verified_gate = |t: &Track| -> bool {
+        if let Some(topic) = scope.topic_key {
+            // Check topic strictly against the track's own title (not just
+            // compilation album or artist-level holiday tags).
+            return track_is_strict_topic_track(t, topic);
+        }
+        if scope.off_topic_holiday(t) || scope.out_of_era(t) {
+            return false;
+        }
+        let checked = enrich_genre_for_check(t);
+        if !scope.genres.is_empty() && has_genre_clash(&checked, "", &scope.genres) {
+            return false;
+        }
+        true
+    };
+
+    let strong_deezer_graph =
+        raw.dz_related_artists.len() >= 5 || raw.dz_radio_tracks.len() >= 10;
+
+    let mut candidates: Vec<VerifiedCandidate> = Vec::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    seen_keys.insert(seed.song_key());
+
+    // 1. Cross-source corroborated YTM tracks first (best track-level relevance
+    //    AND independently verified by Deezer's artist graph or user playlists).
+    let mut ytm_verified = Vec::new();
+    let mut ytm_uncorroborated = Vec::new();
+    for (idx, t) in raw.ytm_tracks.into_iter().enumerate() {
+        let ak = slug(&primary_artist(&t.artist));
+        let in_dz = dz_related_slugs.contains(&ak) || dz_radio_slugs.contains(&ak);
+        let in_co = co_occur_slugs.contains(&ak);
+        let is_verified = ak == seed_artist_slug || in_dz || in_co;
+        if is_verified {
+            if passes_verified_gate(&t) {
+                ytm_verified.push((t, in_dz || in_co));
+            }
+        } else {
+            ytm_uncorroborated.push((idx, t));
+        }
+    }
+
+    for (t, corroborated) in ytm_verified {
+        if seen_keys.insert(t.song_key()) {
+            candidates.push(VerifiedCandidate {
+                track: t,
+                trust: CandidateTrust::VerifiedGraph,
+                corroborated,
+            });
+        }
+    }
+
+    // 2. Deezer artist radio tracks (curated artist-level radio).
+    for t in raw.dz_radio_tracks {
+        if !passes_verified_gate(&t) {
+            continue;
+        }
+        let ak = slug(&primary_artist(&t.artist));
+        let corroborated = ytm_slugs.contains(&ak) || co_occur_slugs.contains(&ak);
+        if seen_keys.insert(t.song_key()) {
+            candidates.push(VerifiedCandidate {
+                track: t,
+                trust: CandidateTrust::VerifiedGraph,
+                corroborated,
+            });
+        }
+    }
+
+    // 3. Uncorroborated YTM-only tracks: strictly vetted.
+    //    When Deezer already gave us a strong curated artist graph, reject
+    //    uncorroborated YTM-only tracks unless they have strong scene proof
+    //    (native script or explicit scene genre tag) AND pass all scope checks.
+    //    This kills single-source autoplay drift (e.g. Phix "UNDERNEATH" or
+    //    American rap in a J-rock radio) while keeping genuine native-scene tracks.
+    for (idx, t) in ytm_uncorroborated {
+        if let Some(topic) = scope.topic_key {
+            if !track_is_strict_topic_track(&t, topic) {
+                continue;
+            }
+            if seen_keys.insert(t.song_key()) {
+                candidates.push(VerifiedCandidate {
+                    track: t,
+                    trust: CandidateTrust::VerifiedGraph,
+                    corroborated: false,
+                });
+            }
+            continue;
+        }
+        let checked = enrich_genre_for_check(&t);
+        if scope.is_off_topic_or_clashing(&checked) {
+            continue;
+        }
+        if strong_deezer_graph {
+            let has_native_scene_proof = scope
+                .scene
+                .map_or(false, |fam| track_in_scene_realm(&checked, fam));
+            if !has_native_scene_proof {
+                continue;
+            }
+            // Even with scene proof, drop deep-tail uncorroborated drift.
+            if idx >= 16 {
+                continue;
+            }
+        }
+        if seen_keys.insert(t.song_key()) {
+            candidates.push(VerifiedCandidate {
+                track: t,
+                trust: CandidateTrust::SingleSourceLive,
+                corroborated: false,
+            });
+        }
+    }
+
+    VerifiedNeighborhood {
+        scope,
+        candidates,
+        verified_artist_slugs,
+        dz_related_artists: raw.dz_related_artists,
+        co_occur_tracks: raw.co_occur_tracks,
+        has_deezer_graph,
+        has_live_neighborhood,
     }
 }
 
@@ -7361,16 +8505,7 @@ impl TasteEngine {
                 dedup_candidates.push(t);
             }
         }
-        if scope.topic_key.is_some() || !scope.genres.is_empty() {
-            let on_scope: Vec<Track> = dedup_candidates
-                .iter()
-                .filter(|t| !scope.is_off_topic_or_clashing(t))
-                .cloned()
-                .collect();
-            if !on_scope.is_empty() {
-                dedup_candidates = on_scope;
-            }
-        }
+        dedup_candidates = scope.filter_tracks(dedup_candidates);
 
         let n_scores = self.neural_scores(
             user_id,
@@ -7463,8 +8598,8 @@ impl TasteEngine {
                 let is_fam = is_familiar_track(&t, &sctx.prof, &sctx.stats);
                 let fam_adj = match mode {
                     RadioMode::Discover if is_fam => -6.0,
-                    RadioMode::Default if is_fam => -1.8 - play_count_fatigue(&t, &sctx),
-                    RadioMode::Default => 0.4,
+                    RadioMode::Default if is_fam => -play_count_fatigue(&t, &sctx),
+                    RadioMode::Default => 0.2,
                     _ => 0.0,
                 };
                 let jitter = if mode == RadioMode::Default {
@@ -7585,18 +8720,16 @@ impl TasteEngine {
                 }
             }
             RadioMode::Default => {
-                // Interleave ~3 fresh discoveries per 1 familiar playlist track so radio feels cohesive yet new.
+                // Interleave 1 fresh discovery per 1 familiar playlist track so playlist radio feels cohesive and familiar.
                 let mut fi = fresh.into_iter();
                 let mut ki = familiar.into_iter();
                 while combined.len() < count * 3 {
                     let mut pushed = false;
-                    for _ in 0..3 {
-                        if let Some(t) = fi.next() {
-                            let key = t.song_key();
-                            if seen_ids.insert(t.id.clone()) && seen_keys.insert(key) {
-                                combined.push(t);
-                                pushed = true;
-                            }
+                    if let Some(t) = fi.next() {
+                        let key = t.song_key();
+                        if seen_ids.insert(t.id.clone()) && seen_keys.insert(key) {
+                            combined.push(t);
+                            pushed = true;
                         }
                     }
                     if let Some(t) = ki.next() {
@@ -7716,6 +8849,539 @@ impl TasteEngine {
         .await
     }
 
+    /// Sparse seeds (typically YTM tracks with no genre tag and a romanized title)
+    /// would otherwise produce an empty RadioScope, letting any live-radio drift
+    /// through — e.g. Western hip-hop into a J-pop seed. Recover the genre from
+    /// stored metadata, then from everything the catalog knows about the artist.
+    fn enrich_seed_for_scope(&self, seed: &Track) -> Track {
+        let mut enriched = seed.clone();
+        if enriched.genre.trim().is_empty() {
+            let _ = self
+                .store
+                .hydrate_track_metadata(std::slice::from_mut(&mut enriched));
+            if enriched.genre.trim().is_empty() {
+                if let Ok(artist_genres) = self
+                    .store
+                    .known_artist_genres_for(&[enriched.artist.clone()])
+                {
+                    let key = primary_artist(&enriched.artist).to_lowercase();
+                    if let Some(g) = artist_genres.get(&key) {
+                        enriched.genre = g.clone();
+                    }
+                }
+            }
+        }
+        enriched
+    }
+
+    /// Gathers multi-source live signals (YTM track radio, Deezer artist radio,
+    /// Deezer curated related-artist graph, and user playlist co-occurrence) in
+    /// parallel so upcoming radio can cross-verify neighbors instead of trusting
+    /// a single noisy autoplay stream or broad genre tags.
+    async fn gather_seed_neighborhood(
+        &self,
+        user_id: i64,
+        seed: &Track,
+        count: usize,
+    ) -> RawSeedNeighborhood {
+        let pa = primary_artist(&seed.artist);
+        let is_ytm_seed = seed.source == "ytm" || seed.id.starts_with("ytm:");
+        let target_fetch = (count * 2).max(28);
+
+        let ytm_fut = async {
+            if !is_ytm_seed {
+                return Vec::new();
+            }
+            let vid = seed.id.trim_start_matches("ytm:");
+            tokio::time::timeout(
+                std::time::Duration::from_secs(4),
+                self.sources.ytm.fetch_radio_tracks(vid, target_fetch),
+            )
+            .await
+            .unwrap_or_default()
+        };
+
+        let dz_fut = async {
+            if pa.is_empty() {
+                return (Vec::new(), Vec::new());
+            }
+            let resolved_dz_id = match seed.deezer_artist_id() {
+                Some(id) => Some(id),
+                None => {
+                    let cached = self
+                        .store
+                        .get_artist_meta(&seed.artist_id())
+                        .ok()
+                        .flatten()
+                        .map(|a| a.deezer_id)
+                        .filter(|id| !id.is_empty());
+                    if cached.is_some() {
+                        cached
+                    } else {
+                        let artists = tokio::time::timeout(
+                            std::time::Duration::from_secs(3),
+                            self.sources.deezer.search_artists(&pa, 5),
+                        )
+                        .await
+                        .unwrap_or_default();
+                        crate::models::pick_deezer_artist_by_name(&artists, &pa, !is_ytm_seed)
+                            .map(|a| a.deezer_id.clone())
+                            .filter(|id| !id.is_empty())
+                    }
+                }
+            };
+            let Some(dz_id) = resolved_dz_id else {
+                return (Vec::new(), Vec::new());
+            };
+            let (radio, related) = tokio::join!(
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(4),
+                    self.sources.deezer.fetch_artist_radio(&dz_id),
+                ),
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(4),
+                    self.sources.deezer.fetch_artist_related(&dz_id, 25),
+                ),
+            );
+            (radio.unwrap_or_default(), related.unwrap_or_default())
+        };
+
+        let (mut ytm_tracks, (mut dz_radio_tracks, dz_related_artists)) =
+            tokio::join!(ytm_fut, dz_fut);
+
+        // For non-YTM seeds: resolve on YTM when Deezer artist radio is sparse,
+        // OR when the seed is a strict topic track (e.g. Wham! "Last Christmas"
+        // or Sinatra "Have Yourself A Merry Little Christmas") because Deezer
+        // artist radio is artist-level (80s pop / jazz) whereas YTM track radio
+        // is song-level (actual Christmas songs).
+        let seed_topic = track_seed_topic(seed);
+        let dz_on_topic_count = if let Some(tp) = seed_topic {
+            dz_radio_tracks
+                .iter()
+                .filter(|t| track_is_strict_topic_track(t, tp))
+                .count()
+        } else {
+            dz_radio_tracks.len()
+        };
+        if !is_ytm_seed && dz_on_topic_count < 6 && !pa.is_empty() {
+            if let Ok(Some(vid)) = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                self.sources
+                    .ytm
+                    .find_best_video_for_track(&pa, &seed.title, seed.duration),
+            )
+            .await
+            {
+                ytm_tracks = tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    self.sources.ytm.fetch_radio_tracks(&vid, target_fetch),
+                )
+                .await
+                .unwrap_or_default();
+            }
+        }
+
+        // Preserve enriched metadata from SQLite and persist fresh live tracks.
+        if !ytm_tracks.is_empty() {
+            let _ = self.store.hydrate_track_metadata(&mut ytm_tracks);
+            let _ = self.store.upsert_tracks(&ytm_tracks);
+        }
+        if !dz_radio_tracks.is_empty() {
+            let _ = self.store.hydrate_track_metadata(&mut dz_radio_tracks);
+            let _ = self.store.upsert_tracks(&dz_radio_tracks);
+        }
+
+        // User's own focused playlists containing this track or artist are strong,
+        // personalized co-occurrence evidence.
+        let mut co_occur_tracks = Vec::new();
+        if user_id > 0 {
+            let seed_key = seed.song_key();
+            let seed_artist_slug = slug(&pa);
+            if let Ok(rows) = self.store.user_manual_playlist_tracks(user_id) {
+                let mut by_pl: HashMap<String, Vec<Track>> = HashMap::new();
+                for (pid, _pname, t) in rows {
+                    by_pl.entry(pid).or_default().push(t);
+                }
+                let mut seen_co = HashSet::new();
+                seen_co.insert(seed_key.clone());
+                for tracks in by_pl.into_values() {
+                    if tracks.len() > 120 {
+                        continue;
+                    }
+                    let has_seed = tracks.iter().any(|t| {
+                        t.song_key() == seed_key
+                            || (!seed_artist_slug.is_empty()
+                                && slug(&primary_artist(&t.artist)) == seed_artist_slug)
+                    });
+                    if !has_seed {
+                        continue;
+                    }
+                    for t in tracks {
+                        if seen_co.insert(t.song_key()) {
+                            co_occur_tracks.push(t);
+                        }
+                    }
+                }
+            }
+        }
+
+        RawSeedNeighborhood {
+            ytm_tracks,
+            dz_radio_tracks,
+            dz_related_artists,
+            co_occur_tracks,
+        }
+    }
+
+    /// Pulls local/familiar/unheard tracks ONLY from artists already verified in
+    /// the seed's neighborhood graph (seed artist, Deezer related artists,
+    /// Deezer artist radio, or co-occurring playlists). Unlike
+    /// `scoped_external_candidates`, this never dumps unrelated global library
+    /// tracks (e.g. Van Halen or Phix) into a live radio just because they share
+    /// a broad genre tag like "Rock" or "Pop".
+    fn verified_local_candidates(
+        &self,
+        user_id: i64,
+        sctx: &ScoringContext,
+        neighborhood: &VerifiedNeighborhood,
+        exclude_ids: &HashSet<String>,
+        exclude_keys: &HashSet<String>,
+        want_familiar: bool,
+        count: usize,
+    ) -> Vec<Track> {
+        if neighborhood.scope.topic_key.is_none() && neighborhood.verified_artist_slugs.is_empty() {
+            return Vec::new();
+        }
+        let mut sources: Vec<Track> = Vec::new();
+        sources.extend(neighborhood.co_occur_tracks.iter().cloned());
+        if want_familiar {
+            if user_id > 0 {
+                for (t, _) in self.store.starred_tracks(user_id).unwrap_or_default() {
+                    sources.push(t);
+                }
+                for (t, _) in self
+                    .store
+                    .user_frequent_tracks(user_id, 150, 0)
+                    .unwrap_or_default()
+                {
+                    sources.push(t);
+                }
+            }
+            sources.extend(self.for_you_tracks(user_id, (count * 5).max(90)));
+        } else {
+            sources.extend(self.discover_weekly(user_id, (count * 5).max(90)));
+        }
+        sources.extend(
+            self.store
+                .candidate_tracks_for_user(user_id, 1800)
+                .unwrap_or_default(),
+        );
+
+        let mut seen_ids = HashSet::new();
+        let mut seen_keys = exclude_keys.clone();
+        let mut out = Vec::new();
+        for t in sources {
+            if exclude_ids.contains(&t.id) || !seen_ids.insert(t.id.clone()) {
+                continue;
+            }
+            if let Some(topic) = neighborhood.scope.topic_key {
+                // Topic radios (e.g. Christmas/Halloween) span all artists who
+                // recorded that topic, not just one artist's related-artist graph.
+                if !track_is_strict_topic_track(&t, topic) {
+                    continue;
+                }
+            } else {
+                let ak = slug(&primary_artist(&t.artist));
+                if ak.is_empty() || !neighborhood.verified_artist_slugs.contains(&ak) {
+                    continue;
+                }
+            }
+            if is_strongly_disliked(&t, &sctx.prof, &sctx.stats) {
+                continue;
+            }
+            if is_familiar_track(&t, &sctx.prof, &sctx.stats) != want_familiar {
+                continue;
+            }
+            if neighborhood.scope.topic_key.is_none() {
+                if neighborhood.scope.off_topic_holiday(&t) || neighborhood.scope.out_of_era(&t) {
+                    continue;
+                }
+                if !neighborhood.scope.genres.is_empty()
+                    && has_genre_clash(&t, "", &neighborhood.scope.genres)
+                {
+                    continue;
+                }
+            }
+            if !seen_keys.insert(t.song_key()) {
+                continue;
+            }
+            out.push(t);
+            if out.len() >= count * 3 {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Cleanly expands a verified radio pool by fetching top tracks from
+    /// unrepresented Deezer curated related artists (1-hop in the curated artist
+    /// graph, avoiding noisy multi-hop autoplay drift).
+    async fn expand_with_related_artists(
+        &self,
+        neighborhood: &VerifiedNeighborhood,
+        sctx: &ScoringContext,
+        pool: &mut Vec<VerifiedCandidate>,
+        seen_ids: &mut HashSet<String>,
+        seen_keys: &mut HashSet<String>,
+        unheard_only: bool,
+        target_count: usize,
+    ) {
+        if neighborhood.dz_related_artists.is_empty() {
+            return;
+        }
+        let eligible_tracks: Vec<Track> = pool
+            .iter()
+            .filter(|c| !unheard_only || !is_familiar_track(&c.track, &sctx.prof, &sctx.stats))
+            .map(|c| c.track.clone())
+            .collect();
+        if interleaved_capacity(&eligible_tracks, target_count, 2) >= target_count {
+            return;
+        }
+
+        let mut represented: HashMap<String, usize> = HashMap::new();
+        for t in &eligible_tracks {
+            let ak = slug(&primary_artist(&t.artist));
+            if !ak.is_empty() {
+                *represented.entry(ak).or_insert(0) += 1;
+            }
+        }
+
+        let mut to_fetch: Vec<ArtistSummary> = neighborhood
+            .dz_related_artists
+            .iter()
+            .filter(|a| !a.deezer_id.trim().is_empty())
+            .filter(|a| {
+                let ak = slug(&primary_artist(&a.name));
+                represented.get(&ak).copied().unwrap_or(0) == 0
+            })
+            .take(6)
+            .cloned()
+            .collect();
+
+        if to_fetch.len() < 4 {
+            for a in &neighborhood.dz_related_artists {
+                if a.deezer_id.trim().is_empty() {
+                    continue;
+                }
+                if to_fetch.iter().any(|x| x.deezer_id == a.deezer_id) {
+                    continue;
+                }
+                to_fetch.push(a.clone());
+                if to_fetch.len() >= 6 {
+                    break;
+                }
+            }
+        }
+        if to_fetch.is_empty() {
+            return;
+        }
+
+        let futs = to_fetch.into_iter().map(|a| async move {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                self.sources.deezer.fetch_artist_top_tracks(&a.deezer_id, 5),
+            )
+            .await
+            .unwrap_or_default()
+        });
+        let batches = futures::future::join_all(futs).await;
+        for mut batch in batches {
+            if batch.is_empty() {
+                continue;
+            }
+            let _ = self.store.hydrate_track_metadata(&mut batch);
+            let _ = self.store.upsert_tracks(&batch);
+            for t in batch {
+                if is_strongly_disliked(&t, &sctx.prof, &sctx.stats) {
+                    continue;
+                }
+                if let Some(topic) = neighborhood.scope.topic_key {
+                    if !track_is_strict_topic_track(&t, topic) {
+                        continue;
+                    }
+                }
+                if neighborhood.scope.off_topic_holiday(&t) || neighborhood.scope.out_of_era(&t) {
+                    continue;
+                }
+                if !neighborhood.scope.genres.is_empty()
+                    && has_genre_clash(&t, "", &neighborhood.scope.genres)
+                {
+                    continue;
+                }
+                if seen_ids.contains(&t.id) {
+                    continue;
+                }
+                let key = t.song_key();
+                if seen_keys.contains(&key) {
+                    continue;
+                }
+                seen_ids.insert(t.id.clone());
+                seen_keys.insert(key);
+                pool.push(VerifiedCandidate {
+                    track: t,
+                    trust: CandidateTrust::VerifiedGraph,
+                    corroborated: false,
+                });
+            }
+        }
+    }
+
+    fn rank_verified_radio_pool(
+        &self,
+        user_id: i64,
+        seed: &Track,
+        sctx: &ScoringContext,
+        recent_penalties: &RecentHeardPenalties,
+        pool: Vec<VerifiedCandidate>,
+        count: usize,
+        mode: RadioMode,
+    ) -> Vec<Track> {
+        if pool.is_empty() {
+            return Vec::new();
+        }
+        if user_id <= 0 && recent_penalties.is_empty() && mode == RadioMode::Default {
+            let tracks: Vec<Track> = pool.into_iter().map(|c| c.track).collect();
+            return dedup_and_interleave_fill(tracks, count);
+        }
+        let tracks_only: Vec<Track> = pool.iter().map(|c| c.track.clone()).collect();
+        let total = pool.len().max(1) as f64;
+        let n_w = self.neural_blend_weight(0.55, sctx);
+        let n_scores = if user_id > 0 && n_w > 0.0 {
+            self.neural_scores(user_id, &[seed.clone()], None, &[], &[], &tracks_only)
+        } else {
+            Vec::new()
+        };
+        let score_mode = match mode {
+            RadioMode::Discover => ScoreMode::Discover,
+            RadioMode::Default | RadioMode::Familiar => ScoreMode::Supermix,
+        };
+        let mut scored: Vec<(f64, Track)> = pool
+            .into_iter()
+            .enumerate()
+            .map(|(idx, cand)| {
+                let t = cand.track;
+                let trust_prior = match (cand.trust, cand.corroborated) {
+                    (CandidateTrust::VerifiedGraph, true) => 5.0,
+                    (CandidateTrust::VerifiedGraph, false) => 3.2,
+                    (CandidateTrust::SingleSourceLive, _) => 0.0,
+                };
+                // Top-heavy position prior so the highest-confidence radio matches
+                // stay near the top instead of getting scrambled with deep tail picks.
+                let rank_frac = (total - idx as f64) / total;
+                let sim_prior = (rank_frac * 3.5) + (rank_frac * rank_frac * 2.0);
+                let user_fit = if user_id > 0 {
+                    score_track_core(&t, &sctx.prof, &sctx.stats, score_mode) * 0.55
+                        + n_scores.get(idx).copied().unwrap_or(0.0) * n_w
+                } else {
+                    0.0
+                };
+                // In Default mode, favor unheard tracks from artists the listener
+                // already enjoys so suggestions feel grounded rather than overly
+                // adventurous (Discover stays open to brand-new artists).
+                let known_artist_bonus = if user_id > 0 && mode == RadioMode::Default {
+                    let ak = crate::models::artist_taste_key(&t.artist);
+                    let w = sctx
+                        .prof
+                        .artist_affinity
+                        .get(&ak)
+                        .copied()
+                        .or_else(|| {
+                            sctx.prof
+                                .artist_slug_affinity
+                                .get(&slug(&primary_artist(&t.artist)))
+                                .copied()
+                        })
+                        .unwrap_or(0.0);
+                    if w > 0.0 {
+                        (w.ln_1p() * 1.1).min(2.2)
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                };
+                let clutter_penalty = if is_radio_tribute_or_novelty_clutter(seed, &t) {
+                    5.0
+                } else {
+                    0.0
+                };
+                let mode_adj = match mode {
+                    RadioMode::Familiar => {
+                        let st = sctx.stats.get(&t.id).copied().unwrap_or_default();
+                        let mut b = 0.0;
+                        if is_familiar_track(&t, &sctx.prof, &sctx.stats) {
+                            b += 12.0;
+                        }
+                        if st.play_count > 0 {
+                            b += (st.play_count as f64).min(5.0) * 0.4;
+                        }
+                        b
+                    }
+                    RadioMode::Discover => {
+                        if is_familiar_track(&t, &sctx.prof, &sctx.stats) {
+                            -8.0
+                        } else {
+                            1.2
+                        }
+                    }
+                    RadioMode::Default => {
+                        default_radio_variety_jitter() - play_count_fatigue(&t, sctx)
+                    }
+                };
+                let temp_recent_penalty = recent_penalties.penalty_for(&t);
+                (
+                    trust_prior + sim_prior + user_fit + known_artist_bonus + mode_adj
+                        - clutter_penalty
+                        - temp_recent_penalty,
+                    t,
+                )
+            })
+            .collect();
+
+        if mode == RadioMode::Default {
+            let mut unheard_scored: Vec<(f64, Track)> = Vec::new();
+            let mut familiar_scored: Vec<(f64, Track)> = Vec::new();
+            let mut recent_scored: Vec<(f64, Track)> = Vec::new();
+            for (score, t) in scored {
+                if recent_penalties.penalty_for(&t) > 0.5 {
+                    recent_scored.push((score, t));
+                } else if is_familiar_track(&t, &sctx.prof, &sctx.stats) {
+                    familiar_scored.push((score, t));
+                } else {
+                    unheard_scored.push((score, t));
+                }
+            }
+            unheard_scored
+                .sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+            familiar_scored
+                .sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+            recent_scored
+                .sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+            // Weave 1 fresh : 1 familiar in Default so it feels comfortable and
+            // cohesive rather than overly adventurous (Discover stays 100% fresh).
+            let mut woven = interleave_fresh_and_familiar(
+                unheard_scored.into_iter().map(|(_, t)| t).collect(),
+                familiar_scored.into_iter().map(|(_, t)| t).collect(),
+                1,
+            );
+            woven.extend(recent_scored.into_iter().map(|(_, t)| t));
+            return dedup_and_interleave_fill_with_min_cap(woven, count, 1);
+        }
+        scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        let ranked: Vec<Track> = scored.into_iter().map(|(_, t)| t).collect();
+        dedup_and_interleave_fill(ranked, count)
+    }
+
     pub async fn radio_next_tracks_with_mode(
         &self,
         user_id: i64,
@@ -7729,68 +9395,272 @@ impl TasteEngine {
         let recent_penalties = self.build_recent_heard_penalties(user_id, &sctx, client_recent);
         let excluded_keys = self.resolve_excluded_song_keys(exclude_ids);
 
-        if let Some(s) = seed {
-            let sims = self.similar_songs_async(s, (count * 2).max(24)).await;
-            let mut scope = RadioScope::from_seed(s, &sims);
-            let mut filtered: Vec<Track> = Vec::new();
+        if let Some(seed) = seed {
+            let enriched_seed = self.enrich_seed_for_scope(seed);
+            let s = &enriched_seed;
+
+            let raw = self.gather_seed_neighborhood(user_id, s, count).await;
+
+            // Collect known artist genres from SQLite for sparse YTM/Deezer tracks
+            // so off-genre single-source drift is caught even when track.genre is empty.
+            let live_artists: Vec<String> = raw
+                .ytm_tracks
+                .iter()
+                .chain(raw.dz_radio_tracks.iter())
+                .map(|t| t.artist.clone())
+                .collect();
+            let known_artist_genres = if live_artists.is_empty() {
+                HashMap::new()
+            } else {
+                self.store
+                    .known_artist_genres_for(&live_artists)
+                    .unwrap_or_default()
+            };
+
+            let artist_catalog = self.store.artist_tracks(&s.artist_id()).unwrap_or_default();
+            let mut neighborhood =
+                build_verified_neighborhood(s, raw, &artist_catalog, &known_artist_genres);
+
             let mut seen_ids: HashSet<String> = exclude_ids.clone();
             let mut seen_keys: HashSet<String> = excluded_keys.clone();
             seen_ids.insert(s.id.clone());
             seen_keys.insert(s.song_key());
 
-            for t in &sims {
-                if is_strongly_disliked(t, &sctx.prof, &sctx.stats) {
-                    continue;
+            if neighborhood.has_live_neighborhood {
+                let mut pool: Vec<VerifiedCandidate> = Vec::new();
+                for cand in std::mem::take(&mut neighborhood.candidates) {
+                    if is_strongly_disliked(&cand.track, &sctx.prof, &sctx.stats) {
+                        continue;
+                    }
+                    if seen_ids.contains(&cand.track.id) {
+                        continue;
+                    }
+                    let key = cand.track.song_key();
+                    if seen_keys.contains(&key) {
+                        continue;
+                    }
+                    seen_ids.insert(cand.track.id.clone());
+                    seen_keys.insert(key);
+                    pool.push(cand);
                 }
-                if seen_ids.contains(&t.id) {
+
+                // 1. Expand cleanly via Deezer's curated related-artist graph
+                //    (1-hop artist top tracks, zero autoplay drift).
+                self.expand_with_related_artists(
+                    &neighborhood,
+                    &sctx,
+                    &mut pool,
+                    &mut seen_ids,
+                    &mut seen_keys,
+                    mode == RadioMode::Discover,
+                    count,
+                )
+                .await;
+
+                // 2. Fall back to hop expansion on verified on-scope tracks when
+                //    Deezer's artist graph wasn't available OR when the radio is
+                //    topic-locked (e.g. Christmas on an 80s pop artist like Wham!)
+                //    and still short of `count` tracks.
+                let pool_tracks_now: Vec<Track> = pool.iter().map(|c| c.track.clone()).collect();
+                let need_more_live = !neighborhood.has_deezer_graph
+                    || (neighborhood.scope.topic_key.is_some()
+                        && interleaved_capacity(&pool_tracks_now, count, 2) < count);
+                if need_more_live {
+                    let mut hop_tracks = pool_tracks_now;
+                    let before_len = hop_tracks.len();
+                    let mut hopped_artists = HashSet::new();
+                    let seed_artist = slug(&primary_artist(&s.artist));
+                    if !seed_artist.is_empty() {
+                        hopped_artists.insert(seed_artist);
+                    }
+                    let fallback_seeds = hop_tracks.clone();
+                    self.expand_radio_pool_with_hops(
+                        &mut neighborhood.scope,
+                        &sctx,
+                        &mut hop_tracks,
+                        &fallback_seeds,
+                        &mut seen_ids,
+                        &mut seen_keys,
+                        &mut hopped_artists,
+                        mode == RadioMode::Discover,
+                        count,
+                    )
+                    .await;
+                    for t in hop_tracks.into_iter().skip(before_len) {
+                        pool.push(VerifiedCandidate {
+                            track: t,
+                            trust: CandidateTrust::SingleSourceLive,
+                            corroborated: false,
+                        });
+                    }
+                }
+
+                // 3. Pull user's familiar / unheard local tracks ONLY from artists
+                //    verified in this seed's neighborhood — never dump unrelated
+                //    global library tracks (e.g. Van Halen, Phix) into a live radio.
+                match mode {
+                    RadioMode::Familiar => {
+                        for t in self.verified_local_candidates(
+                            user_id,
+                            &sctx,
+                            &neighborhood,
+                            &seen_ids,
+                            &seen_keys,
+                            true,
+                            count * 2,
+                        ) {
+                            let key = t.song_key();
+                            if seen_ids.insert(t.id.clone()) && seen_keys.insert(key) {
+                                pool.push(VerifiedCandidate {
+                                    track: t,
+                                    trust: CandidateTrust::VerifiedGraph,
+                                    corroborated: true,
+                                });
+                            }
+                        }
+                        let cur_tracks: Vec<Track> =
+                            pool.iter().map(|c| c.track.clone()).collect();
+                        if interleaved_capacity(&cur_tracks, count, 2) < count {
+                            for t in self.verified_local_candidates(
+                                user_id,
+                                &sctx,
+                                &neighborhood,
+                                &seen_ids,
+                                &seen_keys,
+                                false,
+                                count * 2,
+                            ) {
+                                let key = t.song_key();
+                                if seen_ids.insert(t.id.clone()) && seen_keys.insert(key) {
+                                    pool.push(VerifiedCandidate {
+                                        track: t,
+                                        trust: CandidateTrust::VerifiedGraph,
+                                        corroborated: false,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    RadioMode::Default => {
+                        if user_id > 0 {
+                            for t in self.verified_local_candidates(
+                                user_id,
+                                &sctx,
+                                &neighborhood,
+                                &seen_ids,
+                                &seen_keys,
+                                true,
+                                count,
+                            ) {
+                                let key = t.song_key();
+                                if seen_ids.insert(t.id.clone()) && seen_keys.insert(key) {
+                                    pool.push(VerifiedCandidate {
+                                        track: t,
+                                        trust: CandidateTrust::VerifiedGraph,
+                                        corroborated: true,
+                                    });
+                                }
+                            }
+                        }
+                        let cur_tracks: Vec<Track> =
+                            pool.iter().map(|c| c.track.clone()).collect();
+                        if interleaved_capacity(&cur_tracks, count, 2) < count {
+                            for t in self.verified_local_candidates(
+                                user_id,
+                                &sctx,
+                                &neighborhood,
+                                &seen_ids,
+                                &seen_keys,
+                                false,
+                                count * 2,
+                            ) {
+                                let key = t.song_key();
+                                if seen_ids.insert(t.id.clone()) && seen_keys.insert(key) {
+                                    pool.push(VerifiedCandidate {
+                                        track: t,
+                                        trust: CandidateTrust::VerifiedGraph,
+                                        corroborated: false,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    RadioMode::Discover => {
+                        let mut unheard: Vec<VerifiedCandidate> = pool
+                            .iter()
+                            .filter(|c| !is_familiar_track(&c.track, &sctx.prof, &sctx.stats))
+                            .cloned()
+                            .collect();
+                        let unheard_tracks: Vec<Track> =
+                            unheard.iter().map(|c| c.track.clone()).collect();
+                        if interleaved_capacity(&unheard_tracks, count, 2) < count {
+                            for t in self.verified_local_candidates(
+                                user_id,
+                                &sctx,
+                                &neighborhood,
+                                &seen_ids,
+                                &seen_keys,
+                                false,
+                                count * 2,
+                            ) {
+                                let key = t.song_key();
+                                if seen_ids.insert(t.id.clone()) && seen_keys.insert(key) {
+                                    unheard.push(VerifiedCandidate {
+                                        track: t,
+                                        trust: CandidateTrust::VerifiedGraph,
+                                        corroborated: false,
+                                    });
+                                }
+                            }
+                        }
+                        if !unheard.is_empty() {
+                            pool = unheard;
+                        }
+                    }
+                }
+
+                if !pool.is_empty() {
+                    let mut tracks: Vec<Track> = pool.iter().map(|c| c.track.clone()).collect();
+                    self.prefer_listener_copies(user_id, &sctx, exclude_ids, &mut tracks);
+                    for (cand, t) in pool.iter_mut().zip(tracks) {
+                        cand.track = t;
+                    }
+                    return self.rank_verified_radio_pool(
+                        user_id,
+                        s,
+                        &sctx,
+                        &recent_penalties,
+                        pool,
+                        count,
+                        mode,
+                    );
+                }
+            }
+
+            // Offline / local-only fallback (no live YTM or Deezer neighborhood
+            // returned, e.g. offline library or local-only artists).
+            let scope = &neighborhood.scope;
+            let mut local_pool: Vec<Track> = Vec::new();
+            let mut supplement_keys = seen_keys.clone();
+            self.supplement_radio_from_catalog(s, count, &mut supplement_keys, &mut local_pool);
+            let mut filtered: Vec<Track> = Vec::new();
+            for t in local_pool {
+                if is_strongly_disliked(&t, &sctx.prof, &sctx.stats)
+                    || scope.is_off_topic_or_clashing(&t)
+                {
                     continue;
                 }
                 let key = t.song_key();
-                if seen_keys.contains(&key) {
-                    continue;
-                }
-                seen_ids.insert(t.id.clone());
-                seen_keys.insert(key);
-                filtered.push(t.clone());
-            }
-
-            if scope.topic_key.is_some() || !scope.genres.is_empty() {
-                let on_scope: Vec<Track> = filtered
-                    .iter()
-                    .filter(|t| !scope.is_off_topic_or_clashing(t))
-                    .cloned()
-                    .collect();
-                if scope.topic_key.is_some() || !on_scope.is_empty() {
-                    filtered = on_scope;
+                if seen_ids.insert(t.id.clone()) && seen_keys.insert(key) {
+                    filtered.push(t);
                 }
             }
-
-            // Expand via parallel live radio hops on distinct related artists whenever the
-            // mode-specific eligible pool doesn't yet have enough artist-diverse tracks to
-            // fill `count` (crucial for Discover, where familiar tracks are stripped out).
-            let mut hopped_artists = HashSet::new();
-            let seed_artist = slug(&primary_artist(&s.artist));
-            if !seed_artist.is_empty() {
-                hopped_artists.insert(seed_artist);
-            }
-            self.expand_radio_pool_with_hops(
-                &mut scope,
-                &sctx,
-                &mut filtered,
-                &sims,
-                &mut seen_ids,
-                &mut seen_keys,
-                &mut hopped_artists,
-                mode == RadioMode::Discover,
-                count,
-            )
-            .await;
 
             if mode == RadioMode::Familiar {
                 for t in self.scoped_external_candidates(
                     user_id,
                     &sctx,
-                    &scope,
+                    scope,
                     &seen_ids,
                     &seen_keys,
                     true,
@@ -7824,7 +9694,7 @@ impl TasteEngine {
                     for t in self.scoped_external_candidates(
                         user_id,
                         &sctx,
-                        &scope,
+                        scope,
                         &seen_ids,
                         &seen_keys,
                         false,
@@ -7840,7 +9710,7 @@ impl TasteEngine {
                     for t in self.scoped_external_candidates(
                         user_id,
                         &sctx,
-                        &scope,
+                        scope,
                         &seen_ids,
                         &seen_keys,
                         true,
@@ -7852,124 +9722,59 @@ impl TasteEngine {
                         }
                     }
                 }
+            } else if mode == RadioMode::Discover {
+                let mut unheard: Vec<Track> = filtered
+                    .iter()
+                    .filter(|t| !is_familiar_track(t, &sctx.prof, &sctx.stats))
+                    .cloned()
+                    .collect();
+                if interleaved_capacity(&unheard, count, 2) < count {
+                    for t in self.scoped_external_candidates(
+                        user_id,
+                        &sctx,
+                        scope,
+                        &seen_ids,
+                        &seen_keys,
+                        false,
+                        count * 2,
+                    ) {
+                        let key = t.song_key();
+                        if seen_ids.insert(t.id.clone()) && seen_keys.insert(key) {
+                            unheard.push(t);
+                        }
+                    }
+                }
+                if !unheard.is_empty() {
+                    filtered = unheard;
+                }
             }
 
             self.prefer_listener_copies(user_id, &sctx, exclude_ids, &mut filtered);
             if !filtered.is_empty() {
-                if user_id <= 0 && recent_penalties.is_empty() && mode == RadioMode::Default {
-                    return dedup_and_interleave_fill(filtered, count);
-                }
-                let mut eligible = filtered;
-                if mode == RadioMode::Discover {
-                    let mut unheard: Vec<Track> = eligible
-                        .iter()
-                        .filter(|t| !is_familiar_track(t, &sctx.prof, &sctx.stats))
-                        .cloned()
-                        .collect();
-                    if interleaved_capacity(&unheard, count, 2) < count {
-                        for t in self.scoped_external_candidates(
-                            user_id,
-                            &sctx,
-                            &scope,
-                            &seen_ids,
-                            &seen_keys,
-                            false,
-                            count * 2,
-                        ) {
-                            let key = t.song_key();
-                            if seen_ids.insert(t.id.clone()) && seen_keys.insert(key) {
-                                unheard.push(t);
-                            }
-                        }
-                    }
-                    if !unheard.is_empty() {
-                        eligible = unheard;
-                    }
-                }
-                let total = eligible.len().max(1) as f64;
-                let n_w = self.neural_blend_weight(0.55, &sctx);
-                let n_scores = if user_id > 0 && n_w > 0.0 {
-                    self.neural_scores(user_id, &[s.clone()], None, &[], &[], &eligible)
-                } else {
-                    Vec::new()
-                };
-                let score_mode = match mode {
-                    RadioMode::Discover => ScoreMode::Discover,
-                    RadioMode::Default | RadioMode::Familiar => ScoreMode::Supermix,
-                };
-                let mut scored: Vec<(f64, Track)> = eligible
+                let cands: Vec<VerifiedCandidate> = filtered
                     .into_iter()
-                    .enumerate()
-                    .map(|(idx, t)| {
-                        let sim_prior = ((total - idx as f64) / total) * 4.5;
-                        let user_fit = if user_id > 0 {
-                            score_track_core(&t, &sctx.prof, &sctx.stats, score_mode) * 0.45
-                                + n_scores.get(idx).copied().unwrap_or(0.0) * n_w
-                        } else {
-                            0.0
-                        };
-                        let mode_adj = match mode {
-                            RadioMode::Familiar => {
-                                let st = sctx.stats.get(&t.id).copied().unwrap_or_default();
-                                let mut b = 0.0;
-                                if is_familiar_track(&t, &sctx.prof, &sctx.stats) {
-                                    b += 12.0;
-                                }
-                                if st.play_count > 0 {
-                                    b += (st.play_count as f64).min(5.0) * 0.4;
-                                }
-                                b
-                            }
-                            RadioMode::Discover => {
-                                if is_familiar_track(&t, &sctx.prof, &sctx.stats) {
-                                    -8.0
-                                } else {
-                                    1.2
-                                }
-                            }
-                            RadioMode::Default => {
-                                default_radio_variety_jitter() - play_count_fatigue(&t, &sctx)
-                            }
-                        };
-                        let temp_recent_penalty = recent_penalties.penalty_for(&t);
-                        (sim_prior + user_fit + mode_adj - temp_recent_penalty, t)
+                    .map(|t| VerifiedCandidate {
+                        track: t,
+                        trust: CandidateTrust::VerifiedGraph,
+                        corroborated: false,
                     })
                     .collect();
-                if !scored.is_empty() {
-                    if mode == RadioMode::Default {
-                        let mut unheard_scored: Vec<(f64, Track)> = Vec::new();
-                        let mut familiar_scored: Vec<(f64, Track)> = Vec::new();
-                        let mut recent_scored: Vec<(f64, Track)> = Vec::new();
-                        for (score, t) in scored {
-                            if recent_penalties.penalty_for(&t) > 0.5 {
-                                recent_scored.push((score, t));
-                            } else if is_familiar_track(&t, &sctx.prof, &sctx.stats) {
-                                familiar_scored.push((score, t));
-                            } else {
-                                unheard_scored.push((score, t));
-                            }
-                        }
-                        unheard_scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-                        familiar_scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-                        recent_scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-                        let mut woven = interleave_fresh_and_familiar(
-                            unheard_scored.into_iter().map(|(_, t)| t).collect(),
-                            familiar_scored.into_iter().map(|(_, t)| t).collect(),
-                            2,
-                        );
-                        woven.extend(recent_scored.into_iter().map(|(_, t)| t));
-                        return dedup_and_interleave_fill_with_min_cap(woven, count, 1);
-                    }
-                    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-                    let ranked: Vec<Track> = scored.into_iter().map(|(_, t)| t).collect();
-                    return dedup_and_interleave_fill(ranked, count);
-                }
+                return self.rank_verified_radio_pool(
+                    user_id,
+                    s,
+                    &sctx,
+                    &recent_penalties,
+                    cands,
+                    count,
+                    mode,
+                );
             }
+
             let scoped_fallback: Vec<Track> = match mode {
                 RadioMode::Discover => self.scoped_external_candidates(
                     user_id,
                     &sctx,
-                    &scope,
+                    scope,
                     exclude_ids,
                     &excluded_keys,
                     false,
@@ -7978,7 +9783,7 @@ impl TasteEngine {
                 RadioMode::Familiar => self.scoped_external_candidates(
                     user_id,
                     &sctx,
-                    &scope,
+                    scope,
                     exclude_ids,
                     &excluded_keys,
                     true,
@@ -7994,9 +9799,11 @@ impl TasteEngine {
                     })
                     .collect(),
             };
-            if !scoped_fallback.is_empty() || scope.topic_key.is_some() || !scope.genres.is_empty() {
-                return self.rank_fallback_with_recent(scoped_fallback, &recent_penalties, count);
-            }
+            // A seeded radio must stay in the seed's neighborhood. Never fall through
+            // to the unscoped seedless mix below — that pulls the listener's global
+            // favorites (old holiday/jazz records) into a specific artist's radio when
+            // the seed has little or no related catalog/live material.
+            return self.rank_fallback_with_recent(scoped_fallback, &recent_penalties, count);
         }
         let picks: Vec<Track> = match mode {
             RadioMode::Discover => {
@@ -8004,7 +9811,9 @@ impl TasteEngine {
                     .discover_weekly(user_id, (count * 4).max(72))
                     .into_iter()
                     .filter(|t| {
-                        !exclude_ids.contains(&t.id) && !excluded_keys.contains(&t.song_key())
+                        !exclude_ids.contains(&t.id)
+                            && !excluded_keys.contains(&t.song_key())
+                            && !is_familiar_track(t, &sctx.prof, &sctx.stats)
                     })
                     .collect();
                 if interleaved_capacity(&disc, count, 2) < count {
@@ -8144,7 +9953,7 @@ impl TasteEngine {
                 let mut woven = interleave_fresh_and_familiar(
                     unheard_scored.into_iter().map(|(_, t)| t).collect(),
                     familiar_scored.into_iter().map(|(_, t)| t).collect(),
-                    2,
+                    1,
                 );
                 woven.extend(recent_scored.into_iter().map(|(_, t)| t));
                 return dedup_and_interleave_fill_with_min_cap(woven, count, 1);
@@ -9046,12 +10855,22 @@ fn compose_coherent_mix(
         }
     }
 
+    let strict_query_topic = strict_topic_for_text(&intent.normalized);
     pool.retain(|t| {
         if is_hidden_track(t, &sctx.prof) || is_strongly_disliked(t, &sctx.prof, &sctx.stats) {
             return false;
         }
         if is_junk_track_for_query(t, &intent.normalized)
             || is_mix_clutter_track(t, &intent.normalized)
+        {
+            return false;
+        }
+        if let Some(topic) = strict_query_topic {
+            if !track_is_strict_topic_track(t, topic) {
+                return false;
+            }
+        } else if !is_entity
+            && (track_matches_topic(t, "christmas") || track_matches_topic(t, "halloween"))
         {
             return false;
         }
@@ -9545,7 +11364,7 @@ fn collab_artist_slugs(artist: &str) -> Vec<String> {
             vec![chunk]
         };
         for p in parts {
-            let s = slug(&primary_artist(p));
+            let s = crate::models::artist_taste_key(p);
             if s.len() >= 2 && !slugs.contains(&s) {
                 slugs.push(s);
             }
@@ -9561,7 +11380,7 @@ fn collab_artist_slugs(artist: &str) -> Vec<String> {
 fn apply_track_affinity_delta(prof: &mut TasteProfile, t: &Track, w: f64, playlist_layer: bool) {
     let artist_id = t.artist_id();
     let has_ext_id = artist_id.starts_with("ar:dz:") || artist_id.starts_with("ar:ytm:");
-    let a_key = slug(&primary_artist(&t.artist));
+    let a_key = crate::models::artist_taste_key(&t.artist);
     let collab_slugs = collab_artist_slugs(&t.artist);
     if playlist_layer {
         if has_ext_id {
@@ -9627,7 +11446,7 @@ fn apply_track_affinity_delta(prof: &mut TasteProfile, t: &Track, w: f64, playli
 fn build_track_affinities(t: &Track, prof: &TasteProfile) -> TrackAffinities {
     let artist_id = t.artist_id();
     let has_ext_id = artist_id.starts_with("ar:dz:") || artist_id.starts_with("ar:ytm:");
-    let artist_slug = slug(&primary_artist(&t.artist));
+    let artist_slug = crate::models::artist_taste_key(&t.artist);
     let ext_provider_conflict = |ext_id: &str, slug_key: &str| -> bool {
         let Some(known) = prof.artist_slug_ext_ids.get(slug_key) else {
             return false;
@@ -10489,6 +12308,7 @@ enum LlmMixKind {
     Thematic,
 }
 
+#[derive(Debug)]
 pub(crate) struct SceneFamily {
     pub key: &'static str,
     pub title_triggers: &'static [&'static str],
@@ -11415,7 +13235,7 @@ fn compute_taste_alignment(
     prof: &TasteProfile,
     fctx: &TrackAffinities,
 ) -> TasteAlignment {
-    let artist_slug = slug(&primary_artist(&t.artist));
+    let artist_slug = crate::models::artist_taste_key(&t.artist);
     let (rel_a, rel_t) = if fctx.artist_affinity < -0.2 {
         (0.0, 0.0)
     } else {
@@ -12666,9 +14486,33 @@ fn interleaved_capacity(tracks: &[Track], limit: usize, max_per_artist: usize) -
     total
 }
 
+fn is_radio_tribute_or_novelty_clutter(seed: &Track, t: &Track) -> bool {
+    let seed_low = format!("{} {} {}", seed.title, seed.artist, seed.album).to_lowercase();
+    let cand_low = format!("{} {} {}", t.title, t.artist, t.album).to_lowercase();
+    const CLUTTER_MARKERS: &[&str] = &[
+        "karaoke",
+        "tribute to",
+        "originally performed",
+        "made famous by",
+        "music box",
+        "lullaby version",
+        "lullaby renditions",
+        "8-bit",
+        "chiptune",
+        "piano cover",
+        "acoustic cover",
+        "jazz quartett",
+        "cover band",
+        "soundalike",
+    ];
+    CLUTTER_MARKERS
+        .iter()
+        .any(|m| cand_low.contains(m) && !seed_low.contains(m))
+}
+
 fn default_radio_variety_jitter() -> f64 {
     use rand::Rng;
-    rand::thread_rng().gen_range(0.0..1.4)
+    rand::thread_rng().gen_range(0.0..0.45)
 }
 
 fn play_count_fatigue(t: &Track, sctx: &ScoringContext) -> f64 {
@@ -12683,7 +14527,7 @@ fn play_count_fatigue(t: &Track, sctx: &ScoringContext) -> f64 {
     if plays <= 0.0 {
         0.0
     } else {
-        (plays.ln_1p() * 0.9).min(2.8)
+        (plays.ln_1p() * 0.35).min(1.0)
     }
 }
 
@@ -13123,6 +14967,93 @@ fn parse_rank_bonus(meta: &str) -> f64 {
 
 /// Deezer album IDs worth fetching full track lists for, deduplicated and
 /// bounded so a large discography cannot spawn unbounded requests.
+/// Records `key` as checked now and returns true, unless it was already
+/// checked within the last `ttl_secs`.
+fn claim_recheck_slot(
+    checked: &std::sync::Mutex<HashMap<String, i64>>,
+    key: &str,
+    ttl_secs: i64,
+) -> bool {
+    let now = Utc::now().timestamp();
+    let mut guard = checked.lock().unwrap_or_else(|p| p.into_inner());
+    if guard.len() > 2048 {
+        guard.retain(|_, ts| now - *ts < ttl_secs);
+    }
+    if guard.get(key).is_some_and(|&ts| now - ts < ttl_secs) {
+        return false;
+    }
+    guard.insert(key.to_string(), now);
+    true
+}
+
+/// Everything an artist page shows.
+pub struct ArtistPage {
+    pub artist: ArtistSummary,
+    pub tracks: Vec<Track>,
+    pub albums: Vec<AlbumSummary>,
+    pub related: Vec<ArtistSummary>,
+    pub related_tracks: Vec<Track>,
+}
+
+/// Drops the anchor artist's own songs from a related-tracks pool and
+/// interleaves what's left by artist.
+fn filter_artist_related_pool(
+    pool: Vec<Track>,
+    anchor: &ArtistSummary,
+    anchor_tracks: &[Track],
+    limit: usize,
+) -> Vec<Track> {
+    let anchor_slug = slug(&primary_artist(&anchor.name));
+    let anchor_keys: HashSet<String> = anchor_tracks.iter().map(|t| t.song_key()).collect();
+    let filtered: Vec<Track> = pool
+        .into_iter()
+        .filter(|t| {
+            let ts = slug(&primary_artist(&t.artist));
+            !ts.is_empty()
+                && ts != anchor_slug
+                && !is_same_or_featured_artist(&t.artist, &anchor.name)
+                && !anchor_keys.contains(&t.song_key())
+        })
+        .collect();
+    dedup_and_interleave(filtered, limit, 2)
+}
+
+/// Artists with fewer tracks than this get topped up from YTM/Deezer search.
+const ARTIST_SUPPLEMENT_BELOW_TRACKS: usize = 15;
+
+/// Below this many tracks the artist page waits for the search supplement and
+/// Soulseek probe; otherwise they run in the background for the next visit.
+const ARTIST_BLOCKING_BELOW_TRACKS: usize = 5;
+
+/// A background search supplement runs at most this often per artist.
+const ARTIST_SUPPLEMENT_RECHECK_SECS: i64 = 1800;
+
+/// How long an artist page waits on Deezer album fetches before answering with
+/// what it has; fetches still running finish and persist in the background.
+const ARTIST_ALBUM_WALK_BUDGET: std::time::Duration = std::time::Duration::from_millis(2500);
+
+/// Walked albums are re-fetched after this long, to pick up catalogue changes.
+const ALBUM_WALK_TTL_SECS: i64 = 14 * 24 * 60 * 60;
+
+fn album_walk_key(deezer_album_id: &str) -> String {
+    format!("dz:album_walk:{}", deezer_album_id.trim())
+}
+
+/// Records that every track of a Deezer album has been stored.
+fn mark_album_walked(store: &Store, deezer_album_id: &str) {
+    store.kv_set(
+        &album_walk_key(deezer_album_id),
+        &Utc::now().timestamp().to_string(),
+    );
+}
+
+fn album_walk_is_fresh(store: &Store, deezer_album_id: &str, now: i64) -> bool {
+    store
+        .kv_get(&album_walk_key(deezer_album_id))
+        .and_then(|v| v.parse::<i64>().ok())
+        .is_some_and(|at| now - at < ALBUM_WALK_TTL_SECS)
+}
+
 fn artist_album_ids(albums: &[AlbumSummary], limit: usize) -> Vec<String> {
     let mut seen = HashSet::new();
     albums
@@ -13247,6 +15178,835 @@ mod tests {
 
         assert!(out.iter().any(|t| t.id == "ytm:related"));
         assert!(!out.iter().any(|t| t.id == "dz:unrelated"));
+    }
+
+    #[test]
+    fn radio_catalog_supplement_excludes_unrelated_noise_when_radio_empty() {
+        let store = Store::open_memory().unwrap();
+        let sources = SourceRegistry::new(
+            crate::sources::deezer::DeezerSource::new(),
+            crate::sources::ytm::YtmSource::new(),
+            crate::sources::archive::ArchiveSource::new(),
+            Arc::new(crate::sources::local::LocalSource::new(store.clone(), vec![])),
+            crate::sources::soulseek::SoulseekSource::new(store.clone(), std::env::temp_dir()),
+        );
+        let taste = TasteEngine::new(store.clone(), sources);
+
+        // Romanized J-pop seed with no genre and the legacy default mood — the exact
+        // shape that used to let unrelated library tracks flood the radio when live
+        // sources returned nothing.
+        let seed = Track {
+            id: "ytm:yoasobi-idol".into(),
+            source: "ytm".into(),
+            title: "Idol".into(),
+            artist: "YOASOBI".into(),
+            moods: "upbeat,chill".into(),
+            ..Default::default()
+        };
+        let related = Track {
+            id: "ytm:yoasobi-night".into(),
+            source: "ytm".into(),
+            title: "Racing into the Night".into(),
+            artist: "YOASOBI".into(),
+            moods: "upbeat,chill".into(),
+            ..Default::default()
+        };
+        // Holiday compilation track sharing the default mood (legacy collision case).
+        let christmas = Track {
+            id: "dz:christmas".into(),
+            source: "deezer".into(),
+            title: "All I Want for Christmas Is You".into(),
+            artist: "Mariah Carey".into(),
+            moods: "upbeat,chill".into(),
+            bitrate: 1411,
+            format: "flac".into(),
+            ..Default::default()
+        };
+        // Unrelated old jazz record, high quality.
+        let judith = Track {
+            id: "dz:judith".into(),
+            source: "deezer".into(),
+            title: "Something from 2005".into(),
+            artist: "Judith Owen".into(),
+            genre: "Jazz".into(),
+            moods: "chill".into(),
+            bitrate: 1411,
+            format: "flac".into(),
+            ..Default::default()
+        };
+        store
+            .upsert_tracks(&[seed.clone(), related.clone(), christmas, judith])
+            .unwrap();
+
+        // Live radio yielded nothing, so the supplement starts from an empty pool.
+        let mut seen: HashSet<String> = HashSet::from([seed.song_key()]);
+        let mut out: Vec<Track> = Vec::new();
+        taste.supplement_radio_from_catalog(&seed, 10, &mut seen, &mut out);
+
+        assert!(out.iter().any(|t| t.id == "ytm:yoasobi-night"));
+        assert!(!out.iter().any(|t| t.id == "dz:christmas"));
+        assert!(!out.iter().any(|t| t.id == "dz:judith"));
+    }
+
+    #[tokio::test]
+    async fn carol_seed_with_sparse_tags_keeps_non_holiday_standards_out() {
+        let store = Store::open_memory().unwrap();
+        let (u, _) = store.authenticate_or_create_user("caroluser", "pw").unwrap();
+        let sources = SourceRegistry::new(
+            crate::sources::deezer::DeezerSource::new(),
+            crate::sources::ytm::YtmSource::new(),
+            crate::sources::archive::ArchiveSource::new(),
+            Arc::new(crate::sources::local::LocalSource::new(store.clone(), vec![])),
+            crate::sources::soulseek::SoulseekSource::new(store.clone(), std::env::temp_dir()),
+        );
+        let taste = TasteEngine::new(store.clone(), sources);
+
+        let mk = |id: &str, title: &str, genre: &str| Track {
+            id: id.into(),
+            source: "local".into(),
+            title: title.into(),
+            artist: "Frank Sinatra".into(),
+            genre: genre.into(),
+            bitrate: 900,
+            duration: 200,
+            ..Default::default()
+        };
+        // Carol seed with NO album/genre/mood tags: only the title can signal Christmas.
+        let seed = mk("loc:carol-seed", "It Came Upon a Midnight Clear", "");
+        // Non-holiday Sinatra standards (same artist, so the catalog supplement pulls them).
+        let standards = vec![
+            mk("loc:std-1", "Fly Me to the Moon", "Jazz"),
+            mk("loc:std-2", "My Way", "Pop"),
+            mk("loc:std-3", "Strangers in the Night", "Jazz"),
+            mk("loc:std-4", "That's Life", "Pop"),
+        ];
+        let holiday = vec![
+            mk("loc:xmas-1", "The Christmas Song", "Holiday"),
+            mk("loc:xmas-2", "White Christmas", "Holiday"),
+        ];
+        let mut all = vec![seed.clone()];
+        all.extend(standards.iter().cloned());
+        all.extend(holiday.iter().cloned());
+        store.upsert_tracks(&all).unwrap();
+
+        let upcoming = taste
+            .radio_next_tracks_with_mode(u.id, Some(&seed), &HashSet::new(), &[], 8, RadioMode::Default)
+            .await;
+        let ids: Vec<&str> = upcoming.iter().map(|t| t.id.as_str()).collect();
+        for std in &standards {
+            assert!(
+                !ids.contains(&std.id.as_str()),
+                "Carol radio leaked non-holiday standard {}: {:?}",
+                std.title,
+                ids
+            );
+        }
+        assert!(
+            upcoming.iter().all(|t| track_matches_topic(t, "christmas")),
+            "Carol radio should stay on the Christmas topic: {:?}",
+            ids
+        );
+    }
+
+    #[test]
+    fn genreless_romanized_seed_recovers_artist_genre_and_scopes_out_drift() {
+        let store = Store::open_memory().unwrap();
+        let sources = SourceRegistry::new(
+            crate::sources::deezer::DeezerSource::new(),
+            crate::sources::ytm::YtmSource::new(),
+            crate::sources::archive::ArchiveSource::new(),
+            Arc::new(crate::sources::local::LocalSource::new(store.clone(), vec![])),
+            crate::sources::soulseek::SoulseekSource::new(store.clone(), std::env::temp_dir()),
+        );
+        let taste = TasteEngine::new(store.clone(), sources);
+
+        // The catalog already knows YOASOBI is J-Pop (from other enriched tracks).
+        let tagged = Track {
+            id: "ytm:yoasobi-gunjo".into(),
+            source: "ytm".into(),
+            title: "Gunjo".into(),
+            artist: "YOASOBI".into(),
+            genre: "J-Pop".into(),
+            ..Default::default()
+        };
+        // Off-scene live-radio drift that must not leak into the seed's radio.
+        let asap = Track {
+            id: "ytm:asap-sicko".into(),
+            source: "ytm".into(),
+            title: "Sicko Mode".into(),
+            artist: "A$AP Rocky".into(),
+            genre: "Hip-Hop".into(),
+            ..Default::default()
+        };
+        store.upsert_tracks(&[tagged.clone(), asap.clone()]).unwrap();
+
+        // The actual seed is a sparse YTM rip: romanized title, no genre tag.
+        let seed = Track {
+            id: "ytm:yoasobi-idol".into(),
+            source: "ytm".into(),
+            title: "Idol".into(),
+            artist: "YOASOBI".into(),
+            ..Default::default()
+        };
+        let enriched = taste.enrich_seed_for_scope(&seed);
+        assert!(
+            !enriched.genre.trim().is_empty(),
+            "seed genre should be recovered from the artist's known genres"
+        );
+
+        let scope = RadioScope::from_seed(&enriched, &[tagged, asap.clone()]);
+        assert!(
+            scope.is_off_topic_or_clashing(&asap),
+            "A$AP Rocky should be off-scope for a J-Pop YOASOBI seed"
+        );
+        assert!(!scope.matches_external_candidate(&asap));
+    }
+
+    #[test]
+    fn radio_scope_stays_in_seed_language_scene() {
+        let mk = |id: &str, title: &str, artist: &str, genre: &str| Track {
+            id: id.into(),
+            source: "ytm".into(),
+            title: title.into(),
+            artist: artist.into(),
+            genre: genre.into(),
+            ..Default::default()
+        };
+        let wham = mk("ytm:wham", "Careless Whisper", "Wham!", "Pop");
+        let kana = mk("ytm:kana", "ドライフラワー", "優里", "");
+        let kanji = mk("ytm:kanji", "感電", "米津玄師", "");
+        let city_pop = mk("ytm:citypop", "Plastic Love", "Mariya Takeuchi", "City Pop");
+        let untagged_neighbor = mk("ytm:neighbor", "Mayonaka no Door", "Mariya Takeuchi", "");
+
+        // Kana seed locks the Japanese scene even when Western pop shows up in sims.
+        let seed = mk("ytm:seed", "夜に駆ける", "YOASOBI", "");
+        let sims = vec![kana.clone(), kanji.clone(), city_pop.clone(), wham.clone()];
+        let scope = RadioScope::from_seed(&seed, &sims);
+        assert_eq!(scope.scene.map(|f| f.key), Some("japanese"));
+        assert!(scope.is_off_topic_or_clashing(&wham));
+        assert!(!scope.is_off_topic_or_clashing(&kana));
+        assert!(!scope.is_off_topic_or_clashing(&kanji));
+        assert!(!scope.is_off_topic_or_clashing(&city_pop));
+        // Neighborhood artist established via an on-scene track keeps untagged tracks.
+        assert!(!scope.is_off_topic_or_clashing(&untagged_neighbor));
+        assert!(!scope.matches_external_candidate(&wham));
+        assert!(scope.matches_external_candidate(&untagged_neighbor));
+        assert!(!scope.related_artists.contains(&slug("Wham!")));
+
+        // Romanized seed with no genre: Japanese-majority neighborhood still locks.
+        let rom_seed = mk("ytm:rom", "Stay With Me", "Miki Matsubara", "");
+        let rom_sims = vec![
+            kana.clone(),
+            kanji.clone(),
+            mk("ytm:j3", "真夜中のドア", "松原みき", ""),
+            wham.clone(),
+        ];
+        let rom_scope = RadioScope::from_seed(&rom_seed, &rom_sims);
+        assert_eq!(rom_scope.scene.map(|f| f.key), Some("japanese"));
+        assert!(rom_scope.is_off_topic_or_clashing(&wham));
+
+        // Kanji-only seed stays in the CJK realm via kana neighborhood evidence.
+        let kanji_seed = mk("ytm:kseed", "Lemon", "米津玄師", "");
+        let kanji_scope = RadioScope::from_seed(&kanji_seed, &[kana.clone(), kanji.clone(), city_pop.clone()]);
+        assert_eq!(kanji_scope.scene.map(|f| f.key), Some("japanese"));
+        assert!(kanji_scope.is_off_topic_or_clashing(&wham));
+
+        // Explicit scene genre on a romanized seed locks too.
+        let genre_seed = mk("ytm:gseed", "Plastic Love", "Mariya Takeuchi", "J-Pop");
+        let genre_scope = RadioScope::from_seed(&genre_seed, &[wham.clone()]);
+        assert_eq!(genre_scope.scene.map(|f| f.key), Some("japanese"));
+        assert!(genre_scope.is_off_topic_or_clashing(&wham));
+
+        // K-pop seed locks Korean and rejects Japanese tracks.
+        let k_seed = mk("ytm:kpop", "Dynamite", "BTS", "");
+        let k_sims = vec![
+            mk("ytm:k1", "봄날", "BTS", ""),
+            mk("ytm:k2", "사랑을 했다", "iKON", ""),
+            mk("ytm:k3", "빨간 맛", "Red Velvet", ""),
+        ];
+        let k_scope = RadioScope::from_seed(&k_seed, &k_sims);
+        assert_eq!(k_scope.scene.map(|f| f.key), Some("korean"));
+        assert!(k_scope.is_off_topic_or_clashing(&kana));
+        assert!(k_scope.is_off_topic_or_clashing(&wham));
+
+        // Western seed with Western neighborhood stays unrestricted.
+        let w_seed = mk("ytm:wseed", "Wake Me Up Before You Go-Go", "Wham!", "Pop");
+        let w_sims = vec![
+            mk("ytm:w1", "Faith", "George Michael", "Pop"),
+            wham.clone(),
+        ];
+        let w_scope = RadioScope::from_seed(&w_seed, &w_sims);
+        assert!(w_scope.scene.is_none());
+        assert!(!w_scope.is_off_topic_or_clashing(&wham));
+    }
+
+    #[test]
+    fn genre_locked_scope_rejects_untagged_off_genre_drift() {
+        let mk = |id: &str, title: &str, artist: &str, genre: &str| Track {
+            id: id.into(),
+            source: "ytm".into(),
+            title: title.into(),
+            artist: artist.into(),
+            genre: genre.into(),
+            ..Default::default()
+        };
+        let seed = mk("ytm:seed", "Neon Skyline", "Pulse Array", "Electronic");
+        let scope = RadioScope::from_seed(&seed, &[]);
+        assert!(!scope.genres.is_empty());
+        assert!(scope.scene.is_none());
+
+        // `has_genre_clash` treats untagged tracks as neutral, which used to let
+        // sparse live-radio results from unrelated artists become the odd ones out.
+        let tagged_rap = mk("ytm:rap", "Sicko Mode", "A$AP Rocky", "Hip-Hop");
+        let untagged_rap = mk("ytm:rap2", "Money Trees", "Kendrick Lamar", "");
+        assert!(scope.is_off_topic_or_clashing(&tagged_rap));
+        assert!(
+            scope.is_off_topic_or_clashing(&untagged_rap),
+            "untagged off-genre live-radio drift must not pass a genre-locked scope"
+        );
+        assert!(!scope.matches_external_candidate(&untagged_rap));
+        assert!(scope
+            .filter_tracks(vec![tagged_rap, untagged_rap.clone()])
+            .is_empty());
+
+        // An untagged track from the seed's own artist is still trusted.
+        let own = mk("ytm:own", "B-Side", "Pulse Array", "");
+        assert!(!scope.is_off_topic_or_clashing(&own));
+        assert!(scope.matches_external_candidate(&own));
+
+        // A drifted neighborhood must not register new "related" artists either.
+        let drifted_scope = RadioScope::from_seed(&seed, &[untagged_rap.clone()]);
+        assert!(!drifted_scope.related_artists.contains(&slug("Kendrick Lamar")));
+
+        // A scene lock independently confirms on-scene untagged neighbors.
+        let jp_seed = mk("ytm:jpseed", "夜に駆ける", "YOASOBI", "J-Pop");
+        let jp_scope = RadioScope::from_seed(&jp_seed, &[]);
+        assert_eq!(jp_scope.scene.map(|f| f.key), Some("japanese"));
+        let kana = mk("ytm:kana", "ドライフラワー", "優里", "");
+        assert!(!jp_scope.is_off_topic_or_clashing(&kana));
+        assert!(jp_scope.is_off_topic_or_clashing(&untagged_rap));
+    }
+
+    #[test]
+    fn western_anisong_cover_is_off_scope_for_a_japanese_radio() {
+        let mk = |id: &str, title: &str, artist: &str, genre: &str| Track {
+            id: id.into(),
+            source: "ytm".into(),
+            title: title.into(),
+            artist: artist.into(),
+            genre: genre.into(),
+            ..Default::default()
+        };
+        // Romanized ZUTOMAYO seed whose scene only the artist's own discography proves.
+        let seed = mk("ytm:seed", "Byoushin wo Kamu", "ZUTOMAYO", "");
+        let catalog = vec![
+            mk("ytm:c1", "秒針を噛む", "ZUTOMAYO", ""),
+            mk("ytm:c2", "勘冴えて悔しいよ", "ZUTOMAYO", ""),
+        ];
+        let scope = RadioScope::from_seed_with_catalog(&seed, &[], &catalog);
+        assert_eq!(scope.scene.map(|f| f.key), Some("japanese"));
+
+        // Jonathan Young's English cover of MOB CHOIR "99" (Mob Psycho 100): the
+        // metadata says anime but it is not Japanese music.
+        for genre in ["Anime", "Rock", ""] {
+            let cover = mk("ytm:cover-99", "99", "Jonathan Young, MOB CHOIR", genre);
+            assert!(
+                scope.is_off_topic_or_clashing(&cover),
+                "anime cover tagged '{genre}' must stay out of a Japanese radio"
+            );
+            assert!(!scope.matches_external_candidate(&cover));
+        }
+
+        // Genuine Japanese neighbours stay in.
+        let kana = mk("ytm:kana", "ドライフラワー", "優里", "");
+        assert!(!scope.is_off_topic_or_clashing(&kana));
+        let jrock = mk("ytm:jrock", "Teenage Forever", "yonige", "J-Rock");
+        assert!(!scope.is_off_topic_or_clashing(&jrock));
+    }
+
+    #[test]
+    fn scope_filter_keeps_no_off_scope_track_even_when_every_candidate_drifts() {
+        let mk = |id: &str, genre: &str| Track {
+            id: id.into(),
+            source: "ytm".into(),
+            title: format!("Song {id}"),
+            artist: "Drift Artist".into(),
+            genre: genre.into(),
+            ..Default::default()
+        };
+        let seed = mk("seed", "Electronic");
+        let scope = RadioScope::from_seed(&seed, &[]);
+        let drift: Vec<Track> = (0..4).map(|i| mk(&format!("drift-{i}"), "Heavy Metal")).collect();
+        // The old code kept the whole pool when the on-scope subset was empty.
+        assert!(
+            scope.filter_tracks(drift.clone()).is_empty(),
+            "a genre-only scope must drop every off-genre candidate"
+        );
+        // An empty scope (seedless radio) is intentionally left unrestricted.
+        assert_eq!(RadioScope::default().filter_tracks(drift).len(), 4);
+    }
+
+    #[test]
+    fn romanized_seed_recovers_scene_from_artist_catalog_discography() {
+        let mk = |id: &str, title: &str, artist: &str, genre: &str| Track {
+            id: id.into(),
+            source: "ytm".into(),
+            title: title.into(),
+            artist: artist.into(),
+            genre: genre.into(),
+            ..Default::default()
+        };
+        // Romanized seed and romanized live neighborhood: scene detection alone fails.
+        let seed = mk("ytm:seed", "Byoushin wo Kamu", "ZUTOMAYO", "");
+        let rom_sims = vec![
+            mk("ytm:r1", "Kansaeki", "ZUTOMAYO", ""),
+            mk("ytm:r2", "Tadashiku Narenai", "ZUTOMAYO", ""),
+        ];
+        assert!(detect_seed_scene(&seed, &rom_sims).is_none());
+
+        // The artist's catalog discography carries Japanese titles.
+        let catalog = vec![
+            mk("ytm:c1", "秒針を噛む", "ZUTOMAYO", ""),
+            mk("ytm:c2", "勘冴えて悔しいよ", "ZUTOMAYO", ""),
+            mk("ytm:c3", "正しくなれない", "ZUTOMAYO", ""),
+        ];
+        let scope = RadioScope::from_seed_with_catalog(&seed, &rom_sims, &catalog);
+        assert_eq!(scope.scene.map(|f| f.key), Some("japanese"));
+
+        // Off-scene American rap drift (tagged and untagged) is now blocked.
+        let rap = mk("ytm:rap", "Sicko Mode", "A$AP Rocky", "Hip-Hop");
+        let untagged_rap = mk("ytm:rap2", "Money Trees", "Kendrick Lamar", "");
+        assert!(scope.is_off_topic_or_clashing(&rap));
+        assert!(scope.is_off_topic_or_clashing(&untagged_rap));
+        assert!(!scope.matches_external_candidate(&rap));
+        assert!(!scope.matches_external_candidate(&untagged_rap));
+        // On-scene Japanese neighbors are not treated as off-topic drift.
+        let kana = mk("ytm:k", "ドライフラワー", "優里", "");
+        assert!(!scope.is_off_topic_or_clashing(&kana));
+
+        // A scene genre cue in the discography also locks (no script needed).
+        let tagged_catalog = vec![mk("ytm:t1", "Idol", "YOASOBI", "J-Pop")];
+        assert_eq!(
+            infer_artist_catalog_scene(&tagged_catalog).map(|f| f.key),
+            Some("japanese")
+        );
+        // A Western discography must not lock any scene.
+        let western_catalog = vec![
+            mk("ytm:w1", "Faith", "George Michael", "Pop"),
+            mk("ytm:w2", "Careless Whisper", "Wham!", "Pop"),
+        ];
+        assert!(infer_artist_catalog_scene(&western_catalog).is_none());
+    }
+
+    #[tokio::test]
+    async fn romanized_jpop_seed_radio_blocks_american_rap_drift() {
+        let store = Store::open_memory().unwrap();
+        let (u, _) = store.authenticate_or_create_user("zutomayo_rap_drift", "pw").unwrap();
+        let sources = SourceRegistry::new(
+            crate::sources::deezer::DeezerSource::new(),
+            crate::sources::ytm::YtmSource::new(),
+            crate::sources::archive::ArchiveSource::new(),
+            Arc::new(crate::sources::local::LocalSource::new(store.clone(), vec![])),
+            crate::sources::soulseek::SoulseekSource::new(store.clone(), std::env::temp_dir()),
+        );
+        let taste = TasteEngine::new(store.clone(), sources);
+
+        let mk = |id: &str, title: &str, artist: &str, genre: &str| Track {
+            id: id.into(),
+            source: "local".into(),
+            title: title.into(),
+            artist: artist.into(),
+            album: format!("{artist} Album"),
+            genre: genre.into(),
+            moods: "upbeat".into(),
+            duration: 210,
+            bitrate: 900,
+            ..Default::default()
+        };
+
+        // Fictional romanized J-pop act whose catalog discography has Japanese titles.
+        let seed = mk("loc:seed", "Midnight Run", "Yozora Signal", "");
+        let mut tracks = vec![seed.clone()];
+        for (i, title) in ["秒針を噛む", "勘冴えて悔しいよ", "正しくなれない", "夜に駆ける"].iter().enumerate() {
+            tracks.push(mk(&format!("loc:jpop-{i}"), title, "Yozora Signal", "J-Pop"));
+        }
+        // Off-scene American rap that must not drift into the upcoming queue.
+        let rap = vec![
+            mk("loc:rap-0", "Sicko Mode", "A$AP Rocky", "Hip-Hop"),
+            mk("loc:rap-1", "Money Trees", "Kendrick Lamar", "Hip-Hop"),
+            mk("loc:rap-2", "HUMBLE.", "Kendrick Lamar", ""),
+        ];
+        tracks.extend(rap.iter().cloned());
+        store.upsert_tracks(&tracks).unwrap();
+        for i in 0..4 {
+            let tid = format!("loc:jpop-{i}");
+            taste.record_event(u.id, &tid, "play", 1.0);
+            taste.record_event(u.id, &tid, "complete", 1.0);
+            store.star_track(u.id, &tid).unwrap();
+        }
+        taste.mark_taste_dirty(u.id);
+
+        for mode in [RadioMode::Default, RadioMode::Familiar, RadioMode::Discover] {
+            let next = taste
+                .radio_next_tracks_with_mode(u.id, Some(&seed), &HashSet::new(), &[], 18, mode)
+                .await;
+            assert!(!next.is_empty(), "{mode:?} radio should not be empty");
+            assert!(
+                !next.iter().any(|t| rap.iter().any(|r| r.song_key() == t.song_key())),
+                "{mode:?} radio leaked American rap: {:?}",
+                next.iter()
+                    .map(|t| format!("{}: {}", t.id, t.title))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn verified_neighborhood_drops_uncorroborated_ytm_drift_and_blocks_global_library_leaks() {
+        let store = Store::open_memory().unwrap();
+        let (u, _) = store.authenticate_or_create_user("mga_verified", "pw").unwrap();
+        let sources = SourceRegistry::new(
+            crate::sources::deezer::DeezerSource::new(),
+            crate::sources::ytm::YtmSource::new(),
+            crate::sources::archive::ArchiveSource::new(),
+            Arc::new(crate::sources::local::LocalSource::new(store.clone(), vec![])),
+            crate::sources::soulseek::SoulseekSource::new(store.clone(), std::env::temp_dir()),
+        );
+        let taste = TasteEngine::new(store.clone(), sources);
+
+        let mk = |id: &str, title: &str, artist: &str, genre: &str, year: i32| Track {
+            id: id.into(),
+            source: "ytm".into(),
+            title: title.into(),
+            artist: artist.into(),
+            genre: genre.into(),
+            year,
+            ..Default::default()
+        };
+        let mk_artist = |name: &str, dz_id: &str| ArtistSummary {
+            id: format!("art:{}", slug(name)),
+            name: name.into(),
+            deezer_id: dz_id.into(),
+            ..Default::default()
+        };
+
+        // Romanized seed with broad tags (matches Mrs. GREEN APPLE "lulu.").
+        let seed = mk("ytm:lulu", "lulu.", "Mrs. GREEN APPLE", "Pop, Rock", 2026);
+        let ytm_tracks = vec![
+            mk("ytm:yoru", "Matasaburo", "Yorushika", "Rock", 2021),
+            mk("ytm:zuto", "Darken", "ZUTOMAYO", "Pop", 2020),
+            mk("ytm:eve", "Gunjo Sanka", "Eve", "Rock", 2021),
+            mk("ytm:lilac", "Lilac", "Mrs. GREEN APPLE", "Pop", 2024),
+            // Uncorroborated single-source drift with matching broad genre and modern year.
+            mk("ytm:phix", "UNDERNEATH", "Phix", "Pop, Rock", 2024),
+            mk("ytm:king", "Ichizu", "King Gnu", "Rock", 2021),
+            mk("ytm:kitani", "Chained", "Tatsuya Kitani", "Rock", 2024),
+        ];
+        let dz_related_artists = vec![
+            mk_artist("Yorushika", "101"),
+            mk_artist("ZUTOMAYO", "102"),
+            mk_artist("Eve", "103"),
+            mk_artist("YOASOBI", "104"),
+            mk_artist("King Gnu", "105"),
+            mk_artist("Tatsuya Kitani", "106"),
+            mk_artist("米津玄師", "107"),
+            mk_artist("優里", "108"),
+            mk_artist("あいみょん", "109"),
+        ];
+
+        // User's global library has heavily starred Van Halen and Phix (same broad
+        // "Rock" genre), plus one verified neighbor track (Yorushika).
+        let van_halen = mk("loc:vh", "Jump (2015 Remaster)", "Van Halen", "Rock", 1984);
+        let phix_local = mk("loc:phix", "UNDERNEATH", "Phix", "Rock", 2024);
+        let yorushika_fam = mk("loc:yoru-fam", "Tada Kimi ni Hare", "Yorushika", "Rock", 2018);
+        store
+            .upsert_tracks(&[van_halen.clone(), phix_local.clone(), yorushika_fam.clone()])
+            .unwrap();
+        for t in [&van_halen, &phix_local, &yorushika_fam] {
+            store.star_track(u.id, &t.id).unwrap();
+            taste.record_event(u.id, &t.id, "play", 1.0);
+            taste.record_event(u.id, &t.id, "complete", 1.0);
+        }
+        taste.mark_taste_dirty(u.id);
+
+        let raw = RawSeedNeighborhood {
+            ytm_tracks,
+            dz_radio_tracks: vec![],
+            dz_related_artists,
+            co_occur_tracks: vec![],
+        };
+        let neighborhood = build_verified_neighborhood(&seed, raw, &[], &HashMap::new());
+
+        assert_eq!(
+            neighborhood.scope.scene.map(|f| f.key),
+            Some("japanese"),
+            "Deezer related artists with kana/kanji names should recover Japanese scene"
+        );
+        assert!(
+            !neighborhood
+                .candidates
+                .iter()
+                .any(|c| c.track.artist == "Phix"),
+            "uncorroborated YTM drift (Phix) must be dropped when Deezer graph is present"
+        );
+        assert!(
+            neighborhood
+                .candidates
+                .iter()
+                .any(|c| c.track.artist == "Yorushika" && c.corroborated),
+            "cross-source corroborated neighbors should be retained and marked corroborated"
+        );
+
+        let sctx = taste.build_scoring_context(u.id);
+        let local_fam = taste.verified_local_candidates(
+            u.id,
+            &sctx,
+            &neighborhood,
+            &HashSet::new(),
+            &HashSet::new(),
+            true,
+            18,
+        );
+        let fam_ids: Vec<&str> = local_fam.iter().map(|t| t.id.as_str()).collect();
+        assert!(
+            fam_ids.contains(&"loc:yoru-fam"),
+            "verified neighbor familiar track should be surfaced: {:?}",
+            fam_ids
+        );
+        assert!(
+            !fam_ids.contains(&"loc:vh") && !fam_ids.contains(&"loc:phix"),
+            "unrelated global favorites (Van Halen / Phix) must never enter verified local candidates: {:?}",
+            fam_ids
+        );
+    }
+
+    #[test]
+    fn era_bounds_blocks_forty_year_outlier_without_blocking_classic_or_seed_artist() {
+        let mk = |id: &str, artist: &str, year: i32| Track {
+            id: id.into(),
+            source: "ytm".into(),
+            title: format!("Track {id}"),
+            artist: artist.into(),
+            genre: "Rock".into(),
+            year,
+            ..Default::default()
+        };
+        let seed = mk("seed", "Modern Band", 2025);
+        let modern_sims = vec![
+            mk("s1", "Band A", 2020),
+            mk("s2", "Band B", 2021),
+            mk("s3", "Band C", 2022),
+            mk("s4", "Band D", 2023),
+            mk("s5", "Band E", 2024),
+        ];
+        let scope = RadioScope::from_seed(&seed, &modern_sims);
+        assert!(scope.era_bounds.is_some());
+
+        let van_halen = mk("vh", "Van Halen", 1984);
+        assert!(scope.out_of_era(&van_halen));
+        assert!(scope.is_off_topic_or_clashing(&van_halen));
+
+        let modern_peer = mk("mp", "Peer Band", 2019);
+        assert!(!scope.out_of_era(&modern_peer));
+
+        // Seed artist's own older catalog track is never rejected for era.
+        let own_old = mk("own", "Modern Band", 1995);
+        assert!(!scope.out_of_era(&own_old));
+
+        // Multi-decade neighborhood stays unrestricted by era.
+        let wide_sims = vec![
+            mk("w1", "Band 1", 1975),
+            mk("w2", "Band 2", 1985),
+            mk("w3", "Band 3", 1998),
+            mk("w4", "Band 4", 2012),
+            mk("w5", "Band 5", 2023),
+        ];
+        let wide_scope = RadioScope::from_seed(&seed, &wide_sims);
+        assert!(wide_scope.era_bounds.is_none());
+        assert!(!wide_scope.out_of_era(&van_halen));
+    }
+
+    #[test]
+    fn playlist_scope_locks_scene_and_era() {
+        let mk = |id: &str, title: &str, artist: &str, genre: &str, year: i32| Track {
+            id: id.into(),
+            source: "ytm".into(),
+            title: title.into(),
+            artist: artist.into(),
+            genre: genre.into(),
+            year,
+            ..Default::default()
+        };
+        let pl_tracks = vec![
+            mk("p1", "夜に駆ける", "YOASOBI", "J-Pop", 2020),
+            mk("p2", "ドライフラワー", "優里", "J-Pop", 2020),
+            mk("p3", "感電", "米津玄師", "J-Rock", 2020),
+            mk("p4", "怪獣の花唄", "Vaundy", "J-Rock", 2021),
+            mk("p5", "ダンスホール", "Mrs. GREEN APPLE", "J-Pop", 2022),
+        ];
+        let scope = RadioScope::from_playlist("Late Night Drive", "", &pl_tracks);
+        assert_eq!(scope.scene.map(|f| f.key), Some("japanese"));
+        assert!(scope.era_bounds.is_some());
+
+        let van_halen = mk("vh", "Jump", "Van Halen", "Rock", 1984);
+        assert!(scope.is_off_topic_or_clashing(&van_halen));
+        assert!(!scope.matches_external_candidate(&van_halen));
+    }
+
+    #[test]
+    fn playlist_co_occurrence_admits_user_verified_familiar_neighbor() {
+        let mk = |id: &str, title: &str, artist: &str, genre: &str, year: i32| Track {
+            id: id.into(),
+            source: "ytm".into(),
+            title: title.into(),
+            artist: artist.into(),
+            genre: genre.into(),
+            year,
+            ..Default::default()
+        };
+        let seed = mk("s", "lulu.", "Mrs. GREEN APPLE", "Pop, Rock", 2026);
+        let co_track = mk("co", "Sora to Utsuro", "Sasanomaly", "Rock", 2021);
+        let raw = RawSeedNeighborhood {
+            ytm_tracks: vec![co_track.clone()],
+            dz_radio_tracks: vec![],
+            dz_related_artists: vec![],
+            co_occur_tracks: vec![co_track.clone()],
+        };
+        let neighborhood = build_verified_neighborhood(&seed, raw, &[], &HashMap::new());
+        assert!(neighborhood
+            .verified_artist_slugs
+            .contains(&slug("Sasanomaly")));
+        assert!(neighborhood
+            .candidates
+            .iter()
+            .any(|c| c.track.id == "co" && c.trust == CandidateTrust::VerifiedGraph && c.corroborated));
+    }
+
+    #[test]
+    fn christmas_radio_rejects_non_holiday_songs_bundled_on_christmas_compilations() {
+        let mk = |id: &str, title: &str, artist: &str, album: &str, genre: &str| Track {
+            id: id.into(),
+            source: "ytm".into(),
+            title: title.into(),
+            artist: artist.into(),
+            album: album.into(),
+            genre: genre.into(),
+            ..Default::default()
+        };
+        let seed = mk(
+            "ytm:seed",
+            "Have Yourself A Merry Little Christmas (Remastered)",
+            "Frank Sinatra",
+            "A Jolly Christmas From Frank Sinatra",
+            "Holiday",
+        );
+        // Non-Christmas tracks bundled onto Christmas compilation albums / Holiday genre.
+        let over_rainbow = mk(
+            "ytm:rainbow",
+            "Over the Rainbow",
+            "Frank Sinatra",
+            "Ultimate Christmas",
+            "Holiday",
+        );
+        let somethin_stupid = mk(
+            "ytm:stupid",
+            "Somethin Stupid",
+            "Michael Bubble",
+            "Christmas Hits & Classics",
+            "Holiday",
+        );
+        // Genuine Christmas songs (primary title cue or secondary festive cue + Christmas album).
+        let last_xmas = mk("ytm:last", "Last Christmas", "Wham!", "Music from the Edge", "Pop");
+        let hang_lights = mk(
+            "ytm:lights",
+            "Hang Your Lights",
+            "Jamie Cullum",
+            "The Pianoman at Christmas",
+            "Holiday",
+        );
+        let winter_wonder = mk(
+            "ytm:winter",
+            "Winter Wonderland",
+            "Laufey",
+            "A Very Laufey Holiday",
+            "Jazz",
+        );
+
+        let raw = RawSeedNeighborhood {
+            ytm_tracks: vec![
+                over_rainbow.clone(),
+                somethin_stupid.clone(),
+                last_xmas.clone(),
+                hang_lights.clone(),
+                winter_wonder.clone(),
+            ],
+            dz_radio_tracks: vec![over_rainbow.clone()],
+            dz_related_artists: vec![
+                ArtistSummary {
+                    id: "art:dean".into(),
+                    name: "Dean Martin".into(),
+                    deezer_id: "1".into(),
+                    ..Default::default()
+                },
+                ArtistSummary {
+                    id: "art:bing".into(),
+                    name: "Bing Crosby".into(),
+                    deezer_id: "2".into(),
+                    ..Default::default()
+                },
+                ArtistSummary {
+                    id: "art:tony".into(),
+                    name: "Tony Bennett".into(),
+                    deezer_id: "3".into(),
+                    ..Default::default()
+                },
+                ArtistSummary {
+                    id: "art:nat".into(),
+                    name: "Nat King Cole".into(),
+                    deezer_id: "4".into(),
+                    ..Default::default()
+                },
+                ArtistSummary {
+                    id: "art:perry".into(),
+                    name: "Perry Como".into(),
+                    deezer_id: "5".into(),
+                    ..Default::default()
+                },
+            ],
+            co_occur_tracks: vec![],
+        };
+
+        let neighborhood = build_verified_neighborhood(&seed, raw, &[], &HashMap::new());
+        assert_eq!(neighborhood.scope.topic_key, Some("christmas"));
+        let ids: Vec<&str> = neighborhood
+            .candidates
+            .iter()
+            .map(|c| c.track.id.as_str())
+            .collect();
+        assert!(
+            !ids.contains(&"ytm:rainbow") && !ids.contains(&"ytm:stupid"),
+            "non-Christmas compilation tracks must be excluded from Christmas radio: {:?}",
+            ids
+        );
+        assert!(
+            ids.contains(&"ytm:last")
+                && ids.contains(&"ytm:lights")
+                && ids.contains(&"ytm:winter"),
+            "genuine Christmas songs across artists must be kept: {:?}",
+            ids
+        );
+        assert!(neighborhood.scope.is_off_topic_or_clashing(&over_rainbow));
+        assert!(neighborhood.scope.is_off_topic_or_clashing(&somethin_stupid));
+        assert!(!neighborhood.scope.matches_external_candidate(&over_rainbow));
+        assert!(!neighborhood.scope.matches_external_candidate(&somethin_stupid));
+
+        // Songs literally titled "Holiday" (Madonna, Green Day, Weezer) are not Christmas songs.
+        let madonna_holiday = mk("ytm:madonna", "Holiday", "Madonna", "Celebration", "Pop");
+        assert!(
+            neighborhood.scope.is_off_topic_or_clashing(&madonna_holiday),
+            "Madonna 'Holiday' must not match strict Christmas radio"
+        );
+        assert!(!neighborhood.scope.matches_external_candidate(&madonna_holiday));
     }
 
     #[test]
@@ -14748,6 +17508,74 @@ mod tests {
             "Korean LISA track leaked into Japanese LiSA mix: {:?}",
             mix_ids
         );
+    }
+
+    #[test]
+    fn homonym_asu_jp_listening_never_boosts_spanish_asu_in_quick_picks_or_mixes() {
+        // Japanese "ASU" played via YouTube Music (no Deezer artist ID) while a Spanish
+        // "Asu" Deezer track is in the catalog: no ext-ID conflict exists, so only
+        // case-aware artist keys keep them apart.
+        let jp = Track {
+            id: "ytm:asu_jp".into(),
+            source: "ytm".into(),
+            title: "Hikari".into(),
+            artist: "ASU".into(),
+            album: "Hikari".into(),
+            meta: r#"{"ytm_artist_id":"UC_ASU_JP"}"#.into(),
+            ..Default::default()
+        };
+        let es = Track {
+            id: "dz:asu_es".into(),
+            source: "deezer".into(),
+            title: "Corazon".into(),
+            artist: "Asu".into(),
+            album: "Corazon".into(),
+            meta: r#"{"deezer_artist_id":555}"#.into(),
+            ..Default::default()
+        };
+        let jp_other = Track {
+            id: "dz:asu_jp2".into(),
+            source: "deezer".into(),
+            title: "Yoru".into(),
+            artist: "ASU".into(),
+            album: "Yoru".into(),
+            meta: r#"{"deezer_artist_id":777}"#.into(),
+            ..Default::default()
+        };
+        let mut prof = TasteProfile::default();
+        apply_track_affinity_delta(&mut prof, &jp, 2.0, false);
+        assert_eq!(build_track_affinities(&es, &prof).artist_affinity, 0.0);
+        assert!(build_track_affinities(&jp_other, &prof).artist_affinity > 0.0);
+
+        // Related-artist links keyed by the JP artist must not boost the Spanish one.
+        prof.related_artist_affinity
+            .insert(crate::models::artist_taste_key("ASU"), 1.5);
+        let es_fctx = build_track_affinities(&es, &prof);
+        assert_eq!(compute_taste_alignment(&es, &prof, &es_fctx).rel_a, 0.0);
+
+        // Distinctive names still merge across casing.
+        assert_eq!(
+            crate::models::artist_taste_key("BLUE ENCOUNT"),
+            crate::models::artist_taste_key("Blue Encount")
+        );
+        assert_ne!(
+            crate::models::artist_taste_key("ASU"),
+            crate::models::artist_taste_key("Asu")
+        );
+        assert_eq!(
+            crate::models::artist_taste_key_name(&crate::models::artist_taste_key("ASU")),
+            "ASU"
+        );
+
+        // Deezer artist resolution by name never picks a differently-cased short homonym.
+        let cands = vec![ArtistSummary {
+            id: "ar:dz:555".into(),
+            name: "Asu".into(),
+            deezer_id: "555".into(),
+            ..Default::default()
+        }];
+        assert!(crate::models::pick_deezer_artist_by_name(&cands, "ASU", true).is_none());
+        assert!(crate::models::pick_deezer_artist_by_name(&cands, "Asu", true).is_some());
     }
 
     #[tokio::test]
@@ -16605,8 +19433,8 @@ mod tests {
             xmas_fam_ids
         );
         assert!(
-            xmas_fam_ids.contains(&xmas_fam_1.id.as_str())
-                && xmas_fam_ids.contains(&xmas_fam_2.id.as_str()),
+            xmas_familiar.iter().any(|t| t.song_key() == xmas_fam_1.song_key())
+                && xmas_familiar.iter().any(|t| t.song_key() == xmas_fam_2.song_key()),
             "Familiar Christmas radio should include familiar Christmas tracks: {:?}",
             xmas_fam_ids
         );
@@ -16630,8 +19458,8 @@ mod tests {
             xmas_disc_ids
         );
         assert!(
-            !xmas_disc_ids.contains(&xmas_fam_1.id.as_str())
-                && !xmas_disc_ids.contains(&xmas_fam_2.id.as_str()),
+            !xmas_discover.iter().any(|t| t.song_key() == xmas_fam_1.song_key())
+                && !xmas_discover.iter().any(|t| t.song_key() == xmas_fam_2.song_key()),
             "Discover Christmas radio should exclude familiar Christmas tracks: {:?}",
             xmas_disc_ids
         );
@@ -16661,7 +19489,11 @@ mod tests {
             "Familiar Jazz radio leaked J-Pop: {:?}",
             jazz_fam_ids
         );
-        assert!(jazz_fam_ids.contains(&jazz_fam.id.as_str()), "jazz_fam={:?}", jazz_fam_ids);
+        assert!(
+            jazz_familiar.iter().any(|t| t.song_key() == jazz_fam.song_key()),
+            "jazz_fam={:?}",
+            jazz_fam_ids
+        );
 
         let jazz_discover = taste
             .radio_next_tracks_with_mode(
@@ -16680,7 +19512,11 @@ mod tests {
             jazz_disc_ids
         );
         assert!(!jazz_disc_ids.is_empty());
-        assert!(!jazz_disc_ids.contains(&jazz_fam.id.as_str()), "jazz_disc={:?}", jazz_disc_ids);
+        assert!(
+            !jazz_discover.iter().any(|t| t.song_key() == jazz_fam.song_key()),
+            "jazz_disc={:?}",
+            jazz_disc_ids
+        );
         assert!(
             jazz_discover
                 .iter()
@@ -16718,8 +19554,8 @@ mod tests {
             pl_fam_ids
         );
         assert!(
-            pl_fam_ids.contains(&xmas_fam_1.id.as_str())
-                && pl_fam_ids.contains(&xmas_fam_2.id.as_str()),
+            pl_familiar.iter().any(|t| t.song_key() == xmas_fam_1.song_key())
+                && pl_familiar.iter().any(|t| t.song_key() == xmas_fam_2.song_key()),
             "Playlist Familiar should surface familiar Christmas tracks: {:?}",
             pl_fam_ids
         );
@@ -16741,6 +19577,93 @@ mod tests {
             "Playlist Discover Christmas radio leaked J-Pop: {:?}",
             pl_disc_ids
         );
+    }
+
+    #[tokio::test]
+    async fn non_holiday_radio_excludes_familiar_christmas_oldies() {
+        let store = Store::open_memory().unwrap();
+        let (u, _) = store.authenticate_or_create_user("jpop_xmas_leak", "pw").unwrap();
+        let sources = SourceRegistry::new(
+            crate::sources::deezer::DeezerSource::new(),
+            crate::sources::ytm::YtmSource::new(),
+            crate::sources::archive::ArchiveSource::new(),
+            Arc::new(crate::sources::local::LocalSource::new(store.clone(), vec![])),
+            crate::sources::soulseek::SoulseekSource::new(store.clone(), std::env::temp_dir()),
+        );
+        let taste = TasteEngine::new(store.clone(), sources);
+
+        let mk = |id: &str, title: &str, artist: &str, genre: &str| Track {
+            id: id.into(),
+            source: "local".into(),
+            title: title.into(),
+            artist: artist.into(),
+            album: format!("{artist} Album"),
+            genre: genre.into(),
+            moods: "upbeat".into(),
+            duration: 210,
+            bitrate: 900,
+            ..Default::default()
+        };
+
+        // Romanized seed with broad Western tags: no language scene and no holiday
+        // topic lock, so the genre gate alone would admit any tagged pop/rock track.
+        let seed = mk("loc:seed", "Midnight City Lights", "Neon Harbor", "Pop, Rock");
+        let mut tracks = vec![seed.clone()];
+        for i in 0..8 {
+            tracks.push(mk(
+                &format!("loc:pop-fam-{i}"),
+                &format!("City Anthem {i}"),
+                &format!("Pop Act {}", (i % 4) + 1),
+                "Pop",
+            ));
+            tracks.push(mk(
+                &format!("loc:pop-new-{i}"),
+                &format!("Skyline {i}"),
+                &format!("New Pop {}", (i % 4) + 1),
+                "Pop",
+            ));
+        }
+        // The listener's seasonal favorites, tagged broadly so they pass the genre
+        // gate. These are the tracks that leaked into the J-pop seed's upcoming tail.
+        let brenda = mk(
+            "loc:xmas-brenda",
+            "Rockin' Around the Christmas Tree",
+            "Brenda Lee",
+            "Pop",
+        );
+        let elvis = mk("loc:xmas-elvis", "Blue Christmas", "Elvis Presley", "Pop");
+        tracks.push(brenda.clone());
+        tracks.push(elvis.clone());
+        store.upsert_tracks(&tracks).unwrap();
+
+        for i in 0..8 {
+            let tid = format!("loc:pop-fam-{i}");
+            taste.record_event(u.id, &tid, "play", 1.0);
+            taste.record_event(u.id, &tid, "complete", 1.0);
+            store.star_track(u.id, &tid).unwrap();
+        }
+        for t in [&brenda, &elvis] {
+            store.star_track(u.id, &t.id).unwrap();
+            taste.record_event(u.id, &t.id, "play", 1.0);
+            taste.record_event(u.id, &t.id, "complete", 1.0);
+            taste.record_event(u.id, &t.id, "star", 1.0);
+        }
+        taste.mark_taste_dirty(u.id);
+
+        for mode in [RadioMode::Default, RadioMode::Familiar, RadioMode::Discover] {
+            let next = taste
+                .radio_next_tracks_with_mode(u.id, Some(&seed), &HashSet::new(), &[], 18, mode)
+                .await;
+            assert!(!next.is_empty(), "{mode:?} radio should not be empty");
+            assert!(
+                !next.iter().any(|t| t.song_key() == brenda.song_key()
+                    || t.song_key() == elvis.song_key()),
+                "{mode:?} radio leaked familiar Christmas oldies: {:?}",
+                next.iter()
+                    .map(|t| format!("{}: {}", t.id, t.title))
+                    .collect::<Vec<_>>()
+            );
+        }
     }
 
     #[tokio::test]
@@ -16789,12 +19712,13 @@ mod tests {
             "Synth Artist 1",
             "Electronic",
         ));
-        // 22 unheard Electronic tracks across 8 artists (2-3 songs per artist).
+        // 22 unheard Electronic tracks across distinct artists, so the 2:1 fresh/familiar
+        // weave below doesn't depend on untagged live-radio noise for artist diversity.
         for i in 0..22 {
             tracks.push(mk(
                 &format!("loc:new-{i}"),
                 &format!("Fresh Discovery {i}"),
-                &format!("New Synth {}", (i % 8) + 1),
+                &format!("New Synth {}", i + 1),
                 "Electronic",
             ));
         }
@@ -16831,6 +19755,17 @@ mod tests {
         assert_eq!(def.len(), 18, "Default should fill 18 upcoming tracks");
         assert_eq!(fam.len(), 18, "Familiar should fill 18 upcoming tracks");
         assert_eq!(disc.len(), 18, "Discover should fill 18 upcoming tracks");
+        // Untagged live-radio noise must not pad a genre-locked upcoming queue:
+        // without a genre tag or an established neighborhood there is no proof
+        // it belongs to this artist's Electronic radio.
+        for t in def.iter().chain(fam.iter()).chain(disc.iter()) {
+            assert!(
+                !t.genre.trim().is_empty(),
+                "seeded radio leaked an untagged track: {} ({})",
+                t.id,
+                t.title
+            );
+        }
 
         // Discover must exclude familiar tracks, cross-source duplicates of familiar tracks, and Heavy Metal.
         for t in &disc {
@@ -16885,7 +19820,7 @@ mod tests {
             .map(|t| slug(&primary_artist(&t.artist)))
             .collect();
         assert!(
-            bal_fresh >= 10 && bal_familiar >= 4,
+            bal_fresh >= 7 && bal_familiar >= 6,
             "Default should weave fresh ({bal_fresh}) and familiar ({bal_familiar}) tracks"
         );
         assert_eq!(
@@ -16971,6 +19906,55 @@ mod tests {
         ];
         assert_eq!(artist_album_ids(&albums, 2), vec!["10", "22"]);
         assert_eq!(artist_album_ids(&albums, 10), vec!["10", "22", "33"]);
+    }
+
+    #[test]
+    fn recheck_slot_is_claimed_once_per_ttl() {
+        let checked = std::sync::Mutex::new(HashMap::new());
+        assert!(claim_recheck_slot(&checked, "ar:x", 1800));
+        assert!(!claim_recheck_slot(&checked, "ar:x", 1800));
+        assert!(claim_recheck_slot(&checked, "ar:y", 1800));
+        // An expired claim can be taken again.
+        checked.lock().unwrap().insert("ar:x".into(), Utc::now().timestamp() - 1801);
+        assert!(claim_recheck_slot(&checked, "ar:x", 1800));
+    }
+
+    #[test]
+    fn related_pool_filter_drops_anchor_artist_and_songs() {
+        let mk = |id: &str, title: &str, artist: &str| Track {
+            id: id.into(),
+            title: title.into(),
+            artist: artist.into(),
+            ..Default::default()
+        };
+        let anchor = ArtistSummary {
+            id: "ar:anchor".into(),
+            name: "Anchor".into(),
+            ..Default::default()
+        };
+        let anchor_tracks = vec![mk("a1", "Shared Song", "Anchor")];
+        let pool = vec![
+            mk("a2", "Own Song", "Anchor"),
+            mk("f1", "Feature", "Other feat. Anchor"),
+            mk("o1", "Shared Song", "Anchor"),
+            mk("r1", "Their Song", "Related One"),
+            mk("r2", "Another", "Related Two"),
+        ];
+        let out = filter_artist_related_pool(pool, &anchor, &anchor_tracks, 10);
+        let mut ids: Vec<&str> = out.iter().map(|t| t.id.as_str()).collect();
+        ids.sort();
+        assert_eq!(ids, vec!["r1", "r2"]);
+    }
+
+    #[test]
+    fn album_walk_marker_expires() {
+        let store = Store::open_memory().unwrap();
+        let now = Utc::now().timestamp();
+        assert!(!album_walk_is_fresh(&store, "42", now));
+        mark_album_walked(&store, " 42 ");
+        assert!(album_walk_is_fresh(&store, "42", now));
+        assert!(!album_walk_is_fresh(&store, "42", now + ALBUM_WALK_TTL_SECS + 1));
+        assert!(!album_walk_is_fresh(&store, "43", now));
     }
 
     #[tokio::test]
@@ -17778,6 +20762,12 @@ mod tests {
         assert!(track_matches_topic(&topic_track("Santa Baby", "Single", "Pop"), "christmas"));
         assert!(track_matches_topic(&topic_track("Jingle Bell Rock", "Single", "Rock"), "christmas"));
         assert!(track_matches_topic(&topic_track("Holiday", "Single", "Holiday"), "christmas"));
+        // Anything strict holiday-radio admission accepts must also count as on-topic.
+        let happy = topic_track("Happy Holiday", "Holiday Inn", "");
+        assert!(track_is_strict_topic_track(&happy, "christmas"));
+        assert!(track_matches_topic(&happy, "christmas"));
+        assert_eq!(track_seed_topic(&topic_track("Zombie", "No Need to Argue", "")), None);
+        assert!(!track_is_strict_topic_track(&topic_track("Santa Monica", "Single", "Rock"), "christmas"));
         assert!(track_matches_topic(
             &topic_track("Joy to the World", "Holiday Carols", "Pop"),
             "christmas"

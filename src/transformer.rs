@@ -3438,7 +3438,7 @@ fn distill_corpus_users(
         for (w, i) in scored.into_iter().take(60) {
             track_links.push((table.ids[i].clone(), w));
             if let Some(t) = corpus.tracks.get(&table.ids[i]) {
-                let ak = slug(&primary_artist(&t.artist));
+                let ak = crate::models::artist_taste_key(&t.artist);
                 if !ak.is_empty() && ak != "unknown-artist" {
                     artist_scores
                         .entry(ak)
