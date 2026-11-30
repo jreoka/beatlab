@@ -21,7 +21,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::{Notify, OwnedSemaphorePermit, RwLock, Semaphore};
 use tokio_util::io::ReaderStream;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 struct NotifyLeaderGuard {
     map: Arc<StdMutex<HashMap<String, Arc<Notify>>>>,
@@ -93,6 +93,11 @@ pub struct StreamEngine {
     pub sources: SourceRegistry,
     pub http: reqwest::Client,
     pub stream_http: reqwest::Client,
+    /// Same as `stream_http` but egressing through `BEATLAB_YT_PROXY`, for
+    /// googlevideo URLs that were resolved through that proxy (they are bound
+    /// to the proxy's IP).
+    stream_http_yt_proxy: Option<reqwest::Client>,
+    yt_proxy: Option<crate::sources::ytm::YtProxyConfig>,
     pub cache_dir: PathBuf,
     pub cover_dir: PathBuf,
     pub embed_dir: PathBuf,
@@ -164,15 +169,25 @@ impl StreamEngine {
         // multi-minute lossless FLAC downloads at a 30s total transfer ceiling.
         // Force IPv4 so upstream YouTube googlevideo fetches match the IPv4 egress address
         // used by `YtmSource` during Innertube `/player` resolution.
-        let stream_http = reqwest::Client::builder()
-            .local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
-            .connect_timeout(Duration::from_secs(15))
-            .read_timeout(Duration::from_secs(45))
-            .tcp_nodelay(true)
-            .pool_max_idle_per_host(8)
-            .redirect(reqwest::redirect::Policy::limited(8))
-            .build()
-            .unwrap_or_default();
+        let yt_proxy = crate::sources::ytm::YtProxyConfig::from_env();
+        let build_stream_http = |proxy: Option<&str>| {
+            crate::sources::ytm::yt_client_builder(proxy)
+                .connect_timeout(Duration::from_secs(15))
+                .read_timeout(Duration::from_secs(45))
+                .tcp_nodelay(true)
+                .pool_max_idle_per_host(8)
+                .redirect(reqwest::redirect::Policy::limited(8))
+                .build()
+                .unwrap_or_default()
+        };
+        let stream_http = build_stream_http(None);
+        let stream_http_yt_proxy = yt_proxy.as_ref().map(|p| build_stream_http(Some(&p.url)));
+        if let Some(p) = &yt_proxy {
+            info!(mode = ?p.mode, "YouTube proxy configured for bot-check fallback");
+            if p.ffmpeg_http_proxy().is_none() {
+                warn!("BEATLAB_YT_PROXY is not http://; ffmpeg transcodes of proxied YouTube streams will bypass it");
+            }
+        }
 
         let ffmpeg_available = std::process::Command::new("ffmpeg")
             .arg("-version")
@@ -220,6 +235,8 @@ impl StreamEngine {
             sources,
             http,
             stream_http,
+            stream_http_yt_proxy,
+            yt_proxy,
             cache_dir,
             cover_dir,
             embed_dir,
@@ -398,6 +415,148 @@ impl StreamEngine {
         }
     }
 
+    /// GET for an upstream audio URL: strips the internal YouTube route marker
+    /// and sends the request through the YouTube proxy when the URL was
+    /// resolved there (googlevideo URLs only work from the resolving IP).
+    fn upstream_get(&self, url: &str, headers: &[(String, String)]) -> reqwest::RequestBuilder {
+        let (headers, proxied) = crate::sources::ytm::take_yt_route(headers);
+        let client = match (&self.stream_http_yt_proxy, proxied) {
+            (Some(c), true) => c,
+            _ => &self.stream_http,
+        };
+        let mut req = client.get(url);
+        for (k, v) in &headers {
+            req = req.header(k.as_str(), v.as_str());
+        }
+        req
+    }
+
+    /// ffmpeg input options (`-user_agent`, `-headers`, `-http_proxy`) for an
+    /// HTTP input with the given upstream headers.
+    fn ffmpeg_http_input_args(&self, headers: &[(String, String)]) -> Vec<String> {
+        let (headers, proxied) = crate::sources::ytm::take_yt_route(headers);
+        let mut args = Vec::new();
+        let mut hdr_blob = String::new();
+        for (k, v) in &headers {
+            if k.eq_ignore_ascii_case("user-agent") {
+                args.push("-user_agent".to_string());
+                args.push(v.clone());
+            } else {
+                hdr_blob.push_str(&format!("{}: {}\r\n", k, v));
+            }
+        }
+        if !hdr_blob.is_empty() {
+            args.push("-headers".to_string());
+            args.push(hdr_blob);
+        }
+        if proxied {
+            if let Some(p) = self.yt_proxy.as_ref().and_then(|p| p.ffmpeg_http_proxy()) {
+                args.push("-http_proxy".to_string());
+                args.push(p.to_string());
+            }
+        }
+        args
+    }
+
+    /// Turns a Soulseek resolution into a play target, indexing the file in the
+    /// disk cache under `track.id` so the next play is local.
+    fn slsk_play_target(&self, track: &Track, slsk: Option<SlskFile>) -> Option<PlayTarget> {
+        if let Some(SlskFile::Growing(file)) = slsk {
+            let ext = file
+                .final_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or(&track.format)
+                .to_string();
+            if file.claim_finalize() {
+                // Index the file in the disk cache (and mirror it) once the
+                // background transfer completes; playback has already begun.
+                let this = self.clone();
+                let tid = track.id.clone();
+                let f = Arc::clone(&file);
+                let ext2 = ext.clone();
+                tokio::spawn(async move {
+                    if let Some(p) = f.wait_complete().await {
+                        let _ = this.store.upsert_cache_entry(
+                            &tid,
+                            &p.to_string_lossy(),
+                            f.size as i64,
+                        );
+                        this.prune_hot_cache();
+                        this.note_audio_access(&tid, &p, &ext2);
+                        this.spawn_analyze_loudness(&tid, p);
+                    }
+                });
+            }
+            return Some(PlayTarget::Growing {
+                content_type: mime_for_audio_ext(&ext).to_string(),
+                file,
+                ext,
+            });
+        }
+        if let Some(SlskFile::Complete(local_path)) = slsk {
+            if local_path.exists() {
+                let bytes = std::fs::metadata(&local_path)
+                    .map(|m| m.len() as i64)
+                    .unwrap_or(0);
+                if bytes > 4096 {
+                    let _ = self.store.upsert_cache_entry(
+                        &track.id,
+                        &local_path.to_string_lossy(),
+                        bytes,
+                    );
+                    self.prune_hot_cache();
+                    let ext = local_path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or(&track.format)
+                        .to_string();
+                    self.note_audio_access(&track.id, &local_path, &ext);
+                    self.spawn_analyze_loudness(&track.id, local_path.clone());
+                    return Some(PlayTarget::LocalFile {
+                        content_type: mime_for_audio_ext(&ext).to_string(),
+                        path: local_path,
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    /// Finds and starts the same song on Soulseek when YouTube cannot serve it.
+    /// Matches on the normalized artist/title key and duration, mirroring the
+    /// sibling rules in `find_local_or_cached_sibling_path`.
+    async fn soulseek_fallback_target(&self, track: &Track) -> Option<PlayTarget> {
+        use crate::sources::MusicSource;
+        let slsk = &self.sources.soulseek;
+        if !slsk.available() {
+            return None;
+        }
+        let (art, title) = clean_track_query_for_fallback(track);
+        let core = crate::models::core_song_title(&title);
+        if art.trim().is_empty() || core.trim().is_empty() {
+            return None;
+        }
+        let want_keys = [
+            track.song_key(),
+            format!("{}|{}", crate::models::slug(&art), core),
+        ];
+        let query = format!("{} {}", art, title);
+        let hits = tokio::time::timeout(Duration::from_secs(5), slsk.search(&query, 6))
+            .await
+            .ok()?;
+        let cand = hits.into_iter().find(|c| {
+            want_keys.contains(&c.song_key())
+                && !crate::models::titles_have_version_mismatch(&track.title, &c.title)
+                && (track.duration <= 0 || c.duration <= 0 || (track.duration - c.duration).abs() <= 20)
+        })?;
+        let file = tokio::time::timeout(Duration::from_secs(25), slsk.resolve_track(&cand))
+            .await
+            .ok()
+            .flatten();
+        self.slsk_play_target(track, file)
+    }
+
     pub async fn resolve_target(&self, track: &Track) -> AppResult<PlayTarget> {
         // 1. Check disk cache for this exact track.
         if let Ok(Some(entry)) = self.store.get_cache_entry(&track.id) {
@@ -467,64 +626,8 @@ impl StreamEngine {
         // local/cached siblings or YouTube Music if peers are unreachable/queued/offline.
         if track.stream_url.starts_with("slsk://") {
             let slsk = self.sources.soulseek.resolve_track(track).await;
-            if let Some(SlskFile::Growing(file)) = slsk {
-                let ext = file
-                    .final_path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .unwrap_or(&track.format)
-                    .to_string();
-                if file.claim_finalize() {
-                    // Index the file in the disk cache (and mirror it) once the
-                    // background transfer completes; playback has already begun.
-                    let this = self.clone();
-                    let tid = track.id.clone();
-                    let f = Arc::clone(&file);
-                    let ext2 = ext.clone();
-                    tokio::spawn(async move {
-                        if let Some(p) = f.wait_complete().await {
-                            let _ = this.store.upsert_cache_entry(
-                                &tid,
-                                &p.to_string_lossy(),
-                                f.size as i64,
-                            );
-                            this.prune_hot_cache();
-                            this.note_audio_access(&tid, &p, &ext2);
-                            this.spawn_analyze_loudness(&tid, p);
-                        }
-                    });
-                }
-                return Ok(PlayTarget::Growing {
-                    content_type: mime_for_audio_ext(&ext).to_string(),
-                    file,
-                    ext,
-                });
-            }
-            if let Some(SlskFile::Complete(local_path)) = slsk {
-                if local_path.exists() {
-                    let bytes = std::fs::metadata(&local_path)
-                        .map(|m| m.len() as i64)
-                        .unwrap_or(0);
-                    if bytes > 4096 {
-                        let _ = self.store.upsert_cache_entry(
-                            &track.id,
-                            &local_path.to_string_lossy(),
-                            bytes,
-                        );
-                        self.prune_hot_cache();
-                        let ext = local_path
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .unwrap_or(&track.format)
-                            .to_string();
-                        self.note_audio_access(&track.id, &local_path, &ext);
-                        self.spawn_analyze_loudness(&track.id, local_path.clone());
-                        return Ok(PlayTarget::LocalFile {
-                            content_type: mime_for_audio_ext(&ext).to_string(),
-                            path: local_path,
-                        });
-                    }
-                }
+            if let Some(target) = self.slsk_play_target(track, slsk) {
+                return Ok(target);
             }
             if let Some(local) = self.find_local_or_cached_sibling(track) {
                 return Ok(local);
@@ -547,7 +650,19 @@ impl StreamEngine {
             if let Some(local) = self.find_local_or_cached_sibling(track) {
                 return Ok(local);
             }
-            let resolved = self.resolve_ytm_singleflight(track, false).await?;
+            let resolved = match self.resolve_ytm_singleflight(track, false).await {
+                Ok(r) => r,
+                Err(e) => {
+                    // YouTube refused (typically "Sign in to confirm you're not a
+                    // bot" on datacenter IPs): play the same song from Soulseek
+                    // instead of failing.
+                    if let Some(target) = self.soulseek_fallback_target(track).await {
+                        info!(track_id = %track.id, error = %e, "YouTube unavailable; playing Soulseek fallback");
+                        return Ok(target);
+                    }
+                    return Err(e);
+                }
+            };
             return Ok(PlayTarget::RemoteHttp {
                 content_type: mime_for_audio_ext(&resolved.ext).to_string(),
                 url: resolved.url,
@@ -1151,6 +1266,11 @@ impl StreamEngine {
         if !(track.stream_url.starts_with("resolve:") || track.stream_url.starts_with("ytm:")) {
             return;
         }
+        // Speculative `/player` calls while YouTube is bot-checking us only add
+        // strikes and delay recovery; real plays still probe.
+        if self.sources.ytm.is_bot_blocked() {
+            return;
+        }
         if let Ok(Some(entry)) = self.store.get_cache_entry(&track.id) {
             if Path::new(&entry.path).exists() {
                 return;
@@ -1390,10 +1510,7 @@ impl StreamEngine {
         range_hdr: Option<&str>,
         no_store: bool,
     ) -> Result<Response, reqwest::StatusCode> {
-        let mut req = self.stream_http.get(url);
-        for (k, v) in headers {
-            req = req.header(k.as_str(), v.as_str());
-        }
+        let mut req = self.upstream_get(url, headers);
         if let Some(r) = range_hdr {
             req = req.header(header::RANGE, r);
         }
@@ -1497,7 +1614,8 @@ impl StreamEngine {
                     // LOGIN_REQUIRED on, which used to stall playback mid-song.
                     debug!(track_id = %track.id, status = %status, "refreshing expired stream URL");
                     if status == reqwest::StatusCode::FORBIDDEN && !active_has_video {
-                        self.sources.ytm.mark_adaptive_blocked();
+                        let (_, proxied) = crate::sources::ytm::take_yt_route(&active_headers);
+                        self.sources.ytm.mark_adaptive_blocked(proxied);
                     }
                     let promoted = if active_has_video {
                         None
@@ -1692,21 +1810,7 @@ impl StreamEngine {
                 "-analyzeduration",
                 "1500000",
             ]);
-            let mut ua = String::new();
-            let mut hdr_blob = String::new();
-            for (k, v) in &custom_headers {
-                if k.eq_ignore_ascii_case("user-agent") {
-                    ua = v.clone();
-                } else {
-                    hdr_blob.push_str(&format!("{}: {}\r\n", k, v));
-                }
-            }
-            if !ua.is_empty() {
-                cmd.args(["-user_agent", &ua]);
-            }
-            if !hdr_blob.is_empty() {
-                cmd.args(["-headers", &hdr_blob]);
-            }
+            cmd.args(self.ffmpeg_http_input_args(&custom_headers));
         }
         cmd.args(["-i", &input_arg, "-vn", "-map_metadata", "-1", "-flush_packets", "1"]);
 
@@ -1889,11 +1993,7 @@ impl StreamEngine {
             let _ = tokio::fs::remove_file(&final_path).await;
         }
 
-        let mut req = self.stream_http.get(url);
-        for (k, v) in headers {
-            req = req.header(k.as_str(), v.as_str());
-        }
-        let resp = req.send().await?;
+        let resp = self.upstream_get(url, headers).send().await?;
         if !resp.status().is_success() {
             return Err(err_msg(format!("Cache download HTTP {}", resp.status())));
         }
@@ -2381,21 +2481,7 @@ impl StreamEngine {
         cmd.arg(&cover_tmp);
 
         if input_arg.starts_with("http://") || input_arg.starts_with("https://") {
-            let mut ua = String::new();
-            let mut hdr_blob = String::new();
-            for (k, v) in &custom_headers {
-                if k.eq_ignore_ascii_case("user-agent") {
-                    ua = v.clone();
-                } else {
-                    hdr_blob.push_str(&format!("{}: {}\r\n", k, v));
-                }
-            }
-            if !ua.is_empty() {
-                cmd.args(["-user_agent", &ua]);
-            }
-            if !hdr_blob.is_empty() {
-                cmd.args(["-headers", &hdr_blob]);
-            }
+            cmd.args(self.ffmpeg_http_input_args(&custom_headers));
         }
         cmd.args(["-i", &input_arg]);
         cmd.args([
