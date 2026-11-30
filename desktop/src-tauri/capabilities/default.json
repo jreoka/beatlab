@@ -1,0 +1,8 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "beatlab-remote",
+  "description": "Lets the Beatlab web player report what is playing (for Discord Rich Presence).",
+  "windows": ["main"],
+  "remote": { "urls": ["https://beatlab.dill.moe/*"] },
+  "permissions": ["allow-presence-update"]
+}
