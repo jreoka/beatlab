@@ -96,10 +96,13 @@ async fn async_main() -> models::AppResult<()> {
     let music_dirs: Vec<PathBuf> = std::env::var_os("BEATLAB_MUSIC_DIRS")
         .map(|raw| std::env::split_paths(&raw).filter(|p| !p.as_os_str().is_empty()).collect())
         .unwrap_or_default();
-    let allowed_url_raw = std::env::var("URL")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    // Host/scheme enforcement and passkeys share one canonical public origin.
+    // `BEATLAB_ORIGIN` is authoritative; `URL` remains a fallback for platforms
+    // (e.g. Fly.io) that inject it automatically.
+    let allowed_url_raw = choose_public_origin(
+        std::env::var("BEATLAB_ORIGIN").ok(),
+        std::env::var("URL").ok(),
+    );
     let allowed_url = allowed_url_raw
         .as_deref()
         .map(AllowedUrl::parse)
@@ -126,12 +129,10 @@ async fn async_main() -> models::AppResult<()> {
 
     admin::bootstrap_admin_accounts(&store, std::env::var("ADMIN_PASSWORD").ok().as_deref());
 
-    // Passkeys are bound to the public origin. `BEATLAB_ORIGIN` wins over `URL`
-    // so deployments behind a proxy can configure the exact browser origin.
-    let webauthn_origin = std::env::var("BEATLAB_ORIGIN")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| allowed_url_raw.clone())
+    // Passkeys are bound to the same canonical public origin used by the
+    // host-check middleware, so a proxy deployment can configure it once.
+    let webauthn_origin = allowed_url_raw
+        .clone()
         .unwrap_or_else(|| "http://localhost:4533".to_string());
     if !auth::init_webauthn(&webauthn_origin) {
         info!(origin = %webauthn_origin, "Passkeys disabled: a valid public HTTPS/domain origin (BEATLAB_ORIGIN) is required");
@@ -537,7 +538,7 @@ async fn async_main() -> models::AppResult<()> {
 
     let addr: SocketAddr = addr_str.parse()?;
     if let Some(ref raw_url) = allowed_url_raw {
-        info!(address = %addr, data_dir = %data_dir.display(), url = %raw_url, "Beatlab listening — open sign-up enabled (Web UI)");
+        info!(address = %addr, data_dir = %data_dir.display(), public_origin = %raw_url, "Beatlab listening — restricted to BEATLAB_ORIGIN (Web UI)");
     } else {
         info!(address = %addr, data_dir = %data_dir.display(), "Beatlab listening — open sign-up enabled (Web UI)");
     }
@@ -560,7 +561,20 @@ async fn stamp_peer_ip(mut req: Request, next: Next) -> Response {
     next.run(req).await
 }
 
-/// Allowed origin parsed from the `URL` environment variable.
+/// Returns the configured public origin, preferring `BEATLAB_ORIGIN` over the
+/// platform-provided `URL` fallback. Blank values are treated as unset.
+fn choose_public_origin(primary: Option<String>, fallback: Option<String>) -> Option<String> {
+    primary
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            fallback
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+}
+
+/// Allowed public origin parsed from `BEATLAB_ORIGIN` (or the `URL` fallback).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct AllowedUrl {
     scheme: Option<String>,
@@ -572,7 +586,7 @@ impl AllowedUrl {
     fn parse(raw: &str) -> Result<Self, String> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
-            return Err("URL must not be empty".to_string());
+            return Err("public origin must not be empty".to_string());
         }
 
         if trimmed.contains("://") {
@@ -700,6 +714,22 @@ async fn enforce_allowed_url(
 mod tests {
     use super::*;
     use axum::body::Body;
+
+    #[test]
+    fn choose_public_origin_prefers_beatlab_origin() {
+        assert_eq!(
+            choose_public_origin(
+                Some(" https://beatlab.dill.moe ".into()),
+                Some("https://app.fly.dev".into()),
+            ),
+            Some("https://beatlab.dill.moe".into()),
+        );
+        assert_eq!(
+            choose_public_origin(Some("   ".into()), Some("https://app.fly.dev".into())),
+            Some("https://app.fly.dev".into()),
+        );
+        assert_eq!(choose_public_origin(None, None), None);
+    }
 
     #[test]
     fn allowed_url_parses_schemes_hosts_and_ports() {
