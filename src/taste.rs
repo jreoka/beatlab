@@ -7080,6 +7080,65 @@ fn detect_seed_scene(seed: &Track, sims: &[Track]) -> Option<&'static SceneFamil
     None
 }
 
+/// A romanized seed whose live neighborhood is also romanized (common for YTM
+/// rips) slips past `detect_seed_scene`, leaving the scope unscoped so off-scene
+/// live-radio drift (e.g. American rap into a J-pop seed) leaks in. The artist's
+/// own catalog discography is authoritative scene evidence: recover the language
+/// scene from its track scripts and genre cues.
+fn infer_artist_catalog_scene(tracks: &[Track]) -> Option<&'static SceneFamily> {
+    if tracks.is_empty() {
+        return None;
+    }
+    let genre_text = tracks
+        .iter()
+        .map(|t| t.genre.to_lowercase())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if let Some(fam) = requested_scene_families(&genre_text)
+        .into_iter()
+        .find(|f| f.script.is_some())
+    {
+        return Some(fam);
+    }
+    let n = tracks.len();
+    let count = |sf: ScriptFamily| {
+        tracks
+            .iter()
+            .filter(|t| track_script_families(t).contains(&sf))
+            .count()
+    };
+    let kana = count(ScriptFamily::Japanese);
+    let hangul = count(ScriptFamily::Korean);
+    let cjk = tracks
+        .iter()
+        .filter(|t| {
+            let s = track_script_families(t);
+            s.contains(&ScriptFamily::Japanese) || s.contains(&ScriptFamily::Cjk)
+        })
+        .count();
+    if hangul >= 2 && hangul * 2 >= n && hangul >= kana {
+        return scene_family_for_script(ScriptFamily::Korean);
+    }
+    // Lock the Japanese realm for a CJK-majority discography: it admits both kana
+    // and kanji tracks while still blocking off-scene Western drift.
+    if cjk >= 2 && cjk * 2 >= n {
+        return scene_family_for_script(ScriptFamily::Japanese);
+    }
+    for sf in [
+        ScriptFamily::Indic,
+        ScriptFamily::Arabic,
+        ScriptFamily::Cyrillic,
+        ScriptFamily::Greek,
+        ScriptFamily::Thai,
+    ] {
+        let hits = count(sf);
+        if hits >= 2 && hits * 2 >= n {
+            return scene_family_for_script(sf);
+        }
+    }
+    None
+}
+
 fn track_in_scene_realm(t: &Track, fam: &SceneFamily) -> bool {
     if track_matches_scene_family(t, "", fam) {
         return true;
@@ -7093,6 +7152,10 @@ fn track_in_scene_realm(t: &Track, fam: &SceneFamily) -> bool {
 
 impl RadioScope {
     fn from_seed(seed: &Track, sims: &[Track]) -> Self {
+        Self::from_seed_with_catalog(seed, sims, &[])
+    }
+
+    fn from_seed_with_catalog(seed: &Track, sims: &[Track], artist_catalog: &[Track]) -> Self {
         let mut scope = Self::default();
         let pa = slug(&primary_artist(&seed.artist));
         if !pa.is_empty() {
@@ -7125,7 +7188,8 @@ impl RadioScope {
                 .collect();
         }
         scope.genres = genres;
-        scope.scene = detect_seed_scene(seed, sims);
+        scope.scene =
+            detect_seed_scene(seed, sims).or_else(|| infer_artist_catalog_scene(artist_catalog));
 
         // Track on-scope related artists from the seed's radio neighborhood so
         // untagged tracks (e.g. YTM) from those same artists can still qualify.
@@ -7898,7 +7962,15 @@ impl TasteEngine {
             let enriched_seed = self.enrich_seed_for_scope(seed);
             let s = &enriched_seed;
             let sims = self.similar_songs_async(s, (count * 2).max(24)).await;
-            let mut scope = RadioScope::from_seed(s, &sims);
+            // Romanized seed + romanized live neighborhood can leave the scene
+            // undetected; recover it from the artist's catalog discography so
+            // off-scene live-radio drift stays blocked.
+            let artist_catalog = if detect_seed_scene(s, &sims).is_none() {
+                self.store.artist_tracks(&s.artist_id()).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let mut scope = RadioScope::from_seed_with_catalog(s, &sims, &artist_catalog);
             let mut filtered: Vec<Track> = Vec::new();
             let mut seen_ids: HashSet<String> = exclude_ids.clone();
             let mut seen_keys: HashSet<String> = excluded_keys.clone();
@@ -13759,6 +13831,121 @@ mod tests {
         let w_scope = RadioScope::from_seed(&w_seed, &w_sims);
         assert!(w_scope.scene.is_none());
         assert!(!w_scope.is_off_topic_or_clashing(&wham));
+    }
+
+    #[test]
+    fn romanized_seed_recovers_scene_from_artist_catalog_discography() {
+        let mk = |id: &str, title: &str, artist: &str, genre: &str| Track {
+            id: id.into(),
+            source: "ytm".into(),
+            title: title.into(),
+            artist: artist.into(),
+            genre: genre.into(),
+            ..Default::default()
+        };
+        // Romanized seed and romanized live neighborhood: scene detection alone fails.
+        let seed = mk("ytm:seed", "Byoushin wo Kamu", "ZUTOMAYO", "");
+        let rom_sims = vec![
+            mk("ytm:r1", "Kansaeki", "ZUTOMAYO", ""),
+            mk("ytm:r2", "Tadashiku Narenai", "ZUTOMAYO", ""),
+        ];
+        assert!(detect_seed_scene(&seed, &rom_sims).is_none());
+
+        // The artist's catalog discography carries Japanese titles.
+        let catalog = vec![
+            mk("ytm:c1", "秒針を噛む", "ZUTOMAYO", ""),
+            mk("ytm:c2", "勘冴えて悔しいよ", "ZUTOMAYO", ""),
+            mk("ytm:c3", "正しくなれない", "ZUTOMAYO", ""),
+        ];
+        let scope = RadioScope::from_seed_with_catalog(&seed, &rom_sims, &catalog);
+        assert_eq!(scope.scene.map(|f| f.key), Some("japanese"));
+
+        // Off-scene American rap drift (tagged and untagged) is now blocked.
+        let rap = mk("ytm:rap", "Sicko Mode", "A$AP Rocky", "Hip-Hop");
+        let untagged_rap = mk("ytm:rap2", "Money Trees", "Kendrick Lamar", "");
+        assert!(scope.is_off_topic_or_clashing(&rap));
+        assert!(scope.is_off_topic_or_clashing(&untagged_rap));
+        assert!(!scope.matches_external_candidate(&rap));
+        assert!(!scope.matches_external_candidate(&untagged_rap));
+        // On-scene Japanese neighbors are not treated as off-topic drift.
+        let kana = mk("ytm:k", "ドライフラワー", "優里", "");
+        assert!(!scope.is_off_topic_or_clashing(&kana));
+
+        // A scene genre cue in the discography also locks (no script needed).
+        let tagged_catalog = vec![mk("ytm:t1", "Idol", "YOASOBI", "J-Pop")];
+        assert_eq!(
+            infer_artist_catalog_scene(&tagged_catalog).map(|f| f.key),
+            Some("japanese")
+        );
+        // A Western discography must not lock any scene.
+        let western_catalog = vec![
+            mk("ytm:w1", "Faith", "George Michael", "Pop"),
+            mk("ytm:w2", "Careless Whisper", "Wham!", "Pop"),
+        ];
+        assert!(infer_artist_catalog_scene(&western_catalog).is_none());
+    }
+
+    #[tokio::test]
+    async fn romanized_jpop_seed_radio_blocks_american_rap_drift() {
+        let store = Store::open_memory().unwrap();
+        let (u, _) = store.authenticate_or_create_user("zutomayo_rap_drift", "pw").unwrap();
+        let sources = SourceRegistry::new(
+            crate::sources::deezer::DeezerSource::new(),
+            crate::sources::ytm::YtmSource::new(),
+            crate::sources::archive::ArchiveSource::new(),
+            Arc::new(crate::sources::local::LocalSource::new(store.clone(), vec![])),
+            crate::sources::soulseek::SoulseekSource::new(store.clone(), std::env::temp_dir()),
+        );
+        let taste = TasteEngine::new(store.clone(), sources);
+
+        let mk = |id: &str, title: &str, artist: &str, genre: &str| Track {
+            id: id.into(),
+            source: "local".into(),
+            title: title.into(),
+            artist: artist.into(),
+            album: format!("{artist} Album"),
+            genre: genre.into(),
+            moods: "upbeat".into(),
+            duration: 210,
+            bitrate: 900,
+            ..Default::default()
+        };
+
+        // Fictional romanized J-pop act whose catalog discography has Japanese titles.
+        let seed = mk("loc:seed", "Midnight Run", "Yozora Signal", "");
+        let mut tracks = vec![seed.clone()];
+        for (i, title) in ["秒針を噛む", "勘冴えて悔しいよ", "正しくなれない", "夜に駆ける"].iter().enumerate() {
+            tracks.push(mk(&format!("loc:jpop-{i}"), title, "Yozora Signal", "J-Pop"));
+        }
+        // Off-scene American rap that must not drift into the upcoming queue.
+        let rap = vec![
+            mk("loc:rap-0", "Sicko Mode", "A$AP Rocky", "Hip-Hop"),
+            mk("loc:rap-1", "Money Trees", "Kendrick Lamar", "Hip-Hop"),
+            mk("loc:rap-2", "HUMBLE.", "Kendrick Lamar", ""),
+        ];
+        tracks.extend(rap.iter().cloned());
+        store.upsert_tracks(&tracks).unwrap();
+        for i in 0..4 {
+            let tid = format!("loc:jpop-{i}");
+            taste.record_event(u.id, &tid, "play", 1.0);
+            taste.record_event(u.id, &tid, "complete", 1.0);
+            store.star_track(u.id, &tid).unwrap();
+        }
+        taste.mark_taste_dirty(u.id);
+
+        for mode in [RadioMode::Default, RadioMode::Familiar, RadioMode::Discover] {
+            let next = taste
+                .radio_next_tracks_with_mode(u.id, Some(&seed), &HashSet::new(), &[], 18, mode)
+                .await;
+            assert!(!next.is_empty(), "{mode:?} radio should not be empty");
+            assert!(
+                !next.iter().any(|t| rap.iter().any(|r| r.song_key() == t.song_key())),
+                "{mode:?} radio leaked American rap: {:?}",
+                next.iter()
+                    .map(|t| format!("{}: {}", t.id, t.title))
+                    .collect::<Vec<_>>()
+            );
+        }
     }
 
     #[test]
