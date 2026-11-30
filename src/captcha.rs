@@ -83,15 +83,9 @@ pub struct BrowserSignals {
     #[serde(default)]
     pub inner_h: u32,
     #[serde(default)]
-    #[allow(dead_code)]
-    pub cores: u16,
-    #[serde(default)]
     pub canvas_ok: bool,
     #[serde(default)]
     pub layout_ok: bool,
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub worker_ok: bool,
     #[serde(default)]
     pub signals_present: bool,
 }
@@ -737,10 +731,8 @@ mod tests {
             screen_h: 1080,
             inner_w: 1440,
             inner_h: 900,
-            cores: 8,
             canvas_ok: true,
             layout_ok: true,
-            worker_ok: true,
             signals_present: true,
         }
     }

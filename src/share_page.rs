@@ -1873,10 +1873,8 @@ pub fn render_share_html(
         screenH: (window.screen && window.screen.height) | 0,
         innerW: window.innerWidth | 0,
         innerH: window.innerHeight | 0,
-        cores: (navigator.hardwareConcurrency || 0) | 0,
         canvasOk: checkCanvasRender(),
         layoutOk,
-        workerOk: captchaState.workerSupported,
         signalsPresent: true,
       }};
     }}

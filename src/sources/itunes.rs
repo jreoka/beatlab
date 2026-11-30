@@ -38,8 +38,6 @@ pub struct ItunesSource {
 pub struct ItunesArtist {
     pub id: u64,
     pub name: String,
-    #[allow(dead_code)]
-    pub genre: String,
 }
 
 impl ItunesSource {
@@ -223,7 +221,6 @@ impl ItunesSource {
                 .map(|r| ItunesArtist {
                     id: r.artist_id,
                     name: r.artist_name.trim().to_string(),
-                    genre: r.primary_genre_name.trim().to_string(),
                 })
                 .collect(),
         )
