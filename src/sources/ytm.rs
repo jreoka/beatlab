@@ -6,7 +6,7 @@ use chrono::Utc;
 use serde_json::Value;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tracing::{debug, warn};
 
@@ -28,6 +28,214 @@ pub struct YtmPlaylistHit {
 
 /// How long a harvested YouTube visitor ID is reused before fetching a new one.
 const VISITOR_DATA_TTL_SECS: i64 = 6 * 3600;
+
+/// Pseudo-header attached to a `ResolvedStream`'s headers when it was resolved
+/// through `BEATLAB_YT_PROXY`. googlevideo URLs are bound to the IP that called
+/// `/player`, so every later fetch of that URL (stream proxy, disk cache, ffmpeg)
+/// must leave through the same proxy. Consumers strip it with [`take_yt_route`]
+/// before sending anything upstream.
+pub const YT_ROUTE_HEADER: &str = "X-Beatlab-Yt-Route";
+const YT_ROUTE_PROXY: &str = "proxy";
+
+/// Cooldowns (seconds) for a player client after consecutive bot checks
+/// ("Sign in to confirm you're not a bot"). Reset by a successful resolution.
+const BOT_BENCH_STEPS_SECS: &[i64] = &[120, 300, 900, 1800];
+
+/// How `BEATLAB_YT_PROXY` is used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum YtProxyMode {
+    /// Direct first; the proxy is used only when YouTube bot-checks this server's IP.
+    Fallback,
+    /// Every `/player` resolution (and its stream) goes through the proxy.
+    Always,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct YtProxyConfig {
+    pub url: String,
+    pub mode: YtProxyMode,
+}
+
+impl YtProxyConfig {
+    /// Reads `BEATLAB_YT_PROXY` (e.g. `http://user:pass@host:port` or
+    /// `socks5h://host:1080`) and `BEATLAB_YT_PROXY_MODE` (`fallback` | `always`).
+    pub fn from_env() -> Option<Self> {
+        Self::parse(
+            std::env::var("BEATLAB_YT_PROXY").ok().as_deref(),
+            std::env::var("BEATLAB_YT_PROXY_MODE").ok().as_deref(),
+        )
+    }
+
+    fn parse(url: Option<&str>, mode: Option<&str>) -> Option<Self> {
+        let url = url?.trim();
+        if url.is_empty() || reqwest::Proxy::all(url).is_err() {
+            return None;
+        }
+        let mode = match mode.unwrap_or("").trim().to_ascii_lowercase().as_str() {
+            "always" => YtProxyMode::Always,
+            _ => YtProxyMode::Fallback,
+        };
+        Some(Self {
+            url: url.to_string(),
+            mode,
+        })
+    }
+
+    /// ffmpeg's HTTP protocol only understands plain HTTP proxies.
+    pub fn ffmpeg_http_proxy(&self) -> Option<&str> {
+        (self.url.starts_with("http://")).then_some(self.url.as_str())
+    }
+}
+
+/// Splits the internal route marker out of stream headers. Returns the headers
+/// that should actually be sent upstream and whether the stream was resolved
+/// through the YouTube proxy.
+pub fn take_yt_route(headers: &[(String, String)]) -> (Vec<(String, String)>, bool) {
+    let mut proxied = false;
+    let out = headers
+        .iter()
+        .filter(|(k, v)| {
+            if k.eq_ignore_ascii_case(YT_ROUTE_HEADER) {
+                proxied |= v == YT_ROUTE_PROXY;
+                false
+            } else {
+                true
+            }
+        })
+        .cloned()
+        .collect();
+    (out, proxied)
+}
+
+/// Why one `/player` attempt failed; decides whether retrying elsewhere can help.
+#[derive(Debug)]
+enum AttemptError {
+    /// IP/session reputation block ("not a bot", HTTP 429): another client,
+    /// visitor ID or egress IP may succeed.
+    Bot(String),
+    /// The video itself is unplayable (removed, private, region/age locked):
+    /// switching routes will not help.
+    Content(String),
+    /// Network trouble, malformed responses, CDN probe failures.
+    Other(String),
+}
+
+impl std::fmt::Display for AttemptError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AttemptError::Bot(m) | AttemptError::Content(m) | AttemptError::Other(m) => {
+                f.write_str(m)
+            }
+        }
+    }
+}
+
+/// True when a non-OK playability status is YouTube's anti-bot gate rather than
+/// a property of the video (age restriction and private videos also come back
+/// as `LOGIN_REQUIRED`).
+fn is_bot_check(status: &str, reason: &str) -> bool {
+    let r = reason.to_ascii_lowercase();
+    if r.contains("not a bot") || r.contains("unusual traffic") || r.contains("automated queries")
+    {
+        return true;
+    }
+    status == "LOGIN_REQUIRED"
+        && r.contains("confirm")
+        && !r.contains("age")
+        && !r.contains("private")
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ClientBench {
+    until: i64,
+    strikes: u32,
+}
+
+/// One egress path for `/player` calls (direct or through the proxy). Visitor
+/// IDs, client health and adaptive-403 state are all per-IP, so each route
+/// tracks its own.
+#[derive(Clone)]
+struct YtRoute {
+    http: reqwest::Client,
+    proxied: bool,
+    /// Index into `INNERTUBE_PLAYER_CLIENTS` that last succeeded on this route.
+    preferred_client: Arc<AtomicUsize>,
+    /// Epoch seconds until which adaptive audio-only URLs are skipped because
+    /// YouTube's CDN returned 403 past the init segment (PO-token gating on
+    /// datacenter IPs). Re-checked automatically after the cooldown expires.
+    adaptive_blocked_until: Arc<AtomicI64>,
+    /// YouTube visitor ID (`visitorData`) plus the epoch second it was obtained.
+    /// Sending one makes player requests look like a returning app session,
+    /// which reduces "Sign in to confirm you're not a bot" on datacenter IPs.
+    visitor_data: Arc<RwLock<Option<(String, i64)>>>,
+    /// Per-client cooldown after bot checks, so a flagged client is not retried
+    /// (and its timeout paid) on every single play.
+    bench: Arc<Mutex<Vec<ClientBench>>>,
+}
+
+impl YtRoute {
+    fn new(http: reqwest::Client, proxied: bool) -> Self {
+        Self {
+            http,
+            proxied,
+            preferred_client: Arc::new(AtomicUsize::new(0)),
+            adaptive_blocked_until: Arc::new(AtomicI64::new(0)),
+            visitor_data: Arc::new(RwLock::new(None)),
+            bench: Arc::new(Mutex::new(vec![
+                ClientBench::default();
+                INNERTUBE_PLAYER_CLIENTS.len()
+            ])),
+        }
+    }
+
+    fn label(&self) -> &'static str {
+        if self.proxied {
+            "proxy"
+        } else {
+            "direct"
+        }
+    }
+
+    fn bench_client(&self, idx: usize, now: i64) -> i64 {
+        let mut g = self.bench.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(b) = g.get_mut(idx) else { return 0 };
+        let step = (b.strikes as usize).min(BOT_BENCH_STEPS_SECS.len() - 1);
+        b.strikes = b.strikes.saturating_add(1);
+        b.until = now + BOT_BENCH_STEPS_SECS[step];
+        BOT_BENCH_STEPS_SECS[step]
+    }
+
+    fn clear_bench(&self, idx: usize) {
+        let mut g = self.bench.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(b) = g.get_mut(idx) {
+            *b = ClientBench::default();
+        }
+    }
+
+    /// Clients to try, in order. Benched clients are skipped; when every client
+    /// is benched, returns only the one whose cooldown ends first (a cheap
+    /// recovery probe) and flags `all_benched` so callers with another route
+    /// can skip this one entirely.
+    fn plan_clients(&self, now: i64) -> (Vec<usize>, bool) {
+        let order = client_attempt_order(
+            self.preferred_client.load(Ordering::Relaxed),
+            INNERTUBE_PLAYER_CLIENTS.len(),
+        );
+        let g = self.bench.lock().unwrap_or_else(|p| p.into_inner());
+        let until = |i: usize| g.get(i).map(|b| b.until).unwrap_or(0);
+        let active: Vec<usize> = order.iter().copied().filter(|&i| until(i) <= now).collect();
+        if !active.is_empty() {
+            return (active, false);
+        }
+        let probe = order.into_iter().min_by_key(|&i| until(i));
+        (probe.into_iter().collect(), true)
+    }
+
+    fn is_fully_benched(&self, now: i64) -> bool {
+        let g = self.bench.lock().unwrap_or_else(|p| p.into_inner());
+        g.iter().all(|b| b.until > now)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ResolvedStream {
@@ -145,20 +353,13 @@ impl InnertubePlayerClient {
 
 #[derive(Clone)]
 pub struct YtmSource {
+    /// Direct client for search/next/loudness lookups.
     http: reqwest::Client,
     player_endpoint: String,
-    /// Index into `INNERTUBE_PLAYER_CLIENTS` that last succeeded. When YouTube
-    /// breaks one player client, subsequent plays start with the working one.
-    preferred_client: Arc<AtomicUsize>,
-    /// Epoch seconds until which adaptive audio-only URLs are skipped because
-    /// YouTube's CDN returned 403 past the init segment (PO-token gating on
-    /// datacenter IPs). Re-checked automatically after the cooldown expires.
-    adaptive_blocked_until: Arc<AtomicI64>,
-    /// YouTube visitor ID (`visitorData`) plus the epoch second it was obtained.
-    /// Sending one makes player requests look like a returning app session,
-    /// which reduces "Sign in to confirm you're not a bot" on datacenter IPs.
-    visitor_data: Arc<RwLock<Option<(String, i64)>>>,
     visitor_endpoint: String,
+    /// `/player` egress routes in preference order: direct, then the optional
+    /// `BEATLAB_YT_PROXY` (or only the proxy in `always` mode).
+    routes: Vec<YtRoute>,
 }
 
 impl Default for YtmSource {
@@ -167,45 +368,78 @@ impl Default for YtmSource {
     }
 }
 
+/// Builds a reqwest client for YouTube traffic. Direct clients are pinned to
+/// IPv4 so `/youtubei/v1/player` and later googlevideo fetches always share an
+/// egress IP (googlevideo URLs are IP-bound); proxied clients rely on the proxy
+/// for that instead.
+pub fn yt_client_builder(proxy: Option<&str>) -> reqwest::ClientBuilder {
+    let builder = reqwest::Client::builder();
+    match proxy.and_then(|p| reqwest::Proxy::all(p).ok()) {
+        Some(p) => builder.proxy(p),
+        None => builder.local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+    }
+}
+
 impl YtmSource {
     pub fn new() -> Self {
-        Self::with_player_endpoint(INNERTUBE_PLAYER_URL.to_string())
+        Self::with_config(INNERTUBE_PLAYER_URL.to_string(), YtProxyConfig::from_env())
     }
 
+    #[cfg(test)]
     fn with_player_endpoint(player_endpoint: String) -> Self {
-        // Force IPv4 so `/youtubei/v1/player` and `StreamEngine::stream_http`
-        // always share the same egress IP (YouTube googlevideo URLs are IP-bound).
-        let http = reqwest::Client::builder()
-            .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
-            .timeout(Duration::from_secs(12))
-            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-            .build()
-            .unwrap_or_default();
+        Self::with_config(player_endpoint, None)
+    }
+
+    fn with_config(player_endpoint: String, proxy: Option<YtProxyConfig>) -> Self {
+        let build = |proxy: Option<&str>| {
+            yt_client_builder(proxy)
+                .timeout(Duration::from_secs(12))
+                .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+                .build()
+                .unwrap_or_default()
+        };
+        let http = build(None);
+        let direct = YtRoute::new(http.clone(), false);
+        let routes = match &proxy {
+            None => vec![direct],
+            Some(cfg) => {
+                let proxied = YtRoute::new(build(Some(&cfg.url)), true);
+                match cfg.mode {
+                    YtProxyMode::Always => vec![proxied],
+                    YtProxyMode::Fallback => vec![direct, proxied],
+                }
+            }
+        };
         let visitor_endpoint = player_endpoint.replacen("/player", "/visitor_id", 1);
         Self {
             http,
             player_endpoint,
-            preferred_client: Arc::new(AtomicUsize::new(0)),
-            adaptive_blocked_until: Arc::new(AtomicI64::new(0)),
-            visitor_data: Arc::new(RwLock::new(None)),
             visitor_endpoint,
+            routes,
         }
     }
 
-    fn cached_visitor_data(&self, now: i64) -> Option<String> {
-        let guard = self.visitor_data.read().unwrap_or_else(|p| p.into_inner());
+    /// True when YouTube is currently bot-checking every route and client, so
+    /// callers can go straight to another source instead of waiting.
+    pub fn is_bot_blocked(&self) -> bool {
+        let now = Utc::now().timestamp();
+        self.routes.iter().all(|r| r.is_fully_benched(now))
+    }
+
+    fn cached_visitor_data(route: &YtRoute, now: i64) -> Option<String> {
+        let guard = route.visitor_data.read().unwrap_or_else(|p| p.into_inner());
         guard
             .as_ref()
             .filter(|(_, at)| now - at < VISITOR_DATA_TTL_SECS)
             .map(|(v, _)| v.clone())
     }
 
-    fn store_visitor_data(&self, value: &str, now: i64) {
+    fn store_visitor_data(route: &YtRoute, value: &str, now: i64) {
         let value = value.trim();
         if value.is_empty() || value.len() > 512 {
             return;
         }
-        let mut guard = self.visitor_data.write().unwrap_or_else(|p| p.into_inner());
+        let mut guard = route.visitor_data.write().unwrap_or_else(|p| p.into_inner());
         // Keep the original timestamp when YouTube echoes the same ID back so
         // the TTL still forces a periodic rotation.
         if guard.as_ref().is_some_and(|(v, _)| v == value) {
@@ -215,17 +449,17 @@ impl YtmSource {
     }
 
     /// Forgets the visitor ID so the next resolution starts a fresh session
-    /// (used when every client was refused, in case the ID itself got flagged).
-    fn clear_visitor_data(&self) {
-        *self.visitor_data.write().unwrap_or_else(|p| p.into_inner()) = None;
+    /// (used after a bot check, in case the ID itself got flagged).
+    fn clear_visitor_data(route: &YtRoute) {
+        *route.visitor_data.write().unwrap_or_else(|p| p.into_inner()) = None;
     }
 
     /// Returns a usable visitor ID, fetching one from Innertube's `visitor_id`
     /// endpoint when none is cached. Failures are silent: requests simply go
     /// out without one, exactly as before.
-    async fn ensure_visitor_data(&self) -> Option<String> {
+    async fn ensure_visitor_data(&self, route: &YtRoute) -> Option<String> {
         let now = Utc::now().timestamp();
-        if let Some(v) = self.cached_visitor_data(now) {
+        if let Some(v) = Self::cached_visitor_data(route, now) {
             return Some(v);
         }
         let body = serde_json::json!({
@@ -240,7 +474,8 @@ impl YtmSource {
         });
         let resp = tokio::time::timeout(
             Duration::from_secs(3),
-            self.http
+            route
+                .http
                 .post(&self.visitor_endpoint)
                 .header("Content-Type", "application/json")
                 .header("Origin", "https://www.youtube.com")
@@ -258,8 +493,8 @@ impl YtmSource {
         let vd = val
             .pointer("/responseContext/visitorData")
             .and_then(|v| v.as_str())?;
-        self.store_visitor_data(vd, now);
-        self.cached_visitor_data(now)
+        Self::store_visitor_data(route, vd, now);
+        Self::cached_visitor_data(route, now)
     }
 
     /// Fetches YouTube's pre-computed ITU-R BS.1770 integrated loudness (LKFS/LUFS)
@@ -487,70 +722,134 @@ impl YtmSource {
 
     /// Resolve a playable HTTP audio URL + headers for a YouTube video ID or URL
     /// directly via YouTube's Innertube `/youtubei/v1/player` API (pure Rust, no yt-dlp).
+    ///
+    /// Bot checks ("Sign in to confirm you're not a bot") are handled in layers:
+    /// the refusing client is benched with an escalating cooldown, the visitor ID
+    /// is rotated before the next client is tried, and if the whole direct route
+    /// is refused the request is retried through `BEATLAB_YT_PROXY` when set.
     pub async fn resolve_stream(&self, video_id_or_url: &str) -> AppResult<ResolvedStream> {
         let video_id = extract_youtube_video_id(video_id_or_url)
             .ok_or_else(|| err_msg("Invalid YouTube video ID or URL"))?;
         let watch_url = format!("https://www.youtube.com/watch?v={}", video_id);
 
+        let now = Utc::now().timestamp();
+        let mut errors: Vec<String> = Vec::new();
+        let last = self.routes.len().saturating_sub(1);
+        for (ri, route) in self.routes.iter().enumerate() {
+            let (plan, all_benched) = route.plan_clients(now);
+            // A fully benched route is skipped while a later route can serve
+            // instead; it is retried once its shortest cooldown expires.
+            if all_benched && ri < last {
+                debug!(route = route.label(), "youtube route bot-benched; skipping");
+                continue;
+            }
+            match self.resolve_on_route(route, &plan, &video_id, &watch_url).await {
+                Ok(res) => return Ok(res),
+                Err((msg, content_only)) => {
+                    errors.push(format!("{}: {}", route.label(), msg));
+                    // The video itself is unplayable; another IP won't change that.
+                    if content_only {
+                        break;
+                    }
+                }
+            }
+        }
+        Err(err_msg(format!(
+            "Innertube player resolution failed: {}",
+            errors.join("; ")
+        )))
+    }
+
+    /// Tries `plan`'s clients on one route. On failure returns the last error and
+    /// whether every attempt failed because of the video itself.
+    async fn resolve_on_route(
+        &self,
+        route: &YtRoute,
+        plan: &[usize],
+        video_id: &str,
+        watch_url: &str,
+    ) -> Result<ResolvedStream, (String, bool)> {
         // Prefer pure audio-only adaptive streams across every client before ever
         // falling back to a muxed video+audio format (e.g. progressive MP4 itag 18).
         // Chrome on Android pauses `<audio>` elements on screen lock whenever the
         // demuxed container reports a video track (`HasVideo() == true`).
-        let mut last_err = String::new();
-        let order = client_attempt_order(
-            self.preferred_client.load(Ordering::Relaxed),
-            INNERTUBE_PLAYER_CLIENTS.len(),
-        );
-
-        let visitor_data = self.ensure_visitor_data().await;
+        let mut visitor_data = self.ensure_visitor_data(route).await;
+        let mut rotated_visitor = false;
+        let mut saw_bot = false;
+        let mut content_only = true;
+        let mut last_err = String::from("no player clients available");
         let mut first_muxed: Option<(usize, ResolvedStream)> = None;
-        for &idx in &order {
+        for &idx in plan {
             let client = &INNERTUBE_PLAYER_CLIENTS[idx];
             match self
-                .fetch_player_stream(client, &video_id, &watch_url, visitor_data.as_deref())
+                .fetch_player_stream(route, client, video_id, watch_url, visitor_data.as_deref())
                 .await
             {
                 Ok(res) if !res.has_video => {
-                    self.preferred_client.store(idx, Ordering::Relaxed);
+                    route.clear_bench(idx);
+                    route.preferred_client.store(idx, Ordering::Relaxed);
                     return Ok(res);
                 }
                 Ok(res) => {
+                    route.clear_bench(idx);
                     if first_muxed.is_none() {
                         first_muxed = Some((idx, res));
                     }
                 }
                 Err(e) => {
-                    warn!(
-                        client = client.name,
-                        video_id = %video_id,
-                        error = %e,
-                        "innertube player resolution attempt failed"
-                    );
+                    let bot = matches!(e, AttemptError::Bot(_));
+                    content_only &= matches!(e, AttemptError::Content(_));
+                    if bot {
+                        saw_bot = true;
+                        let secs = route.bench_client(idx, Utc::now().timestamp());
+                        warn!(
+                            route = route.label(),
+                            client = client.name,
+                            video_id = %video_id,
+                            bench_secs = secs,
+                            error = %e,
+                            "innertube player bot-checked; benching client"
+                        );
+                        // The visitor ID may be what got flagged: start the
+                        // remaining clients on a fresh session.
+                        if !rotated_visitor {
+                            rotated_visitor = true;
+                            Self::clear_visitor_data(route);
+                            visitor_data = self.ensure_visitor_data(route).await;
+                        }
+                    } else {
+                        warn!(
+                            route = route.label(),
+                            client = client.name,
+                            video_id = %video_id,
+                            error = %e,
+                            "innertube player resolution attempt failed"
+                        );
+                    }
                     last_err = e.to_string();
                 }
             }
         }
         if let Some((idx, res)) = first_muxed {
-            self.preferred_client.store(idx, Ordering::Relaxed);
+            route.preferred_client.store(idx, Ordering::Relaxed);
             return Ok(res);
         }
-        // Every client was refused: start the next attempt with a new visitor ID.
-        self.clear_visitor_data();
-        Err(err_msg(format!(
-            "Innertube player resolution failed: {}",
-            last_err
-        )))
+        if saw_bot {
+            Self::clear_visitor_data(route);
+        }
+        Err((last_err, content_only && !plan.is_empty()))
     }
 
     async fn fetch_player_stream(
         &self,
+        route: &YtRoute,
         client: &InnertubePlayerClient,
         video_id: &str,
         watch_url: &str,
         visitor_data: Option<&str>,
-    ) -> AppResult<ResolvedStream> {
+    ) -> Result<ResolvedStream, AttemptError> {
         let body = client.player_body(video_id, visitor_data);
-        let mut req = self
+        let mut req = route
             .http
             .post(&self.player_endpoint)
             .header("Content-Type", "application/json")
@@ -561,28 +860,34 @@ impl YtmSource {
             req = req.header("X-Goog-Visitor-Id", vd);
         }
         let resp = tokio::time::timeout(Duration::from_secs(10), req.json(&body).send())
-        .await
-        .map_err(|_| err_msg(format!("{} player request timed out", client.name)))?
-        .map_err(|e| err_msg(format!("{} player request error: {}", client.name, e)))?;
+            .await
+            .map_err(|_| AttemptError::Other(format!("{} player request timed out", client.name)))?
+            .map_err(|e| {
+                AttemptError::Other(format!("{} player request error: {}", client.name, e))
+            })?;
 
         if !resp.status().is_success() {
-            return Err(err_msg(format!(
-                "{} player HTTP {}",
-                client.name,
-                resp.status().as_u16()
-            )));
+            let code = resp.status().as_u16();
+            let msg = format!("{} player HTTP {}", client.name, code);
+            return Err(if code == 429 {
+                AttemptError::Bot(msg)
+            } else {
+                AttemptError::Other(msg)
+            });
         }
 
         let val: Value = tokio::time::timeout(Duration::from_secs(6), resp.json())
             .await
-            .map_err(|_| err_msg(format!("{} player response read timed out", client.name)))?
-            .map_err(|e| err_msg(format!("{} player invalid JSON: {}", client.name, e)))?;
+            .map_err(|_| {
+                AttemptError::Other(format!("{} player response read timed out", client.name))
+            })?
+            .map_err(|e| AttemptError::Other(format!("{} player invalid JSON: {}", client.name, e)))?;
 
         if let Some(vd) = val
             .pointer("/responseContext/visitorData")
             .and_then(|v| v.as_str())
         {
-            self.store_visitor_data(vd, Utc::now().timestamp());
+            Self::store_visitor_data(route, vd, Utc::now().timestamp());
         }
 
         let status = val
@@ -594,23 +899,25 @@ impl YtmSource {
                 .pointer("/playabilityStatus/reason")
                 .and_then(|r| r.as_str())
                 .unwrap_or("unplayable");
-            return Err(err_msg(format!(
-                "{} playability {}: {}",
-                client.name, status, reason
-            )));
+            let msg = format!("{} playability {}: {}", client.name, status, reason);
+            return Err(if is_bot_check(status, reason) {
+                AttemptError::Bot(msg)
+            } else {
+                AttemptError::Content(msg)
+            });
         }
 
         let loudness = parse_innertube_audio_config_loudness(&val);
         let candidates = select_innertube_format_candidates(&val);
         if candidates.is_empty() {
-            return Err(err_msg(format!(
+            return Err(AttemptError::Other(format!(
                 "{} returned no direct playable audio stream",
                 client.name
             )));
         }
 
         let now = Utc::now().timestamp();
-        let skip_adaptive = self.adaptive_blocked_until.load(Ordering::Relaxed) > now;
+        let skip_adaptive = route.adaptive_blocked_until.load(Ordering::Relaxed) > now;
         // The muxed candidate (if any) doubles as the unprobed backup for an
         // adaptive pick; probing it too would cost a request on every play.
         let muxed_fallback = candidates
@@ -620,12 +927,16 @@ impl YtmSource {
                 url: c.url.clone(),
                 ext: c.ext.clone(),
             });
+        let mut headers = vec![("User-Agent".to_string(), client.user_agent.to_string())];
+        if route.proxied {
+            headers.push((YT_ROUTE_HEADER.to_string(), YT_ROUTE_PROXY.to_string()));
+        }
         let mut last_probe_err = "stream URL rejected by upstream CDN";
         for cand in candidates {
             if !cand.has_video && skip_adaptive {
                 continue;
             }
-            match self.probe_stream_playable(&cand.url, client.user_agent).await {
+            match Self::probe_stream_playable(route, &cand.url, client.user_agent).await {
                 Ok(()) => {
                     let fallback = if cand.has_video {
                         None
@@ -634,7 +945,7 @@ impl YtmSource {
                     };
                     return Ok(ResolvedStream {
                         url: cand.url,
-                        headers: vec![("User-Agent".to_string(), client.user_agent.to_string())],
+                        headers,
                         ext: cand.ext,
                         source_webpage_url: watch_url.to_string(),
                         has_video: cand.has_video,
@@ -644,6 +955,7 @@ impl YtmSource {
                 }
                 Err(status) => {
                     debug!(
+                        route = route.label(),
                         client = client.name,
                         has_video = cand.has_video,
                         status,
@@ -653,7 +965,8 @@ impl YtmSource {
                         // Datacenter IPs often get 403 past the init segment on
                         // adaptive streams (PO-token gating); skip adaptive for
                         // 10 minutes and fall straight through to progressive.
-                        self.adaptive_blocked_until
+                        route
+                            .adaptive_blocked_until
                             .store(now + 600, Ordering::Relaxed);
                         last_probe_err = "adaptive stream returned HTTP 403 (PO-token gated)";
                     }
@@ -661,24 +974,29 @@ impl YtmSource {
             }
         }
 
-        Err(err_msg(format!("{} {}", client.name, last_probe_err)))
+        Err(AttemptError::Other(format!("{} {}", client.name, last_probe_err)))
     }
 
     /// Marks adaptive audio-only URLs as PO-token gated (HTTP 403) for 10 minutes
-    /// so subsequent plays go straight to the progressive fallback stream.
-    pub fn mark_adaptive_blocked(&self) {
-        self.adaptive_blocked_until
-            .store(Utc::now().timestamp() + 600, Ordering::Relaxed);
+    /// on the route the failing stream came from, so subsequent plays there go
+    /// straight to the progressive fallback stream.
+    pub fn mark_adaptive_blocked(&self, proxied: bool) {
+        if let Some(route) = self.routes.iter().find(|r| r.proxied == proxied) {
+            route
+                .adaptive_blocked_until
+                .store(Utc::now().timestamp() + 600, Ordering::Relaxed);
+        }
     }
 
     /// Probes the stream with the same open-ended `Range: bytes=0-` request that
     /// browser `<audio>` elements send (reading only the response headers, then
     /// dropping the body) so PO-token-gated adaptive URLs (which allow tiny
     /// bounded ranges but return 403 on `bytes=0-`) are caught immediately.
-    async fn probe_stream_playable(&self, url: &str, user_agent: &str) -> Result<(), u16> {
+    async fn probe_stream_playable(route: &YtRoute, url: &str, user_agent: &str) -> Result<(), u16> {
         let resp = tokio::time::timeout(
             Duration::from_secs(6),
-            self.http
+            route
+                .http
                 .get(url)
                 .header("User-Agent", user_agent)
                 .header("Range", "bytes=0-")
@@ -1914,7 +2232,7 @@ mod tests {
         assert!(resolved.headers.iter().any(|(k, v)| k == "User-Agent" && v.contains("Android")));
         let loudness = resolved.loudness.expect("loudness extracted from player payload");
         assert!((loudness.lufs - (-11.5)).abs() < 0.01);
-        assert!(ytm.adaptive_blocked_until.load(Ordering::Relaxed) > Utc::now().timestamp());
+        assert!(ytm.routes[0].adaptive_blocked_until.load(Ordering::Relaxed) > Utc::now().timestamp());
 
         server.abort();
     }
@@ -2006,14 +2324,222 @@ mod tests {
 
     #[test]
     fn visitor_data_expires_and_clears() {
-        let ytm = YtmSource::new();
-        ytm.store_visitor_data("abc", 1_000);
-        assert_eq!(ytm.cached_visitor_data(1_000 + 60).as_deref(), Some("abc"));
+        let ytm = YtmSource::with_player_endpoint(INNERTUBE_PLAYER_URL.to_string());
+        let r = &ytm.routes[0];
+        YtmSource::store_visitor_data(r, "abc", 1_000);
+        assert_eq!(YtmSource::cached_visitor_data(r, 1_000 + 60).as_deref(), Some("abc"));
         // Echoing the same ID must not extend its lifetime.
-        ytm.store_visitor_data("abc", 1_000 + 100);
-        assert_eq!(ytm.cached_visitor_data(1_000 + VISITOR_DATA_TTL_SECS), None);
-        ytm.store_visitor_data("def", 5_000);
-        ytm.clear_visitor_data();
-        assert_eq!(ytm.cached_visitor_data(5_001), None);
+        YtmSource::store_visitor_data(r, "abc", 1_000 + 100);
+        assert_eq!(YtmSource::cached_visitor_data(r, 1_000 + VISITOR_DATA_TTL_SECS), None);
+        YtmSource::store_visitor_data(r, "def", 5_000);
+        YtmSource::clear_visitor_data(r);
+        assert_eq!(YtmSource::cached_visitor_data(r, 5_001), None);
+    }
+
+    #[test]
+    fn bot_check_classification() {
+        assert!(is_bot_check("LOGIN_REQUIRED", "Sign in to confirm you’re not a bot"));
+        assert!(is_bot_check("LOGIN_REQUIRED", "Sign in to confirm you're not a bot"));
+        assert!(is_bot_check("UNPLAYABLE", "Our systems have detected unusual traffic"));
+        assert!(!is_bot_check("LOGIN_REQUIRED", "Sign in to confirm your age"));
+        assert!(!is_bot_check("LOGIN_REQUIRED", "This video is private"));
+        assert!(!is_bot_check("UNPLAYABLE", "Video unavailable"));
+        assert!(!is_bot_check("ERROR", "This video has been removed by the uploader"));
+    }
+
+    #[test]
+    fn proxy_config_parsing_and_route_marker() {
+        assert_eq!(YtProxyConfig::parse(None, None), None);
+        assert_eq!(YtProxyConfig::parse(Some("  "), None), None);
+        let cfg = YtProxyConfig::parse(Some("http://u:p@proxy:8080"), Some("ALWAYS")).unwrap();
+        assert_eq!(cfg.mode, YtProxyMode::Always);
+        assert_eq!(cfg.ffmpeg_http_proxy(), Some("http://u:p@proxy:8080"));
+        let socks = YtProxyConfig::parse(Some("socks5h://proxy:1080"), None).unwrap();
+        assert_eq!(socks.mode, YtProxyMode::Fallback);
+        assert_eq!(socks.ffmpeg_http_proxy(), None);
+
+        let hdrs = vec![
+            ("User-Agent".to_string(), "ua".to_string()),
+            (YT_ROUTE_HEADER.to_string(), YT_ROUTE_PROXY.to_string()),
+        ];
+        let (clean, proxied) = take_yt_route(&hdrs);
+        assert!(proxied);
+        assert_eq!(clean, vec![("User-Agent".to_string(), "ua".to_string())]);
+        let (clean, proxied) = take_yt_route(&clean);
+        assert!(!proxied);
+        assert_eq!(clean.len(), 1);
+    }
+
+    #[test]
+    fn bench_escalates_and_plans_recovery_probe() {
+        let ytm = YtmSource::with_player_endpoint(INNERTUBE_PLAYER_URL.to_string());
+        let r = &ytm.routes[0];
+        let n = INNERTUBE_PLAYER_CLIENTS.len();
+        assert_eq!(r.plan_clients(1_000), ((0..n).collect::<Vec<_>>(), false));
+        assert_eq!(r.bench_client(0, 1_000), BOT_BENCH_STEPS_SECS[0]);
+        assert_eq!(r.bench_client(0, 1_000), BOT_BENCH_STEPS_SECS[1]);
+        let (plan, all) = r.plan_clients(1_000);
+        assert!(!all);
+        assert!(!plan.contains(&0));
+        for i in 1..n {
+            r.bench_client(i, 1_000);
+        }
+        assert!(r.is_fully_benched(1_000));
+        // Everything benched: probe only the client whose cooldown ends first.
+        let (plan, all) = r.plan_clients(1_000);
+        assert!(all);
+        assert_eq!(plan.len(), 1);
+        assert_ne!(plan[0], 0);
+        r.clear_bench(0);
+        assert!(!r.is_fully_benched(1_000));
+        assert_eq!(r.plan_clients(1_000).0, vec![0]);
+    }
+
+    /// Mock `/player` that bot-checks every client except `ok_client`, counting
+    /// calls per client name.
+    fn mock_player_app(
+        ok_client: Option<&'static str>,
+        stream_status: axum::http::StatusCode,
+        calls: Arc<Mutex<Vec<String>>>,
+    ) -> axum::Router {
+        use axum::extract::State;
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::routing::{get, post};
+        use axum::{Json, Router};
+        Router::new()
+            .route(
+                "/youtubei/v1/player",
+                post(
+                    move |State(calls): State<Arc<Mutex<Vec<String>>>>,
+                          headers: HeaderMap,
+                          Json(body): Json<Value>| async move {
+                        let name = body
+                            .pointer("/context/client/clientName")
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        calls.lock().unwrap().push(name.clone());
+                        let host = headers
+                            .get("host")
+                            .and_then(|h| h.to_str().ok())
+                            .unwrap_or("")
+                            .to_string();
+                        if Some(name.as_str()) == ok_client {
+                            return Json(serde_json::json!({
+                                "playabilityStatus": { "status": "OK" },
+                                "streamingData": {
+                                    "adaptiveFormats": [{
+                                        "itag": 251,
+                                        "url": format!("http://{}/stream/a?expire=1900000000", host),
+                                        "mimeType": "audio/webm; codecs=\"opus\"",
+                                        "bitrate": 155000
+                                    }]
+                                }
+                            }));
+                        }
+                        Json(serde_json::json!({
+                            "playabilityStatus": {
+                                "status": "LOGIN_REQUIRED",
+                                "reason": "Sign in to confirm you’re not a bot"
+                            }
+                        }))
+                    },
+                ),
+            )
+            .route("/stream/a", get(move || async move { (stream_status, "ok") }))
+            .route("/youtubei/v1/visitor_id", post(|| async { StatusCode::NOT_FOUND }))
+            .with_state(calls)
+    }
+
+    async fn serve(app: axum::Router) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let h = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (base, h)
+    }
+
+    #[tokio::test]
+    async fn bot_checked_clients_are_benched_between_plays() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let (base, server) = serve(mock_player_app(
+            Some("ANDROID_VR"),
+            axum::http::StatusCode::PARTIAL_CONTENT,
+            Arc::clone(&calls),
+        ))
+        .await;
+        let ytm = YtmSource::with_player_endpoint(format!("{}/youtubei/v1/player", base));
+        let res = ytm.resolve_stream("FGBhQbmPwH8").await.unwrap();
+        assert!(!res.has_video);
+        assert!(!res.headers.iter().any(|(k, _)| k == YT_ROUTE_HEADER));
+        assert_eq!(*calls.lock().unwrap(), vec!["ANDROID", "IOS", "ANDROID_VR"]);
+
+        // Second play goes straight to the working client: the refusing ones
+        // are benched instead of being retried (and re-flagged) every time.
+        calls.lock().unwrap().clear();
+        ytm.resolve_stream("FGBhQbmPwH8").await.unwrap();
+        assert_eq!(*calls.lock().unwrap(), vec!["ANDROID_VR"]);
+        assert!(!ytm.is_bot_blocked());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_proxy_route_when_direct_is_bot_checked() {
+        let direct_calls = Arc::new(Mutex::new(Vec::new()));
+        let proxy_calls = Arc::new(Mutex::new(Vec::new()));
+        // Direct "IP" bot-checks everything; the "proxy" (an HTTP proxy that
+        // answers absolute-form requests itself) serves ANDROID normally.
+        let (direct, s1) = serve(mock_player_app(
+            None,
+            axum::http::StatusCode::FORBIDDEN,
+            Arc::clone(&direct_calls),
+        ))
+        .await;
+        let (proxy, s2) = serve(mock_player_app(
+            Some("ANDROID"),
+            axum::http::StatusCode::PARTIAL_CONTENT,
+            Arc::clone(&proxy_calls),
+        ))
+        .await;
+        let ytm = YtmSource::with_config(
+            format!("{}/youtubei/v1/player", direct),
+            Some(YtProxyConfig {
+                url: proxy,
+                mode: YtProxyMode::Fallback,
+            }),
+        );
+        let res = ytm.resolve_stream("FGBhQbmPwH8").await.unwrap();
+        assert!(res.headers.iter().any(|(k, v)| k == YT_ROUTE_HEADER && v == YT_ROUTE_PROXY));
+        assert_eq!(direct_calls.lock().unwrap().len(), INNERTUBE_PLAYER_CLIENTS.len());
+        assert_eq!(*proxy_calls.lock().unwrap(), vec!["ANDROID"]);
+
+        // Direct route is fully benched now: the next play skips it entirely.
+        direct_calls.lock().unwrap().clear();
+        ytm.resolve_stream("FGBhQbmPwH8").await.unwrap();
+        assert!(direct_calls.lock().unwrap().is_empty());
+        assert!(!ytm.is_bot_blocked());
+        s1.abort();
+        s2.abort();
+    }
+
+    #[tokio::test]
+    async fn unplayable_video_does_not_bench_clients() {
+        use axum::routing::post;
+        use axum::{Json, Router};
+        let app = Router::new().route(
+            "/youtubei/v1/player",
+            post(|| async {
+                Json(serde_json::json!({
+                    "playabilityStatus": { "status": "ERROR", "reason": "Video unavailable" }
+                }))
+            }),
+        );
+        let (base, server) = serve(app).await;
+        let ytm = YtmSource::with_player_endpoint(format!("{}/youtubei/v1/player", base));
+        let err = ytm.resolve_stream("FGBhQbmPwH8").await.unwrap_err().to_string();
+        assert!(err.contains("Video unavailable"), "{}", err);
+        assert_eq!(ytm.routes[0].plan_clients(Utc::now().timestamp()).0.len(), INNERTUBE_PLAYER_CLIENTS.len());
+        server.abort();
     }
 }
