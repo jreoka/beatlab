@@ -7140,14 +7140,61 @@ fn infer_artist_catalog_scene(tracks: &[Track]) -> Option<&'static SceneFamily> 
 }
 
 fn track_in_scene_realm(t: &Track, fam: &SceneFamily) -> bool {
-    if track_matches_scene_family(t, "", fam) {
+    // Script-based scenes (japanese, korean, chinese, ...) need strong proof: the
+    // track carries the scene's script, or is tagged with an explicit scene genre
+    // (j-pop/j-rock/city pop/k-pop/...). Loose textual cues like "anime" are
+    // deliberately not enough — a Western anisong cover (e.g. Jonathan Young's
+    // "99") still reads as an odd one out next to a ZUTOMAYO seed even though its
+    // metadata says anime.
+    if track_in_scene_script(t, fam) || track_has_scene_genre_tag(t, fam) {
         return true;
     }
-    // Kanji-only Japanese titles/artists (e.g. 米津玄師) register as Cjk, not kana.
-    if fam.key == "japanese" && track_script_families(t).contains(&ScriptFamily::Cjk) {
-        return true;
+    // Script-less scenes (brazilian, french, latin, ...) can only be recognized by
+    // their genre cues, which are reliable there.
+    if fam.script.is_none() {
+        return track_matches_scene_family(t, "", fam);
     }
     false
+}
+
+/// The track's own title/artist/album actually write the scene's language.
+fn track_in_scene_script(t: &Track, fam: &SceneFamily) -> bool {
+    let Some(sf) = fam.script else {
+        return false;
+    };
+    let scripts = track_script_families(t);
+    // Kanji-only Japanese titles/artists (e.g. 米津玄師) register as Cjk, not kana.
+    if fam.key == "japanese" && scripts.contains(&ScriptFamily::Cjk) {
+        return true;
+    }
+    scripts.contains(&sf)
+}
+
+/// The track is explicitly tagged with one of the scene's genre labels.
+fn track_has_scene_genre_tag(t: &Track, fam: &SceneFamily) -> bool {
+    let g = t.genre.to_lowercase();
+    if g.trim().is_empty() {
+        return false;
+    }
+    scene_genre_tag_family_matches(&g, fam)
+}
+
+fn scene_genre_tag_family_matches(genre_low: &str, fam: &SceneFamily) -> bool {
+    split_genres(genre_low).into_iter().any(|g| match genre_family(&g) {
+        Some(9) => fam.key == "korean",
+        Some(10) | Some(11) => fam.key == "japanese",
+        Some(12) => fam.key == "chinese",
+        _ => false,
+    })
+}
+
+/// True when the track's genre gives something concrete to check against a scope.
+/// A bare "Anime" (or any other tag that maps to no known genre family) counts as
+/// no evidence at all.
+fn track_has_genre_evidence(t: &Track) -> bool {
+    split_genres(&t.genre)
+        .into_iter()
+        .any(|g| genre_family(&g).is_some())
 }
 
 impl RadioScope {
@@ -7303,13 +7350,19 @@ impl RadioScope {
                 .any(|topic| track_matches_topic(t, topic))
     }
 
-    /// `has_genre_clash` treats a track with no genre tag as neutral, so an
-    /// untagged track from an unrelated artist can drift into a genre-locked
-    /// radio as the occasional "odd one out" (live radio is full of sparse YTM
-    /// results). Only trust an untagged track when the seed's own neighborhood
-    /// or a locked language scene independently proves its affinity.
+    /// `has_genre_clash` treats a track with no usable genre tag as neutral, so an
+    /// untagged (or bare-"Anime"-tagged) track from an unrelated artist can drift
+    /// into a genre-locked radio as the occasional "odd one out" (live radio is
+    /// full of sparse YTM results). Only trust such a track when the seed's own
+    /// neighborhood or the scene's script independently proves its affinity.
     fn genre_unproven(&self, t: &Track) -> bool {
-        split_genres(&t.genre).is_empty() && self.scene.is_none() && !self.in_neighborhood(t)
+        if track_has_genre_evidence(t) {
+            return false;
+        }
+        if self.in_neighborhood(t) {
+            return false;
+        }
+        self.scene.map_or(true, |fam| !track_in_scene_script(t, fam))
     }
 
     fn is_off_topic_or_clashing(&self, t: &Track) -> bool {
@@ -7319,10 +7372,14 @@ impl RadioScope {
         if self.off_topic_holiday(t) || self.out_of_scene(t) {
             return true;
         }
-        if self.genres.is_empty() {
+        if self.genres.is_empty() && self.scene.is_none() {
+            // Nothing locked: there is no scope to clash with.
             return false;
         }
-        has_genre_clash(t, "", &self.genres) || self.genre_unproven(t)
+        if !self.genres.is_empty() && has_genre_clash(t, "", &self.genres) {
+            return true;
+        }
+        self.genre_unproven(t)
     }
 
     fn matches_external_candidate(&self, t: &Track) -> bool {
@@ -7332,10 +7389,13 @@ impl RadioScope {
         if self.off_topic_holiday(t) || self.out_of_scene(t) {
             return false;
         }
-        if self.genres.is_empty() {
+        if self.genres.is_empty() && self.scene.is_none() {
             return self.in_neighborhood(t);
         }
-        !has_genre_clash(t, "", &self.genres) && !self.genre_unproven(t)
+        if !self.genres.is_empty() && has_genre_clash(t, "", &self.genres) {
+            return false;
+        }
+        !self.genre_unproven(t)
     }
 
     /// Drops every track that clashes with the locked topic/scene/genre. An
@@ -13891,6 +13951,43 @@ mod tests {
         let kana = mk("ytm:kana", "ドライフラワー", "優里", "");
         assert!(!jp_scope.is_off_topic_or_clashing(&kana));
         assert!(jp_scope.is_off_topic_or_clashing(&untagged_rap));
+    }
+
+    #[test]
+    fn western_anisong_cover_is_off_scope_for_a_japanese_radio() {
+        let mk = |id: &str, title: &str, artist: &str, genre: &str| Track {
+            id: id.into(),
+            source: "ytm".into(),
+            title: title.into(),
+            artist: artist.into(),
+            genre: genre.into(),
+            ..Default::default()
+        };
+        // Romanized ZUTOMAYO seed whose scene only the artist's own discography proves.
+        let seed = mk("ytm:seed", "Byoushin wo Kamu", "ZUTOMAYO", "");
+        let catalog = vec![
+            mk("ytm:c1", "秒針を噛む", "ZUTOMAYO", ""),
+            mk("ytm:c2", "勘冴えて悔しいよ", "ZUTOMAYO", ""),
+        ];
+        let scope = RadioScope::from_seed_with_catalog(&seed, &[], &catalog);
+        assert_eq!(scope.scene.map(|f| f.key), Some("japanese"));
+
+        // Jonathan Young's English cover of MOB CHOIR "99" (Mob Psycho 100): the
+        // metadata says anime but it is not Japanese music.
+        for genre in ["Anime", "Rock", ""] {
+            let cover = mk("ytm:cover-99", "99", "Jonathan Young, MOB CHOIR", genre);
+            assert!(
+                scope.is_off_topic_or_clashing(&cover),
+                "anime cover tagged '{genre}' must stay out of a Japanese radio"
+            );
+            assert!(!scope.matches_external_candidate(&cover));
+        }
+
+        // Genuine Japanese neighbours stay in.
+        let kana = mk("ytm:kana", "ドライフラワー", "優里", "");
+        assert!(!scope.is_off_topic_or_clashing(&kana));
+        let jrock = mk("ytm:jrock", "Teenage Forever", "yonige", "J-Rock");
+        assert!(!scope.is_off_topic_or_clashing(&jrock));
     }
 
     #[test]
