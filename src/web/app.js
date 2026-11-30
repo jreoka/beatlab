@@ -200,6 +200,7 @@
     playCommitTimer: null,
     lastPlaySwitchAt: 0,
     lastCommittedTrackId: '',
+    pendingPlayReport: null,
     activeAudioToken: 0,
     qualityUpgradeProbe: null,
     lyricsAbortController: null,
@@ -7838,8 +7839,10 @@
     }
 
     loadLyricsForTrack(track.id);
-    state.lastCommittedTrackId = track.id;
-    sendTrackEvent(track.id, 'play', 1);
+    // Report the play once audio actually starts (see reportPendingPlay): a track
+    // that fails to load and gets auto-skipped must not count as listened.
+    state.lastCommittedTrackId = '';
+    state.pendingPlayReport = { trackId: track.id, token: loadToken };
 
     // Pre-warm next track
     scheduleWarmNextTrack(loadToken);
@@ -8504,6 +8507,22 @@
       },
       { keepalive: !!keepalive, token: tok }
     );
+  }
+
+  // Sends the deferred "play" for the current load once its audio is really playing.
+  // The track only becomes skip-eligible (lastCommittedTrackId) at that point too, so
+  // skipping something that is still loading is not recorded as a dislike.
+  function reportPendingPlay() {
+    const pending = state.pendingPlayReport;
+    if (!pending) return;
+    const cur = currentTrack();
+    if (pending.token !== state.activeAudioToken || !cur || cur.id !== pending.trackId) {
+      if (pending.token !== state.activeAudioToken) state.pendingPlayReport = null;
+      return;
+    }
+    state.pendingPlayReport = null;
+    state.lastCommittedTrackId = pending.trackId;
+    sendTrackEvent(pending.trackId, 'play', 1);
   }
 
   function sendTrackEvent(trackId, kind, value = 1) {
@@ -9270,6 +9289,7 @@
       updateMediaPositionState(true);
     });
     audio.addEventListener('playing', () => {
+      reportPendingPlay();
       clearStallWatch();
       ensureAudioNormGraph();
       setAudioLoading(false);
