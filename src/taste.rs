@@ -9427,6 +9427,24 @@ impl TasteEngine {
         count: usize,
         mode: RadioMode,
     ) -> Vec<Track> {
+        let tracks = self
+            .radio_next_tracks_ranked(user_id, seed, exclude_ids, client_recent, count, mode)
+            .await;
+        match seed {
+            Some(seed) => space_out_seed_echoes(tracks, seed, SEED_ECHO_GAP),
+            None => tracks,
+        }
+    }
+
+    async fn radio_next_tracks_ranked(
+        &self,
+        user_id: i64,
+        seed: Option<&Track>,
+        exclude_ids: &HashSet<String>,
+        client_recent: &[(String, i64)],
+        count: usize,
+        mode: RadioMode,
+    ) -> Vec<Track> {
         let sctx = self.build_scoring_context(user_id);
         let recent_penalties = self.build_recent_heard_penalties(user_id, &sctx, client_recent);
         let excluded_keys = self.resolve_excluded_song_keys(exclude_ids);
@@ -14680,6 +14698,45 @@ fn short_edit_radio_penalty(seed: Option<&Track>, t: &Track) -> f64 {
 
 const SHORT_EDIT_RADIO_PENALTY: f64 = 6.0;
 
+/// How many Up Next slots right after the seed should avoid "echoes" of it.
+const SEED_ECHO_GAP: usize = 2;
+
+/// True when `t` would feel like a near-repeat of the seed if it played right
+/// after it: same primary artist, or another recording of the same song.
+fn is_seed_echo(seed: &Track, t: &Track) -> bool {
+    let seed_artist = slug(&primary_artist(&seed.artist));
+    if !seed_artist.is_empty() && slug(&primary_artist(&t.artist)) == seed_artist {
+        return true;
+    }
+    let seed_title = slug(&crate::models::core_song_title(&seed.title));
+    !seed_title.is_empty() && slug(&crate::models::core_song_title(&t.title)) == seed_title
+}
+
+/// Soft spacing, not a ban: keeps tracks by the seed's artist (or other
+/// versions of the seed song) out of the first `gap` Up Next slots when other
+/// picks exist, so e.g. two Ella Fitzgerald Christmas standards don't play
+/// back-to-back. Deferred tracks are re-inserted just after the gap, spaced
+/// apart, so they stay near the top of the queue.
+fn space_out_seed_echoes(tracks: Vec<Track>, seed: &Track, gap: usize) -> Vec<Track> {
+    if gap == 0 || !tracks.iter().take(gap).any(|t| is_seed_echo(seed, t)) {
+        return tracks;
+    }
+    let mut out: Vec<Track> = Vec::with_capacity(tracks.len());
+    let mut deferred: Vec<Track> = Vec::new();
+    for t in tracks {
+        if out.len() < gap && is_seed_echo(seed, &t) {
+            deferred.push(t);
+        } else {
+            out.push(t);
+        }
+    }
+    for (i, t) in deferred.into_iter().enumerate() {
+        let at = (gap + i * 2).min(out.len());
+        out.insert(at, t);
+    }
+    out
+}
+
 fn default_radio_variety_jitter() -> f64 {
     use rand::Rng;
     rand::thread_rng().gen_range(0.0..0.45)
@@ -16347,6 +16404,34 @@ mod tests {
         let out = dedup_and_interleave(input, 4, 2);
         let artists: Vec<&str> = out.iter().map(|t| t.artist.as_str()).collect();
         assert_eq!(artists, vec!["Alpha", "Beta", "Gamma", "Alpha"]);
+    }
+
+    #[test]
+    fn seed_echoes_are_spaced_from_the_top_of_up_next() {
+        let mk = |id: &str, title: &str, artist: &str| Track {
+            id: id.into(),
+            title: title.into(),
+            artist: artist.into(),
+            ..Default::default()
+        };
+        let seed = mk("s", "Sleigh Ride", "Ella Fitzgerald");
+        let input = vec![
+            mk("e1", "Have Yourself A Merry Little Christmas", "Ella Fitzgerald"),
+            mk("b1", "Rockin' Around the Christmas Tree", "Brenda Lee"),
+            mk("x1", "Sleigh Ride", "The Ronettes"),
+            mk("d1", "The Christmas Song", "Nat King Cole"),
+            mk("f1", "Let It Snow", "Dean Martin"),
+            mk("g1", "Blue Christmas", "Elvis Presley"),
+        ];
+        let out = space_out_seed_echoes(input, &seed, 2);
+        let ids: Vec<&str> = out.iter().map(|t| t.id.as_str()).collect();
+        // Same-artist and same-song picks are kept, just not right after the seed.
+        assert_eq!(ids, vec!["b1", "d1", "e1", "f1", "x1", "g1"]);
+
+        // A single-artist pool is left playable rather than emptied.
+        let only = vec![mk("e1", "A", "Ella Fitzgerald"), mk("e2", "B", "Ella Fitzgerald")];
+        let out = space_out_seed_echoes(only, &seed, 2);
+        assert_eq!(out.len(), 2);
     }
 
     #[test]
