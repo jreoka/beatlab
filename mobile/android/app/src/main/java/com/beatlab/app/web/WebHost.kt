@@ -54,6 +54,23 @@ object WebHost {
 
     /** Called for links that leave Beatlab; the activity opens them in a browser. */
     var openExternal: ((Uri) -> Unit)? = null
+    /** Called (on the main thread) when the page switches between a light and a dark colour. */
+    var onPageLightChanged: ((Boolean) -> Unit)? = null
+        set(value) {
+            field = value
+            pageLight?.let { value?.invoke(it) }
+        }
+    private var pageLight: Boolean? = null
+
+    /** Sets --safe-top / --safe-bottom (CSS px) on the page; re-applied on every page load. */
+    private var safeAreaJs: String? = null
+
+    fun setSafeArea(topPx: Float, bottomPx: Float) {
+        val js = "(function(s){s.setProperty('--safe-top','${topPx}px');s.setProperty('--safe-bottom','${bottomPx}px');})(document.documentElement.style)"
+        safeAreaJs = js
+        main.post { webView?.evaluateJavascript(js, null) }
+    }
+
     /** Set by the activity to handle `<input type=file>`. */
     var chromeClient: android.webkit.WebChromeClient? = null
         set(value) {
@@ -148,6 +165,12 @@ object WebHost {
             pending.forEach { webView?.evaluateJavascript(it, null) }
             pending.clear()
         }
+        (msg.opt("light") as? Boolean)?.let { light ->
+            if (light != pageLight) {
+                pageLight = light
+                onPageLightChanged?.invoke(light)
+            }
+        }
         val token = msg.optString("token")
         if (token != (Api.token.value ?: "")) Api.saveToken(token.ifEmpty { null })
 
@@ -177,7 +200,16 @@ object WebHost {
         override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
             pageReady = false
         }
+
+        override fun onPageCommitVisible(view: WebView, url: String?) {
+            safeAreaJs?.let { view.evaluateJavascript(it, null) }
+        }
+
+        override fun onPageFinished(view: WebView, url: String?) {
+            safeAreaJs?.let { view.evaluateJavascript(it, null) }
+        }
     }
+
 
     /**
      * Injected before the web player loads. It captures the player's Media
@@ -214,10 +246,30 @@ object WebHost {
       };
     } catch (e) { return null; }
   }
+  // Whether the page's theme-color (any CSS colour) is light, for the
+  // status/nav bar icon colour. Null when unknown.
+  var lastTheme = null, lastLight = null;
+  function pageLight() {
+    try {
+      var meta = document.querySelector('meta[name="theme-color"]');
+      var color = meta ? meta.getAttribute('content') || '' : '';
+      if (!color || !document.body) return null;
+      if (color === lastTheme) return lastLight;
+      var probe = document.createElement('span');
+      probe.style.display = 'none';
+      probe.style.color = color;
+      document.body.appendChild(probe);
+      var rgb = (getComputedStyle(probe).color.match(/[\d.]+/g) || []).map(Number);
+      probe.remove();
+      lastTheme = color;
+      lastLight = rgb.length >= 3 ? (0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]) > 160 : null;
+      return lastLight;
+    } catch (e) { return null; }
+  }
   function report() {
     var token = '';
     try { token = localStorage.getItem('beatlab_token') || ''; } catch (e) {}
-    try { BeatlabAndroid.postMessage(JSON.stringify({ state: read(), token: token })); } catch (e) {}
+    try { BeatlabAndroid.postMessage(JSON.stringify({ state: read(), token: token, light: pageLight() })); } catch (e) {}
   }
   window.__beatlabNative = {
     command: function (action, arg) {
