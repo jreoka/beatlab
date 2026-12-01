@@ -1,8 +1,10 @@
 package com.beatlab.app.playback
 
+import android.app.ActivityManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
@@ -18,6 +20,7 @@ import androidx.media3.session.MediaSession
 import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionResult
 import com.beatlab.app.api.Api
+import com.beatlab.app.diag.PlaybackLog
 import com.beatlab.app.ui.MainActivity
 import com.beatlab.app.web.WebHost
 import com.beatlab.app.web.WebPlayerState
@@ -68,6 +71,8 @@ class PlaybackService : MediaLibraryService() {
 
     override fun onCreate() {
         super.onCreate()
+        PlaybackLog.init(this)
+        PlaybackLog.log("svc", "service created")
         Api.init(this)
         initLocks()
         WebHost.ensure(this)
@@ -81,6 +86,50 @@ class PlaybackService : MediaLibraryService() {
             .setSessionActivity(openApp)
             .build()
         WebHost.addListener(stateListener)
+        setListener(object : Listener {
+            override fun onForegroundServiceStartNotAllowedException() {
+                PlaybackLog.log("svc", "Android refused to start the foreground service")
+            }
+        })
+        heartbeat()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        PlaybackLog.log("svc", "start command action=${intent?.action ?: "-"} foreground=${isPlaybackOngoing()}")
+        return super.onStartCommand(intent, flags, startId)
+    }
+
+    /**
+     * Every 15 s: how Android currently treats the app (process importance,
+     * foreground service, network, doze) next to what the web player reports.
+     * A gap between these lines means the whole app was frozen.
+     */
+    private fun heartbeat() {
+        scope.launch {
+            while (true) {
+                logStatus()
+                delay(15_000)
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun logStatus() {
+        val info = ActivityManager.RunningAppProcessInfo().also { ActivityManager.getMyMemoryState(it) }
+        val am = getSystemService(ActivityManager::class.java)
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        val net = runCatching { cm?.activeNetworkInfo }.getOrNull()
+        val w = WebHost.state
+        val age = if (w.reportedAt > 0) (System.currentTimeMillis() - w.reportedAt) / 1000 else -1
+        PlaybackLog.log("svc",
+            "importance=${info.importance} fgService=${isPlaybackOngoing()} wakeLock=${wakeLock?.isHeld} " +
+            "net=${net?.typeName ?: "none"}/${net?.detailedState ?: "-"} " +
+            "bgRestricted=${if (Build.VERSION.SDK_INT >= 28) am?.isBackgroundRestricted else "-"} " +
+            "dataSaver=${cm?.restrictBackgroundStatus} " +
+            "idle=${pm?.isDeviceIdleMode} powerSave=${pm?.isPowerSaveMode} interactive=${pm?.isInteractive} " +
+            "batteryExempt=${pm?.isIgnoringBatteryOptimizations(packageName)} | " +
+            "web playing=${w.playing} buffering=${w.buffering} pos=${w.positionMs / 1000}s lastReport=${age}s ago")
     }
 
     private fun updateButtons(s: WebPlayerState) {
@@ -100,6 +149,7 @@ class PlaybackService : MediaLibraryService() {
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo) = session
 
     override fun onTaskRemoved(rootIntent: Intent?) {
+        PlaybackLog.log("svc", "task removed (app swiped away) playWhenReady=${player.playWhenReady}")
         // Keep playing in the background; stop the service only if idle.
         if (!player.playWhenReady) stopSelf()
     }
@@ -129,7 +179,10 @@ class PlaybackService : MediaLibraryService() {
         if (active) {
             lockReleaseJob?.cancel()
             lockReleaseJob = null
-            if (wakeLock?.isHeld == false) runCatching { wakeLock?.acquire() }
+            if (wakeLock?.isHeld == false) {
+                PlaybackLog.log("svc", "acquire wake/wifi locks")
+                runCatching { wakeLock?.acquire() }
+            }
             if (wifiLock?.isHeld == false) runCatching { wifiLock?.acquire() }
         } else if (lockReleaseJob == null && (wakeLock?.isHeld == true || wifiLock?.isHeld == true)) {
             lockReleaseJob = scope.launch {
@@ -143,11 +196,13 @@ class PlaybackService : MediaLibraryService() {
     private fun releaseLocks() {
         lockReleaseJob?.cancel()
         lockReleaseJob = null
+        if (wakeLock?.isHeld == true) PlaybackLog.log("svc", "release wake/wifi locks")
         if (wakeLock?.isHeld == true) runCatching { wakeLock?.release() }
         if (wifiLock?.isHeld == true) runCatching { wifiLock?.release() }
     }
 
     override fun onDestroy() {
+        PlaybackLog.log("svc", "service destroyed")
         WebHost.removeListener(stateListener)
         releaseLocks()
         scope.cancel()

@@ -20,6 +20,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
+import com.beatlab.app.diag.PlaybackLog
 import com.beatlab.app.playback.PlaybackService
 import com.beatlab.app.web.WebHost
 import com.google.common.util.concurrent.ListenableFuture
@@ -106,10 +107,41 @@ class MainActivity : ComponentActivity() {
         })
 
         if (Build.VERSION.SDK_INT >= 33) notifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        handleIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleIntent(intent)
+    }
+
+    /** The launcher shortcut "Share playback log" opens the share sheet with the log. */
+    private fun handleIntent(intent: Intent?) {
+        if (intent?.action != ACTION_SHARE_LOG) return
+        setIntent(Intent(this, MainActivity::class.java))
+        PlaybackLog.log("app", "log shared")
+        val send = Intent(Intent.ACTION_SEND)
+            .setType("text/plain")
+            .putExtra(Intent.EXTRA_SUBJECT, "Beatlab playback log")
+            .putExtra(Intent.EXTRA_TEXT, PlaybackLog.text())
+        try {
+            startActivity(Intent.createChooser(send, "Share playback log"))
+        } catch (_: ActivityNotFoundException) {}
+    }
+
+    override fun onResume() {
+        super.onResume()
+        PlaybackLog.log("ui", "activity resumed")
+    }
+
+    override fun onPause() {
+        PlaybackLog.log("ui", "activity paused")
+        super.onPause()
     }
 
     override fun onStart() {
         super.onStart()
+        PlaybackLog.log("ui", "activity started")
         WebHost.attach(container, this)
         // Binding a controller keeps the playback service (and its media
         // notification) running alongside the UI.
@@ -118,6 +150,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        PlaybackLog.log("ui", "activity stopped playing=${WebHost.state.playing}")
         if (WebHost.state.playing || WebHost.state.buffering) {
             runCatching {
                 ContextCompat.startForegroundService(this, Intent(this, PlaybackService::class.java))
@@ -132,10 +165,15 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        PlaybackLog.log("ui", "activity destroyed")
         WebHost.onPageLightChanged = null
         if (WebHost.chromeClient != null) WebHost.chromeClient = null
         WebHost.openExternal = null
         WebHost.detach(this)
         super.onDestroy()
+    }
+
+    companion object {
+        const val ACTION_SHARE_LOG = "com.beatlab.app.SHARE_PLAYBACK_LOG"
     }
 }

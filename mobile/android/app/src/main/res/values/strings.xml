@@ -1,3 +1,5 @@
 <resources>
     <string name="app_name">Beatlab</string>
+    <string name="share_log_short">Share log</string>
+    <string name="share_log_long">Share playback log</string>
 </resources>

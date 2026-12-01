@@ -217,14 +217,26 @@ final class WebBridge: NSObject, ObservableObject {
       function audio() { return document.getElementById('audio-el'); }
       function read() {
         try {
-          var md = navigator.mediaSession && navigator.mediaSession.metadata;
           var a = audio();
-          if (!md || !md.title || !a) return null;
+          if (!a) return null;
+          // The page's own interface first: Android's WebView has no
+          // navigator.mediaSession, so its metadata may never be set.
           var api = window.BeatlabNative, cur = api && api.current ? api.current() : null;
+          var md = navigator.mediaSession && navigator.mediaSession.metadata;
+          var title = (cur && cur.title) || (md && md.title) || '';
+          var artist = (cur && cur.artist) || (md && md.artist) || '';
+          var album = (cur && cur.album) || (md && md.album) || '';
+          if (!title && cur) {
+            // Older page: current() has only the id, so take the player bar's text.
+            var t = document.getElementById('pb-title'), ar = document.getElementById('pb-artist');
+            title = t ? (t.textContent || '').trim() : '';
+            artist = artist || (ar ? (ar.textContent || '').trim() : '');
+          }
+          if (!title) return null;
           var cover = document.getElementById('pb-cover');
-          var art = cover && /^https:/.test(cover.src) && !/\\/cover\\/default/.test(cover.src) ? cover.src : '';
+          var art = cover && cover.src.indexOf('https:') === 0 && cover.src.indexOf('/cover/default') < 0 ? cover.src : '';
           return {
-            title: md.title, artist: md.artist || '', album: md.album || '', artwork: art,
+            title: title, artist: artist, album: album, artwork: art,
             id: cur ? String(cur.id || '') : '', liked: !!(cur && cur.liked),
             paused: !!(a.paused || a.ended),
             position: isFinite(a.currentTime) ? a.currentTime : 0,
@@ -258,8 +270,10 @@ final class WebBridge: NSObject, ObservableObject {
       }
       window.__beatlabNative = {
         command: function (action, arg) {
-          var h = handlers[action], a = audio();
-          if (action === 'seekto') {
+          var api = window.BeatlabNative, h = handlers[action], a = audio();
+          if (api && api.command && api.command(action, arg)) {
+            // handled by the page
+          } else if (action === 'seekto') {
             if (h) h({ action: 'seekto', seekTime: arg }); else if (a) a.currentTime = arg;
           } else if (h) {
             h({ action: action });
