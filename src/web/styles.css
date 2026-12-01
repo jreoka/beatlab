@@ -5787,12 +5787,7 @@ html, body {
   .fs-quality-line:not(.hidden) {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
-    margin-top: 8px;
-    font-size: 11.5px;
-    font-weight: 600;
-    letter-spacing: 0.02em;
-    color: #e2b93b;
+    flex-shrink: 0;
   }
   /* Mini player: the mark sits right after the title/artist, before the heart. */
   #player-bar #pb-quality:not(.hidden) {
@@ -7472,6 +7467,16 @@ body:not(.audio-playing) .fs-player .fs-cover {
 }
 .fs-info {
   flex: 1;
+  min-width: 0;
+}
+.fs-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.fs-title-row h2 {
+  flex: 0 1 auto;
   min-width: 0;
 }
 .fs-info h2 {

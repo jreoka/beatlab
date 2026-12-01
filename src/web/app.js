@@ -7454,7 +7454,7 @@
     return fmt ? `Lossless ${fmt}` : 'Lossless';
   }
 
-  // Full player: the mark in the top bar plus, on phones, a labelled line under the artist.
+  // Full player: the mark in the top bar plus, on phones, the same mark right after the title.
   function setFsQuality(track) {
     setQualityMark($('fs-quality'), track);
     const line = $('fs-quality-line');
@@ -7462,7 +7462,7 @@
     const tier = qualityMarkTier(track);
     line.classList.toggle('hidden', !tier);
     line.innerHTML = tier
-      ? `<span class="quality-mark">${tier === 'hires' ? 'H' : 'L'}</span><span>${esc(qualityLabel(track))}</span>`
+      ? `<span class="quality-mark" title="${esc(qualityLabel(track))}">${tier === 'hires' ? 'H' : 'L'}</span>`
       : '';
   }
 
