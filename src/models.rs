@@ -300,11 +300,24 @@ impl Track {
         }
     }
 
+    /// The Deezer track this song is, for Deezer tracks and for copies from
+    /// other sources (e.g. a lossless Soulseek file) that took a Deezer
+    /// track's metadata.
+    pub fn deezer_track_id(&self) -> Option<String> {
+        if let Some(id) = self.id.strip_prefix("dz:") {
+            let id = id.trim();
+            if !id.is_empty() && id.chars().all(|c| c.is_ascii_digit()) {
+                return Some(id.to_string());
+            }
+        }
+        extract_meta_id_field(&self.meta, "deezer_track_id").filter(|id| id.chars().all(|c| c.is_ascii_digit()))
+    }
+
     /// Deezer only lists featured artists on the single-track endpoint, so
-    /// a Deezer track's full credits are looked up once (see
-    /// [`set_meta_artists`](Self::set_meta_artists)).
+    /// the full credits of a song matched to a Deezer track are looked up
+    /// once (see [`set_meta_artists_dz`](Self::set_meta_artists_dz)).
     pub fn needs_artist_lookup(&self) -> bool {
-        self.source == "deezer" && self.id.starts_with("dz:") && self.meta_artists().is_none()
+        self.meta_artists().is_none() && self.deezer_track_id().is_some()
     }
 
     fn meta_artists(&self) -> Option<Vec<ArtistRef>> {
@@ -1606,6 +1619,17 @@ mod tests {
         assert_eq!(refs[0].id, local.artist_id());
         assert_eq!(refs[1], ArtistRef { name: "B".into(), id: "ar:b".into() });
         assert!(!local.needs_artist_lookup());
+
+        // A lossless copy that took a Deezer track's metadata is looked up too.
+        let slsk = Track {
+            id: "slsk:abc".into(),
+            source: "soulseek".into(),
+            artist: "yama".into(),
+            meta: r#"{"deezer_track_id":3137601121,"deezer_artist_id":98064702}"#.into(),
+            ..Default::default()
+        };
+        assert_eq!(slsk.deezer_track_id().as_deref(), Some("3137601121"));
+        assert!(slsk.needs_artist_lookup());
 
         // A combined credit with a source id that belongs to the second artist:
         // neither name may borrow it.

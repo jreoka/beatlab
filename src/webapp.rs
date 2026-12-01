@@ -6550,7 +6550,7 @@ pub async fn track_artists(
         return err_res(StatusCode::NOT_FOUND, "Track not found");
     };
     if track.needs_artist_lookup() && !state.sources.deezer.is_blocked() {
-        if let Some(list) = state.sources.deezer.fetch_track_artists(&track.id).await {
+        if let Some(list) = state.sources.deezer.fetch_track_artists(&track.deezer_track_id().unwrap_or_default()).await {
             track.set_meta_artists_dz(&list);
             if let Err(e) = state.store.set_track_meta(&track.id, &track.meta) {
                 tracing::warn!("saving artist credits for {} failed: {}", track.id, e);
@@ -6600,7 +6600,7 @@ pub async fn track_artists_batch(
         let state = state.clone();
         async move {
             if track.needs_artist_lookup() && !blocked {
-                if let Some(list) = state.sources.deezer.fetch_track_artists(&track.id).await {
+                if let Some(list) = state.sources.deezer.fetch_track_artists(&track.deezer_track_id().unwrap_or_default()).await {
                     track.set_meta_artists_dz(&list);
                     if let Err(e) = state.store.set_track_meta(&track.id, &track.meta) {
                         tracing::warn!("saving artist credits for {} failed: {}", track.id, e);
