@@ -7181,6 +7181,39 @@ fn is_search_stopword(w: &str) -> bool {
     )
 }
 
+/// True when the query splits into the track's exact (or core/alias) title and a contiguous
+/// fragment of its primary artist's name, in either order — e.g. "mirror porter" or
+/// "porter mirror" for "Mirror" by Porter Robinson.
+fn query_is_title_plus_partial_artist(
+    q_words: &[String],
+    artist_words: &[String],
+    tl_words: &[String],
+    core_tl_words: &[String],
+    title_aliases: &[Vec<String>],
+    core_title_variants: &[Vec<String>],
+) -> bool {
+    if q_words.len() < 2 || artist_words.len() < 2 {
+        return false;
+    }
+    let is_title = |part: &[String]| {
+        !part.is_empty()
+            && (part == tl_words
+                || (!core_tl_words.is_empty() && part == core_tl_words)
+                || title_aliases.iter().any(|a| a.as_slice() == part)
+                || core_title_variants.iter().any(|v| v.as_slice() == part))
+    };
+    let is_artist_fragment = |part: &[String]| {
+        !part.is_empty()
+            && part.len() < artist_words.len()
+            && part.iter().all(|w| !is_search_stopword(w) && w.chars().count() >= 3)
+            && contains_word_phrase(artist_words, part)
+    };
+    (1..q_words.len()).any(|k| {
+        let (a, b) = q_words.split_at(k);
+        (is_title(a) && is_artist_fragment(b)) || (is_artist_fragment(a) && is_title(b))
+    })
+}
+
 pub fn search_match_score(t: &Track, query: &str) -> i32 {
     let q = query.trim().to_lowercase();
     if q.is_empty() {
@@ -7325,6 +7358,19 @@ pub fn search_match_score(t: &Track, query: &str) -> i32 {
                     s += 160;
                 }
             }
+        } else if !explicit_cover
+            && query_is_title_plus_partial_artist(
+                &q_words,
+                &primary_al_words,
+                &tl_words,
+                &core_tl_words,
+                &title_aliases,
+                &core_title_variants,
+            )
+        {
+            // Title plus only part of the artist's name (e.g. "mirror porter" for
+            // "Mirror" by Porter Robinson): nearly as strong as the full artist name.
+            s += 530;
         }
 
         if abl.contains(&q) || contains_word_phrase(&abl_words, &q_words) {
@@ -8951,6 +8997,24 @@ mod tests {
         assert_eq!(got.current_index, 1);
         assert_eq!(got.position_ms, 42000);
         assert_eq!(got.track_ids.len(), 3);
+    }
+
+    #[test]
+    fn search_match_title_plus_partial_artist_ranks_the_right_song_first() {
+        let target = sample_track("dz:mirror", "Mirror", "Porter Robinson", "Nurture");
+        let roly = sample_track("dz:roly", "The Mirror", "Roly Porter", "Life Cycle");
+        let remix = sample_track("dz:remix", "The Mirror (Luke Porter Remix)", "MDM", "Remixes");
+        for q in ["mirror porter", "porter mirror", "mirror robinson"] {
+            let s = search_match_score(&target, q);
+            assert!(s >= 550, "{q}: expected top-tier score, got {s}");
+            assert!(s > search_match_score(&roly, q) + 200, "{q} vs Roly Porter");
+            assert!(s > search_match_score(&remix, q) + 200, "{q} vs remix");
+        }
+        // Full artist name still scores at least as high as a partial one.
+        assert!(
+            search_match_score(&target, "mirror porter robinson")
+                >= search_match_score(&target, "mirror porter")
+        );
     }
 
     #[test]
