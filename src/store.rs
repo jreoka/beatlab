@@ -82,6 +82,28 @@ pub struct Store {
     /// Dedicated read-only WAL connection for heavy background reads (e.g.
     /// `load_transformer_corpus`) so they never contend with the writer mutex.
     read_conn: Option<Arc<Mutex<Connection>>>,
+    /// Per-user play stats pooled across copies of each recording; see `pooled_plays`.
+    plays_cache: Arc<Mutex<HashMap<i64, PlaysCacheEntry>>>,
+}
+
+/// How long pooled play stats are reused. A user's own plays clear it at once; the TTL
+/// only bounds how late a newly stored copy of a song picks up its pooled counts.
+const PLAYS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+struct PlaysCacheEntry {
+    built: std::time::Instant,
+    plays: Arc<PooledPlays>,
+}
+
+/// A user's listening stats with every copy of a recording (formats, albums, remasters)
+/// counted as one song.
+#[derive(Default)]
+struct PooledPlays {
+    /// One row per recording: its best-quality played copy and the summed stats.
+    rows: Vec<(Track, UserTrackStats)>,
+    /// Summed stats for every played copy and every other stored copy of the recording,
+    /// plus raw stats for ids whose track row is gone.
+    by_id: HashMap<String, UserTrackStats>,
 }
 
 /// A lightweight view of a persisted login session, safe to return to the
@@ -172,6 +194,7 @@ impl Store {
         let mut store = Self {
             conn: Arc::new(Mutex::new(conn)),
             read_conn: None,
+            plays_cache: Arc::default(),
         };
         store.init_schema()?;
         store.read_conn = Connection::open_with_flags(
@@ -193,6 +216,7 @@ impl Store {
         let store = Self {
             conn: Arc::new(Mutex::new(conn)),
             read_conn: None,
+            plays_cache: Arc::default(),
         };
         store.init_schema()?;
         Ok(store)
@@ -1519,6 +1543,8 @@ impl Store {
         }
         tx.execute("DELETE FROM users WHERE id = ?1", params![user_id])?;
         tx.commit()?;
+        drop(conn);
+        self.invalidate_plays(user_id);
         Ok(())
     }
 
@@ -3685,10 +3711,134 @@ impl Store {
             }
             _ => {}
         }
+        drop(conn);
+        if matches!(kind, "play" | "complete" | "skip") {
+            self.invalidate_plays(user_id);
+        }
         Ok(())
     }
 
+    fn invalidate_plays(&self, user_id: i64) {
+        self.plays_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&user_id);
+    }
+
+    /// The user's play stats pooled per recording, cached for `PLAYS_CACHE_TTL`.
+    fn pooled_plays(&self, user_id: i64) -> AppResult<Arc<PooledPlays>> {
+        {
+            let cache = self.plays_cache.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(e) = cache.get(&user_id) {
+                if e.built.elapsed() < PLAYS_CACHE_TTL {
+                    return Ok(e.plays.clone());
+                }
+            }
+        }
+        let plays = Arc::new(self.build_pooled_plays(user_id)?);
+        let mut cache = self.plays_cache.lock().unwrap_or_else(|p| p.into_inner());
+        cache.retain(|_, e| e.built.elapsed() < PLAYS_CACHE_TTL);
+        cache.insert(
+            user_id,
+            PlaysCacheEntry { built: std::time::Instant::now(), plays: plays.clone() },
+        );
+        Ok(plays)
+    }
+
+    fn build_pooled_plays(&self, user_id: i64) -> AppResult<PooledPlays> {
+        let raw = self.raw_track_stats_map(user_id)?;
+        let played: Vec<Track> = {
+            let conn = self.lock();
+            let sql = format!(
+                "SELECT {} FROM user_track_stats uts JOIN tracks t ON t.id = uts.track_id
+                 WHERE uts.user_id = ?1",
+                prefixed_track_cols("t")
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params![user_id], row_to_track)?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+
+        // Group played copies by recording; `members` lists every id sharing the counts.
+        struct Group {
+            best: Track,
+            stats: UserTrackStats,
+            members: Vec<String>,
+        }
+        let mut groups: Vec<Group> = Vec::new();
+        let mut by_key: HashMap<String, Vec<usize>> = HashMap::new();
+        for t in &played {
+            let st = raw.get(&t.id).copied().unwrap_or_default();
+            let key = t.recording_key();
+            let found = by_key
+                .get(&key)
+                .and_then(|ix| ix.iter().copied().find(|&i| same_recording(&groups[i].best, t)));
+            match found {
+                Some(i) => {
+                    let g = &mut groups[i];
+                    g.stats.play_count += st.play_count;
+                    g.stats.skip_count += st.skip_count;
+                    g.stats.last_played = g.stats.last_played.max(st.last_played);
+                    g.members.push(t.id.clone());
+                    let cur = std::mem::take(&mut g.best);
+                    g.best = crate::sources::merge_track_pair(cur, t.clone());
+                }
+                None => {
+                    by_key.entry(key).or_default().push(groups.len());
+                    groups.push(Group { best: t.clone(), stats: st, members: vec![t.id.clone()] });
+                }
+            }
+        }
+
+        // Stored copies not played yet show the song's counts too (e.g. the hi-res copy
+        // search now offers for a song played as AAC).
+        for copy in self.recording_copies(&played)? {
+            let found = by_key.get(&copy.recording_key()).and_then(|ix| {
+                ix.iter().copied().find(|&i| same_recording(&groups[i].best, &copy))
+            });
+            if let Some(i) = found {
+                groups[i].members.push(copy.id);
+            }
+        }
+
+        let mut by_id = raw;
+        let mut rows = Vec::with_capacity(groups.len());
+        for g in groups {
+            for id in g.members {
+                by_id.insert(id, g.stats);
+            }
+            rows.push((g.best, g.stats));
+        }
+        Ok(PooledPlays { rows, by_id })
+    }
+
+    /// Played rows (one per recording) with `play_count > 0`, sorted by `cmp`.
+    fn pooled_play_rows(
+        &self,
+        user_id: i64,
+        offset: usize,
+        limit: Option<usize>,
+        cmp: impl Fn(&UserTrackStats, &UserTrackStats) -> std::cmp::Ordering,
+    ) -> AppResult<Vec<(Track, UserTrackStats)>> {
+        let plays = self.pooled_plays(user_id)?;
+        let mut rows: Vec<&(Track, UserTrackStats)> =
+            plays.rows.iter().filter(|(_, st)| st.play_count > 0).collect();
+        rows.sort_by(|a, b| cmp(&a.1, &b.1));
+        Ok(rows
+            .into_iter()
+            .skip(offset)
+            .take(limit.unwrap_or(usize::MAX))
+            .cloned()
+            .collect())
+    }
+
+    /// Play/skip stats by track id, with every copy of a recording (other formats,
+    /// albums, remasters) carrying the song's combined counts.
     pub fn track_stats_map(&self, user_id: i64) -> AppResult<HashMap<String, UserTrackStats>> {
+        Ok(self.pooled_plays(user_id)?.by_id.clone())
+    }
+
+    fn raw_track_stats_map(&self, user_id: i64) -> AppResult<HashMap<String, UserTrackStats>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
             "SELECT track_id, play_count, skip_count, last_played FROM user_track_stats WHERE user_id = ?1",
@@ -3710,94 +3860,33 @@ impl Store {
         Ok(map)
     }
 
+    /// Recently played songs, one entry per recording (best-quality copy, pooled counts).
     pub fn user_recent_tracks(
         &self,
         user_id: i64,
         limit: usize,
         offset: usize,
     ) -> AppResult<Vec<(Track, UserTrackStats)>> {
-        let conn = self.lock();
-        let sql = format!(
-            "SELECT {}, uts.play_count, uts.skip_count, uts.last_played
-             FROM user_track_stats uts
-             JOIN tracks t ON t.id = uts.track_id
-             WHERE uts.user_id = ?1 AND uts.play_count > 0
-             ORDER BY uts.last_played DESC
-             LIMIT ?2 OFFSET ?3",
-            prefixed_track_cols("t")
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt
-            .query_map(params![user_id, limit as i64, offset as i64], |r| {
-                let t = row_to_track(r)?;
-                let st = UserTrackStats {
-                    play_count: r.get(21)?,
-                    skip_count: r.get(22)?,
-                    last_played: r.get(23)?,
-                };
-                Ok((t, st))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        self.pooled_play_rows(user_id, offset, Some(limit), |a, b| b.last_played.cmp(&a.last_played))
     }
 
+    /// Most-played songs, one entry per recording with plays of every copy added up.
     pub fn user_frequent_tracks(
         &self,
         user_id: i64,
         limit: usize,
         offset: usize,
     ) -> AppResult<Vec<(Track, UserTrackStats)>> {
-        let conn = self.lock();
-        let sql = format!(
-            "SELECT {}, uts.play_count, uts.skip_count, uts.last_played
-             FROM user_track_stats uts
-             JOIN tracks t ON t.id = uts.track_id
-             WHERE uts.user_id = ?1 AND uts.play_count > 0
-             ORDER BY uts.play_count DESC, uts.last_played DESC
-             LIMIT ?2 OFFSET ?3",
-            prefixed_track_cols("t")
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt
-            .query_map(params![user_id, limit as i64, offset as i64], |r| {
-                let t = row_to_track(r)?;
-                let st = UserTrackStats {
-                    play_count: r.get(21)?,
-                    skip_count: r.get(22)?,
-                    last_played: r.get(23)?,
-                };
-                Ok((t, st))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        self.pooled_play_rows(user_id, offset, Some(limit), |a, b| {
+            b.play_count.cmp(&a.play_count).then(b.last_played.cmp(&a.last_played))
+        })
     }
 
     pub fn user_all_recent_tracks(
         &self,
         user_id: i64,
     ) -> AppResult<Vec<(Track, UserTrackStats)>> {
-        let conn = self.lock();
-        let sql = format!(
-            "SELECT {}, uts.play_count, uts.skip_count, uts.last_played
-             FROM user_track_stats uts
-             JOIN tracks t ON t.id = uts.track_id
-             WHERE uts.user_id = ?1 AND uts.play_count > 0
-             ORDER BY uts.last_played DESC",
-            prefixed_track_cols("t")
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt
-            .query_map(params![user_id], |r| {
-                let t = row_to_track(r)?;
-                let st = UserTrackStats {
-                    play_count: r.get(21)?,
-                    skip_count: r.get(22)?,
-                    last_played: r.get(23)?,
-                };
-                Ok((t, st))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        self.pooled_play_rows(user_id, 0, None, |a, b| b.last_played.cmp(&a.last_played))
     }
 
     pub fn user_recent_events(&self, user_id: i64, limit: usize) -> AppResult<Vec<Event>> {
@@ -8641,6 +8730,47 @@ mod tests {
         assert_eq!(store.starred_tracks(u.id).unwrap().len(), 1);
         store.unstar_track(u.id, &flac.id).unwrap();
         assert!(store.starred_ids(u.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn play_counts_pool_across_copies_of_a_recording() {
+        let store = Store::open_memory().unwrap();
+        let (u, _) = store.authenticate_or_create_user("plays", "pw").unwrap();
+        let aac = sample_track("dz:1", "Song", "Band", "Album");
+        let mut flac = sample_track("slsk:1", "Song (2015 Remaster) [FLAC]", "Band", "Best Of");
+        flac.source = "soulseek".into();
+        flac.format = "flac".into();
+        flac.bitrate = 1411;
+        let unplayed_copy = sample_track("dz:9", "Song", "Band", "Single");
+        let live = sample_track("dz:2", "Song (Live)", "Band", "Live Album");
+        store
+            .upsert_tracks(&[aac.clone(), flac.clone(), unplayed_copy.clone(), live.clone()])
+            .unwrap();
+
+        for _ in 0..3 {
+            store.record_event(u.id, &aac.id, "play", 1.0).unwrap();
+        }
+        store.record_event(u.id, &flac.id, "complete", 1.0).unwrap();
+        store.record_event(u.id, &flac.id, "skip", 1.0).unwrap();
+        store.record_event(u.id, &live.id, "play", 1.0).unwrap();
+
+        let stats = store.track_stats_map(u.id).unwrap();
+        for id in ["dz:1", "slsk:1", "dz:9"] {
+            assert_eq!(stats[id].play_count, 4, "{id}");
+            assert_eq!(stats[id].skip_count, 1, "{id}");
+        }
+        assert_eq!(stats["dz:2"].play_count, 1);
+
+        // Top songs: one entry per recording, shown as the lossless copy.
+        let top = store.user_frequent_tracks(u.id, 10, 0).unwrap();
+        assert_eq!(top.len(), 2);
+        assert_eq!(top[0].0.id, "slsk:1");
+        assert_eq!(top[0].1.play_count, 4);
+        assert_eq!(store.user_all_recent_tracks(u.id).unwrap().len(), 2);
+
+        // A new play shows up at once despite the cache.
+        store.record_event(u.id, &aac.id, "play", 1.0).unwrap();
+        assert_eq!(store.track_stats_map(u.id).unwrap()["slsk:1"].play_count, 5);
     }
 
     #[test]
