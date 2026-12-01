@@ -5768,6 +5768,41 @@ html, body {
 .quality-mark.empty {
   background: transparent;
 }
+/* Phone-only quality marks: in track rows' subtitle line and under the
+   artist in the full player (the desktop spots for them don't fit). */
+.quality-mark-inline,
+.fs-quality-line {
+  display: none;
+}
+@media (max-width: 780px) {
+  .track-row .quality-mark.quality-mark-inline {
+    display: inline-flex;
+    width: 14px;
+    height: 14px;
+    font-size: 9.5px;
+    border-radius: 3px;
+    margin-right: 5px;
+    vertical-align: 1px;
+  }
+  .fs-quality-line:not(.hidden) {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin-top: 8px;
+    font-size: 11.5px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    color: #e2b93b;
+  }
+  /* Mini player: the mark sits right after the title/artist, before the heart. */
+  #player-bar #pb-quality:not(.hidden) {
+    display: inline-flex !important;
+    order: 2;
+  }
+  #player-bar .pb-cover { order: 0; }
+  #player-bar .pb-meta { order: 1; }
+  #player-bar #pb-like { order: 3; }
+}
 
 /* ---------------- Sidebar & Navigation ---------------- */
 .sidebar {

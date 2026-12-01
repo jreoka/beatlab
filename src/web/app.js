@@ -1740,6 +1740,7 @@
     $('pb-artist').textContent = 'Select any track';
     $('pb-like').classList.remove('active');
     $('pb-quality').classList.add('hidden');
+    setFsQuality(null);
     $('pb-elapsed').textContent = '0:00';
     $('pb-duration').textContent = '0:00';
     $('pb-seek').value = '0';
@@ -5215,7 +5216,7 @@
             <div class="tr-title">${esc(t.title)}</div>
           </div>
           <div class="tr-sub">
-            ${artistLinksHtml(t)}
+            ${qualityMarkInlineHtml(t)}${artistLinksHtml(t)}
             ${t.album ? ` · <span class="clickable" onclick="event.stopPropagation();App.navigate('album/${navSeg(t.albumId)}')">${esc(t.album)}</span>` : ''}
             ${yearTag(t.year)}
           </div>
@@ -6682,7 +6683,7 @@
                           <div class="tr-title">${esc(t.title)}</div>
                         </div>
                         <div class="tr-sub">
-                          ${artistLinksHtml(t)}
+                          ${qualityMarkInlineHtml(t)}${artistLinksHtml(t)}
                           ${t.album ? ` · <span class="clickable" onclick="event.stopPropagation();App.navigate('album/${navSeg(t.albumId)}')">${esc(t.album)}</span>` : ''}
                         </div>
                       </div>
@@ -7141,7 +7142,7 @@
                 ${searchQuery && t.isTasteMatch ? '<span class="taste-pill">For You</span>' : ''}
               </div>
               <div class="tr-sub">
-                ${artistLinksHtml(t)}
+                ${qualityMarkInlineHtml(t)}${artistLinksHtml(t)}
                 ${t.album ? ` · <span class="clickable" onclick="event.stopPropagation();App.navigate('album/${navSeg(t.albumId)}')">${esc(t.album)}</span>` : ''}
                 ${showYear ? yearTag(t.year) : ''}
               </div>
@@ -7431,6 +7432,40 @@
     return `<span class="quality-mark" title="${esc(track.qualityBadge || '')}">${letter}</span>`;
   }
 
+  // The same mark inside a track row's subtitle line; only shown on phones,
+  // where the separate quality column doesn't fit.
+  function qualityMarkInlineHtml(track) {
+    const tier = qualityMarkTier(track);
+    if (!tier) return '';
+    const letter = tier === 'hires' ? 'H' : 'L';
+    return `<span class="quality-mark quality-mark-inline" title="${esc(track.qualityBadge || '')}">${letter}</span>`;
+  }
+
+  // "Hi-Res 24-bit/96 kHz" / "Lossless FLAC" from the server's quality badge.
+  function qualityLabel(track) {
+    const tier = qualityMarkTier(track);
+    if (!tier) return '';
+    const badge = String(track.qualityBadge || '').trim();
+    if (tier === 'hires') {
+      const m = badge.match(/(\d+)\s*\/\s*([\d.]+)\s*k/i);
+      return m ? `Hi-Res ${m[1]}-bit/${m[2]} kHz` : 'Hi-Res';
+    }
+    const fmt = badge.replace(/^lossless\s*/i, '').trim();
+    return fmt ? `Lossless ${fmt}` : 'Lossless';
+  }
+
+  // Full player: the mark in the top bar plus, on phones, a labelled line under the artist.
+  function setFsQuality(track) {
+    setQualityMark($('fs-quality'), track);
+    const line = $('fs-quality-line');
+    if (!line) return;
+    const tier = qualityMarkTier(track);
+    line.classList.toggle('hidden', !tier);
+    line.innerHTML = tier
+      ? `<span class="quality-mark">${tier === 'hires' ? 'H' : 'L'}</span><span>${esc(qualityLabel(track))}</span>`
+      : '';
+  }
+
   function setQualityMark(el, track) {
     if (!el) return;
     const tier = qualityMarkTier(track);
@@ -7500,7 +7535,7 @@
     if ($('fs-mini-cover')) $('fs-mini-cover').src = track.coverUrl;
     setFsTint(track.coverUrl);
     setQualityMark($('pb-quality'), track);
-    setQualityMark($('fs-quality'), track);
+    setFsQuality(track);
     syncPlayingTrackRows(track.id);
     renderQueuePanel();
     syncMediaSession(track, true);
@@ -8209,7 +8244,7 @@
     if ($('fs-mini-title')) $('fs-mini-title').textContent = track.title;
     if ($('fs-mini-artist')) $('fs-mini-artist').innerHTML = `${esc(track.artist)}${yearTag(track.year)}`;
     if ($('fs-like')) $('fs-like').classList.toggle('active', !!track.isStarred);
-    setQualityMark($('fs-quality'), track);
+    setFsQuality(track);
     if ($('fs-duration')) $('fs-duration').textContent = fmtTime(track.duration);
     if ($('fs-elapsed')) $('fs-elapsed').textContent = '0:00';
     if ($('fs-seek')) $('fs-seek').value = '0';
