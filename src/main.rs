@@ -525,8 +525,58 @@ async fn async_main() -> models::AppResult<()> {
         info!(address = %addr, data_dir = %data_dir.display(), "Beatlab listening — open sign-up enabled (Web UI)");
     }
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await?;
+
+    // On SIGTERM/SIGINT (deploys, `docker stop`) stop accepting connections and
+    // let in-flight requests finish. Long-lived streams (audio, lobby events)
+    // would hold that open forever, so give them a short grace period and then
+    // exit before the platform's kill timeout escalates to SIGKILL.
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        info!("shutdown requested — draining connections");
+        let _ = stop_tx.send(true);
+    });
+    let mut graceful_rx = stop_rx.clone();
+    let serve = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+        .with_graceful_shutdown(async move {
+            let _ = graceful_rx.wait_for(|stop| *stop).await;
+        });
+    let mut deadline_rx = stop_rx;
+    tokio::select! {
+        res = serve => res?,
+        _ = async move {
+            let _ = deadline_rx.wait_for(|stop| *stop).await;
+            tokio::time::sleep(SHUTDOWN_GRACE).await;
+        } => {
+            info!("shutdown grace period elapsed — closing remaining connections");
+        }
+    }
     Ok(())
+}
+
+/// How long open connections get to finish after a shutdown signal. Fly.io's
+/// default kill timeout is 5s, Docker's is 10s.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(4);
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
 }
 
 /// Replaces any client-supplied `x-beatlab-peer-ip` with the actual socket peer address.

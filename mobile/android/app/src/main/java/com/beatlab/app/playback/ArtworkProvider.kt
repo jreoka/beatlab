@@ -36,7 +36,9 @@ class ArtworkProvider : ContentProvider() {
         val ctx = context ?: throw FileNotFoundException()
         val encoded = uri.lastPathSegment ?: throw FileNotFoundException()
         val url = String(Base64.decode(encoded, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING))
-        if (!url.startsWith(Api.SERVER)) throw FileNotFoundException("Unexpected artwork host")
+        // The provider is exported, so only ever fetch from the Beatlab server
+        // (the trailing slash stops "https://server.evil.example" matching).
+        if (!url.startsWith(Api.SERVER + "/")) throw FileNotFoundException("Unexpected artwork host")
 
         val dir = File(ctx.cacheDir, "artwork").apply { mkdirs() }
         val file = File(dir, sha1(url))
