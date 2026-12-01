@@ -14,22 +14,22 @@ use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::Command;
 
-/// Loudness target (LUFS). `-7.0 LUFS` matches YouTube Music's full, punchy
-/// max-volume output so modern masters (`-6` to `-8 LUFS`) play around unity
-/// gain while ultra-hot masters are tamed and older/dynamic tracks lift cleanly
-/// to match.
+/// Loudness target (LUFS). `-14.0 LUFS` is the Spotify / YouTube standard.
+/// Nearly every modern master (electronic ones included, `-5` to `-10 LUFS`)
+/// is louder, so they are all simply turned down to the same level; a louder
+/// target can't be reached by quieter songs without limiting, which left loud
+/// and quiet masters mismatched and squashed dense ones.
 #[cfg(test)]
-pub const TARGET_LUFS: f64 = -7.0;
+pub const TARGET_LUFS: f64 = -14.0;
 /// True-peak ceiling (dBTP) of the player's look-ahead limiter
 /// (`web/limiter-worklet.js`).
 #[cfg(test)]
 pub const TRUE_PEAK_CEILING_DB: f64 = -1.0;
 /// How far (dB) a track's measured true peak may be pushed past the ceiling.
-/// Kept small so the limiter only catches the odd transient; boosting peaks
-/// further makes it (or, before it existed, a clipper) audibly distort dense
-/// masters such as electronic music.
+/// Zero: the gain alone keeps peaks under the ceiling, so the limiter is only
+/// a safety net for inaccurate peak measurements and never squashes a song.
 #[cfg(test)]
-pub const LIMITER_DEPTH_DB: f64 = 1.0;
+pub const LIMITER_DEPTH_DB: f64 = 0.0;
 /// Minimum/maximum allowed gain adjustment (dB) so corrupt/near-silent files
 /// can never produce extreme attenuation or noise-floor amplification.
 #[cfg(test)]
@@ -436,22 +436,31 @@ mod tests {
         let db = |g: f64| 20.0 * g.log10();
         let max_peak_db = TRUE_PEAK_CEILING_DB + LIMITER_DEPTH_DB;
 
-        // Ultra-loud master (-5.0 LUFS, -3 dBTP) -> attenuated by 2 dB to the target.
+        // Ultra-loud master (-5.0 LUFS, -3 dBTP) -> attenuated by 9 dB to the target.
         let loud = compute_output_gain(-5.0, -3.0, 1.0);
-        assert!((db(loud) - (-2.0)).abs() < 0.01);
+        assert!((db(loud) - (-9.0)).abs() < 0.01);
 
-        // Reference master at the target with headroom (-7.0 LUFS, -2 dBTP) -> unity.
-        let ref_track = compute_output_gain(-7.0, -2.0, 1.0);
+        // Reference master at the target with headroom (-14.0 LUFS, -2 dBTP) -> unity.
+        let ref_track = compute_output_gain(-14.0, -2.0, 1.0);
         assert!((ref_track - 1.0).abs() < 0.001);
 
-        // Dynamic track with lots of headroom (-17 LUFS, -12 dBTP) -> lifted the full +10 dB.
-        let dynamic = compute_output_gain(-17.0, -12.0, 1.0);
+        // Dynamic track with lots of headroom (-24 LUFS, -12 dBTP) -> lifted the full +10 dB.
+        let dynamic = compute_output_gain(-24.0, -12.0, 1.0);
         assert!((db(dynamic) - 10.0).abs() < 0.01);
 
-        // Typical loud electronic master (-9.9 LUFS, +1.2 dBTP, e.g. lossy overs):
-        // the +2.9 dB loudness boost is capped so its peaks stay at the limit.
-        let edm = compute_output_gain(-9.9, 1.2, 1.0);
-        assert!((db(edm) + 1.2 - max_peak_db).abs() < 0.01);
+        // Loud electronic master (-6 LUFS, +1.2 dBTP lossy overs) and a pop/rock
+        // master (-9 LUFS, -0.3 dBTP) both land exactly on the target, with no
+        // limiting needed for either.
+        let edm = compute_output_gain(-6.0, 1.2, 1.0);
+        let pop = compute_output_gain(-9.0, -0.3, 1.0);
+        assert!(((-6.0 + db(edm)) - TARGET_LUFS).abs() < 0.01);
+        assert!(((-9.0 + db(pop)) - TARGET_LUFS).abs() < 0.01);
+
+        // Quiet master with little headroom (-17 LUFS, -2.5 dBTP): lifted only until
+        // its peak reaches the ceiling.
+        let quiet = compute_output_gain(-17.0, -2.5, 1.0);
+        assert!((db(quiet) - 1.5).abs() < 0.01);
+        assert!((db(quiet) - 2.5 - max_peak_db).abs() < 0.01);
 
         // Whatever the input, boosted peaks never exceed ceiling + limiter depth.
         for lufs in [-30.0, -20.0, -14.0, -10.0, -7.0, -5.0] {

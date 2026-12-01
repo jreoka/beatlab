@@ -893,21 +893,21 @@
   // ---------------------------------------------------------------------------
   // Playback output & always-on EBU R128 loudness normalization
   // ---------------------------------------------------------------------------
-  // One constant gain per track, from the server's ITU-R BS.1770-4 measurement:
-  // hot masters are turned down towards NORM_TARGET_LUFS, and quieter tracks
-  // are turned up only as far as their measured true peak allows. A track is
-  // never pushed more than NORM_LIMITER_DEPTH_DB past the -1 dBTP ceiling, and
-  // that last dB is caught by a transparent look-ahead limiter (AudioWorklet,
-  // /web/limiter-worklet.js), so loud songs never clip or distort. Without the
-  // worklet, gain stops at the ceiling instead.
-  const NORM_TARGET_LUFS = -7.0;
+  // One constant gain per track, from the server's ITU-R BS.1770-4 measurement.
+  // The target is -14 LUFS (the Spotify / YouTube standard): almost every
+  // modern master, electronic or not, is louder than that, so nearly all songs
+  // are simply turned down to the same level. Quieter tracks are turned up only
+  // until their measured true peak reaches the -1 dBTP ceiling, so the
+  // look-ahead limiter (AudioWorklet, /web/limiter-worklet.js) is only a safety
+  // net and never squashes a song.
+  const NORM_TARGET_LUFS = -14.0;
   const NORM_CEILING_DBTP = -1.0;
-  const NORM_LIMITER_DEPTH_DB = 1.0;
+  const NORM_LIMITER_DEPTH_DB = 0.0;
   const NORM_MIN_GAIN_DB = -18.0;
   const NORM_MAX_GAIN_DB = 16.0;
-  // Matches a typical -7 LUFS modern master normalized to -7.0 LUFS (0 dB) so
-  // unmeasured tracks start at full listening volume without dipping quietly.
-  const NORM_DEFAULT_UNMEASURED_GAIN = 1.0;
+  // Until a track is measured, assume a typical modern master (~-9 LUFS), so the
+  // correction once its measurement arrives is small.
+  const NORM_DEFAULT_UNMEASURED_GAIN = Math.pow(10, -5.0 / 20);
   const NORM_CEILING_LIN = Math.pow(10, NORM_CEILING_DBTP / 20);
 
   const audioNorm = {

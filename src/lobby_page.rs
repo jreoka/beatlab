@@ -1294,13 +1294,15 @@ const TEMPLATE: &str = r##"<!DOCTYPE html>
       if (offsetSec > 0.5) u += `&t=${offsetSec.toFixed(2)}`;
       return u;
     }
-    // Loudness normalization: one gain per track, turned up only as far as the
-    // measured true peak allows (plus 1 dB caught by the look-ahead limiter
-    // worklet), so loud songs never clip. Same rules as the main web player.
-    const NORM_TARGET_LUFS = -7.0;
+    // Loudness normalization: one gain per track towards -14 LUFS, turned up
+    // only as far as the measured true peak stays under -1 dBTP, so the
+    // look-ahead limiter worklet is just a safety net. Same rules as the main
+    // web player.
+    const NORM_TARGET_LUFS = -14.0;
     const NORM_CEILING_LIN = Math.pow(10, -1.0 / 20);
-    const NORM_LIMITER_DEPTH_LIN = Math.pow(10, 1.0 / 20);
-    const NORM_DEFAULT_GAIN = 1.0;
+    const NORM_LIMITER_DEPTH_LIN = 1.0;
+    // Unmeasured tracks: assume a typical -9 LUFS master (-5 dB) until measured.
+    const NORM_DEFAULT_GAIN = Math.pow(10, -5.0 / 20);
     const NORM = {
       ctx: null, source: null, gainNode: null, limiterNode: null, ready: false, failed: false, connecting: false,
       trackId: '', loudness: null, metaRetryDoneFor: '', reqToken: 0, retryTimer: null, inFlight: false, cache: new Map(),
