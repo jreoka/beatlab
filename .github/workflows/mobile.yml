@@ -19,6 +19,12 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
+      - name: Cache debug keystore when no release keystore is configured
+        if: env.HAS_KEYSTORE != 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: beatlab-android-debug-keystore-v1
       - name: Decode release keystore
         if: env.HAS_KEYSTORE == 'true'
         run: |

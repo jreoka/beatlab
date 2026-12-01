@@ -676,6 +676,8 @@
         checkServerHealth();
         if (state.pendingNetworkResume && navigator.onLine !== false) {
           resumePendingNetworkPlayback();
+        } else if (!state.intentionalPause && currentTrack() && audio.ended) {
+          nextTrack(false);
         }
         const cur = currentTrack();
         if (cur) {
@@ -7085,7 +7087,7 @@
     const canReuseBuffered =
       !audio.error &&
       !!audio.getAttribute('src') &&
-      audio.readyState >= 3;
+      audio.readyState >= 2;
     state.intentionalPause = false;
     if (!canReuseBuffered) {
       state.pendingSeekSec = resumePos > 0.5 ? resumePos : 0;

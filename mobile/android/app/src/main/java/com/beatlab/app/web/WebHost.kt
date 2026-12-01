@@ -128,8 +128,10 @@ object WebHost {
     fun attach(host: ViewGroup, activity: Context) {
         val wv = ensure(activity)
         context?.baseContext = activity
-        (wv.parent as? ViewGroup)?.removeView(wv)
-        host.addView(wv, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        if (wv.parent !== host) {
+            (wv.parent as? ViewGroup)?.removeView(wv)
+            host.addView(wv, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        }
     }
 
     fun detach(appContext: Context) {

@@ -14,6 +14,7 @@ import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -109,6 +110,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        WebHost.attach(container, this)
         // Binding a controller keeps the playback service (and its media
         // notification) running alongside the UI.
         controller = MediaController.Builder(this, SessionToken(this, ComponentName(this, PlaybackService::class.java)))
@@ -116,6 +118,14 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        if (WebHost.state.playing || WebHost.state.buffering) {
+            runCatching {
+                ContextCompat.startForegroundService(this, Intent(this, PlaybackService::class.java))
+            }
+        }
+        // Detach the WebView while the activity is stopped/locked so Android
+        // doesn't treat the player's window as hidden and throttle JS/audio.
+        WebHost.detach(applicationContext)
         controller?.let(MediaController::releaseFuture)
         controller = null
         super.onStop()
