@@ -169,6 +169,8 @@
     unshuffledQueue: null,
     queueIndex: -1,
     pendingSeekSec: 0,
+    // When the audio element was last paused (0 while playing).
+    pausedSince: 0,
     shuffle: localStorage.getItem('beatlab_shuffle') === 'true',
     repeat: 'off', // off | all | one
     autoplay: localStorage.getItem('beatlab_autoplay') !== 'false',
@@ -8975,6 +8977,8 @@
     return run;
   }
 
+  const LONG_PAUSE_RELOAD_MS = 10 * 60 * 1000;
+
   function playCurrent() {
     const cur = currentTrack();
     if (!cur) return;
@@ -8985,7 +8989,13 @@
     state.hiddenResumeAttempted = false;
     syncMediaSession(cur, true);
     ensureUpcomingRadio();
+    // After a long pause (e.g. parked overnight, phone locked) the stream's
+    // connection is usually gone; resuming on it can sit "playing" with no
+    // sound. Reopen the stream at the same position instead.
+    const longPaused =
+      audio.paused && state.pausedSince > 0 && Date.now() - state.pausedSince > LONG_PAUSE_RELOAD_MS;
     const needsReload =
+      longPaused ||
       !audio.getAttribute('src') ||
       !!audio.error ||
       audio.networkState === HTMLMediaElement.NETWORK_NO_SOURCE;
@@ -9209,6 +9219,15 @@
       updateMediaPositionState(true);
       clearNowPlaying(false);
       if (state.queue.length) saveServerQueue();
+    });
+    audio.addEventListener('pause', () => {
+      if (!state.pausedSince) state.pausedSince = Date.now();
+    });
+    audio.addEventListener('playing', () => {
+      state.pausedSince = 0;
+    });
+    audio.addEventListener('emptied', () => {
+      state.pausedSince = 0;
     });
     audio.addEventListener('loadedmetadata', () => {
       if (state.pendingSeekSec > 0) {

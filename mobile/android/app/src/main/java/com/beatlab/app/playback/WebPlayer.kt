@@ -1,5 +1,6 @@
 package com.beatlab.app.playback
 
+import android.os.Handler
 import android.os.Looper
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -7,6 +8,7 @@ import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
 import androidx.media3.common.SimpleBasePlayer
 import androidx.media3.common.util.UnstableApi
+import com.beatlab.app.diag.PlaybackLog
 import com.beatlab.app.web.WebHost
 import com.beatlab.app.web.WebPlayerState
 import com.google.common.util.concurrent.Futures
@@ -27,11 +29,49 @@ class WebPlayer : SimpleBasePlayer(Looper.getMainLooper()) {
     private var web = WebHost.state
     /** Optimistic play/pause until the web player confirms. */
     private var wantPlaying: Boolean? = null
+    private val main = Handler(Looper.getMainLooper())
+
+    /** Called just before playback is asked to start (the service takes audio focus here). */
+    var onPlayRequested: (() -> Unit)? = null
 
     private val listener: (WebPlayerState) -> Unit = { s ->
         web = s
-        if (wantPlaying == s.playing) wantPlaying = null
+        if (wantPlaying == s.playing) {
+            wantPlaying = null
+            main.removeCallbacks(retryPlay)
+            main.removeCallbacks(giveUpPlay)
+        }
         invalidateState()
+    }
+
+    /**
+     * Play was pressed but the page hasn't started yet (still loading after the
+     * app was restarted in the background, or the stream is reconnecting): ask once more.
+     */
+    private val retryPlay = Runnable {
+        if (wantPlaying == true && !web.playing && !web.buffering) {
+            PlaybackLog.log("player", "play not confirmed by the page; asking again")
+            WebHost.play()
+        }
+    }
+
+    /**
+     * Stop claiming to play if the page never confirmed. Otherwise the car and
+     * lock screen keep moving the progress bar over silence.
+     */
+    private val giveUpPlay = Runnable {
+        if (wantPlaying == true && !web.playing) {
+            PlaybackLog.log("player", "page never started playing; showing paused")
+            wantPlaying = null
+            invalidateState()
+        }
+    }
+
+    private fun expectPlaying() {
+        main.removeCallbacks(retryPlay)
+        main.removeCallbacks(giveUpPlay)
+        main.postDelayed(retryPlay, RETRY_PLAY_MS)
+        main.postDelayed(giveUpPlay, GIVE_UP_PLAY_MS)
     }
 
     // Declared before `init`: addListener() calls back immediately and
@@ -99,22 +139,33 @@ class WebPlayer : SimpleBasePlayer(Looper.getMainLooper()) {
         // Position keeps moving between reports while playing.
         val elapsed = if (s.playing && !s.buffering) System.currentTimeMillis() - s.reportedAt else 0
         val position = (s.positionMs + elapsed).coerceAtMost(if (s.durationMs > 0) s.durationMs else Long.MAX_VALUE)
+        // Asked to play but the page hasn't confirmed: show it as loading, so the
+        // progress bar only moves once audio is really playing.
+        val starting = playing && !s.playing
 
         return builder
             .setPlaylist(listOf(placeholder(prevUid, "previous"), current, placeholder(nextUid, "next")))
             .setCurrentMediaItemIndex(1)
             .setContentPositionMs(
-                if (playing && !s.buffering) PositionSupplier.getExtrapolating(position, 1f)
+                if (s.playing && !s.buffering) PositionSupplier.getExtrapolating(position, 1f)
                 else PositionSupplier.getConstant(position)
             )
-            .setPlaybackState(if (s.buffering) STATE_BUFFERING else STATE_READY)
+            .setPlaybackState(if (s.buffering || starting) STATE_BUFFERING else STATE_READY)
             .setPlayWhenReady(playing, PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST)
             .build()
     }
 
     override fun handleSetPlayWhenReady(playWhenReady: Boolean): ListenableFuture<*> {
         wantPlaying = playWhenReady
-        if (playWhenReady) WebHost.play() else WebHost.pause()
+        if (playWhenReady) {
+            onPlayRequested?.invoke()
+            WebHost.play()
+            expectPlaying()
+        } else {
+            main.removeCallbacks(retryPlay)
+            main.removeCallbacks(giveUpPlay)
+            WebHost.pause()
+        }
         return Futures.immediateVoidFuture()
     }
 
@@ -134,8 +185,13 @@ class WebPlayer : SimpleBasePlayer(Looper.getMainLooper()) {
         val tracks = mediaItems.mapNotNull { item -> Catalog.trackIdOf(item)?.let(Catalog::cachedTrack) }
         if (tracks.isNotEmpty()) {
             val idx = if (startIndex in tracks.indices) startIndex else 0
+            onPlayRequested?.invoke()
             WebHost.playTracks(tracks.map { it.json }, idx)
             wantPlaying = true
+            main.removeCallbacks(retryPlay)
+            main.removeCallbacks(giveUpPlay)
+            // Starting a new list takes longer (the stream has to resolve); no early retry.
+            main.postDelayed(giveUpPlay, GIVE_UP_PLAY_MS * 2)
         }
         return Futures.immediateVoidFuture()
     }
@@ -161,7 +217,13 @@ class WebPlayer : SimpleBasePlayer(Looper.getMainLooper()) {
     }
 
     override fun handleRelease(): ListenableFuture<*> {
+        main.removeCallbacksAndMessages(null)
         WebHost.removeListener(listener)
         return Futures.immediateVoidFuture()
+    }
+
+    private companion object {
+        const val RETRY_PLAY_MS = 4_000L
+        const val GIVE_UP_PLAY_MS = 12_000L
     }
 }

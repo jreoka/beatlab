@@ -7,7 +7,7 @@ pub mod ytm;
 
 use crate::models::{AlbumSummary, ArtistSummary, Track};
 use async_trait::async_trait;
-use futures::future::join_all;
+use futures::future::{join_all, BoxFuture, FutureExt, Shared};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -43,6 +43,12 @@ pub struct SourceStatus {
 
 const SEARCH_CACHE_TTL: Duration = Duration::from_secs(90);
 const SEARCH_CACHE_MAX_ENTRIES: usize = 128;
+/// How long a source search may keep running after the request that started it
+/// stopped waiting. Its result is cached for the next search of the same query.
+const SOURCE_SEARCH_MAX: Duration = Duration::from_secs(20);
+
+/// One source's search, shared by every request waiting on the same query.
+type SharedSearch = Shared<BoxFuture<'static, Vec<Track>>>;
 
 #[derive(Clone)]
 struct CachedTrackSearch {
@@ -68,6 +74,8 @@ pub struct SourceRegistry {
     pub soulseek: Arc<SoulseekSource>,
     track_cache: Arc<Mutex<HashMap<String, CachedTrackSearch>>>,
     catalog_cache: Arc<Mutex<HashMap<String, CachedCatalogSearch>>>,
+    /// Source searches still running, keyed like their per-source cache entry.
+    inflight: Arc<Mutex<HashMap<String, SharedSearch>>>,
 }
 
 impl SourceRegistry {
@@ -87,6 +95,7 @@ impl SourceRegistry {
             soulseek,
             track_cache: Arc::new(Mutex::new(HashMap::new())),
             catalog_cache: Arc::new(Mutex::new(HashMap::new())),
+            inflight: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -236,9 +245,11 @@ impl SourceRegistry {
         if self.soulseek.available_or_connecting() {
             sources.push(&*self.soulseek);
         }
-        let res = self.run_source_search(sources, q, per_source).await;
-        self.put_cached_tracks(cache_key, res.0.clone(), res.1.clone());
-        res
+        let (tracks, hints, complete) = self.run_source_search(sources, q, per_source).await;
+        if complete {
+            self.put_cached_tracks(cache_key, tracks.clone(), hints.clone());
+        }
+        (tracks, hints)
     }
 
     /// Queries only low-latency sources (`local`, `deezer`, `ytm`) so search UI renders immediately.
@@ -256,9 +267,11 @@ impl SourceRegistry {
             return hit;
         }
         let sources: Vec<&dyn MusicSource> = vec![&*self.local, &self.deezer, &self.ytm];
-        let res = self.run_source_search(sources, q, per_source).await;
-        self.put_cached_tracks(cache_key, res.0.clone(), res.1.clone());
-        res
+        let (tracks, hints, complete) = self.run_source_search(sources, q, per_source).await;
+        if complete {
+            self.put_cached_tracks(cache_key, tracks.clone(), hints.clone());
+        }
+        (tracks, hints)
     }
 
     /// Queries slower/lossless-heavy sources (`archive`, `soulseek`) in a second phase.
@@ -275,8 +288,10 @@ impl SourceRegistry {
         if self.soulseek.available_or_connecting() {
             sources.push(&*self.soulseek);
         }
-        let (tracks, hints) = self.run_source_search(sources, q, per_source).await;
-        self.put_cached_tracks(cache_key, tracks.clone(), hints);
+        let (tracks, hints, complete) = self.run_source_search(sources, q, per_source).await;
+        if complete {
+            self.put_cached_tracks(cache_key, tracks.clone(), hints);
+        }
         tracks
     }
 
@@ -308,8 +323,14 @@ impl SourceRegistry {
                 self.deezer.search_artists(q, limit),
             ),
         );
+        // A timed-out lookup is not cached, so the next search asks Deezer again
+        // instead of showing no albums/artists for the rest of the cache window.
+        let complete = albums.is_ok() && artists.is_ok();
         let albums = albums.unwrap_or_default();
         let artists = artists.unwrap_or_default();
+        if !complete {
+            return (albums, artists);
+        }
         if let Ok(mut guard) = self.catalog_cache.lock() {
             if guard.len() >= SEARCH_CACHE_MAX_ENTRIES {
                 guard.retain(|_, v| v.created.elapsed() < SEARCH_CACHE_TTL);
@@ -329,25 +350,85 @@ impl SourceRegistry {
         (albums, artists)
     }
 
+    fn source_named(&self, name: &str) -> Option<&dyn MusicSource> {
+        match name {
+            "local" => Some(&*self.local),
+            "deezer" => Some(&self.deezer),
+            "ytm" => Some(&self.ytm),
+            "archive" => Some(&self.archive),
+            "soulseek" => Some(&*self.soulseek),
+            _ => None,
+        }
+    }
+
+    /// One source's results for `q`: from the per-source cache, from a search of
+    /// the same query that is already running, or from a new search on its own
+    /// task. That task runs to completion (up to [`SOURCE_SEARCH_MAX`]) and caches
+    /// what it found even when the request that started it stopped waiting, so a
+    /// slow source that missed the first search of a query is there for the next.
+    fn source_search(&self, name: &'static str, q: &str, per_source: usize) -> SharedSearch {
+        let key = format!("src:{name}:{per_source}:{}", q.to_lowercase());
+        if let Some((tracks, _)) = self.get_cached_tracks(&key) {
+            return futures::future::ready(tracks).boxed().shared();
+        }
+        let mut inflight = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(running) = inflight.get(&key) {
+            return running.clone();
+        }
+        let reg = self.clone();
+        let query = q.to_string();
+        let task_key = key.clone();
+        let handle = tokio::spawn(async move {
+            let tracks = match reg.source_named(name) {
+                Some(s) => tokio::time::timeout(SOURCE_SEARCH_MAX, s.search(&query, per_source))
+                    .await
+                    .unwrap_or_default(),
+                None => Vec::new(),
+            };
+            // Empty usually means the source failed or timed out; try again next time.
+            if !tracks.is_empty() {
+                reg.put_cached_tracks(task_key.clone(), tracks.clone(), HashMap::new());
+            }
+            reg.inflight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&task_key);
+            tracks
+        });
+        let shared = async move { handle.await.unwrap_or_default() }
+            .boxed()
+            .shared();
+        inflight.insert(key, shared.clone());
+        shared
+    }
+
+    /// Searches `sources` concurrently, waiting on each for its interactive
+    /// budget. The third value is false when any source ran past its budget, so
+    /// callers don't cache the incomplete result; the late source keeps running
+    /// and is cached on its own (see [`Self::source_search`]).
     async fn run_source_search(
         &self,
         sources: Vec<&dyn MusicSource>,
         q: &str,
         per_source: usize,
-    ) -> (Vec<Track>, HashMap<String, String>) {
+    ) -> (Vec<Track>, HashMap<String, String>, bool) {
         let futs = sources.into_iter().map(|s| {
             let per_src_timeout = match s.name() {
                 "local" => Duration::from_millis(1500),
                 "archive" | "soulseek" => Duration::from_millis(3500),
                 _ => Duration::from_millis(4000),
             };
+            let search = self.source_search(s.name(), q, per_source);
             async move {
-                tokio::time::timeout(per_src_timeout, s.search(q, per_source))
-                    .await
-                    .unwrap_or_default()
+                match tokio::time::timeout(per_src_timeout, search).await {
+                    Ok(tracks) => (tracks, true),
+                    Err(_) => (Vec::new(), false),
+                }
             }
         });
-        let batches = join_all(futs).await;
+        let results = join_all(futs).await;
+        let complete = results.iter().all(|(_, done)| *done);
+        let batches = results.into_iter().map(|(tracks, _)| tracks);
         let combined: Vec<Track> = batches
             .into_iter()
             .flatten()
@@ -364,7 +445,7 @@ impl SourceRegistry {
                 }
             }
         }
-        (dedup_and_rank_search(combined, q), ytm_ids_by_key)
+        (dedup_and_rank_search(combined, q), ytm_ids_by_key, complete)
     }
 
     fn get_cached_tracks(&self, key: &str) -> Option<(Vec<Track>, HashMap<String, String>)> {

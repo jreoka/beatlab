@@ -49,6 +49,7 @@ class PlaybackService : MediaLibraryService() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private lateinit var player: WebPlayer
+    private lateinit var focus: AudioFocus
     private var session: MediaLibrarySession? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
@@ -64,6 +65,7 @@ class PlaybackService : MediaLibraryService() {
         if (pendingLike?.let { it.first != s.trackId || it.second == s.liked } == true) pendingLike = null
         updateButtons(s)
         updateLocks(s.playing || s.buffering)
+        focus.onWebState(s.playing || s.buffering)
     }
 
     /** Last search's results, so Android Auto's count + page calls hit the API once. */
@@ -76,7 +78,9 @@ class PlaybackService : MediaLibraryService() {
         Api.init(this)
         initLocks()
         WebHost.ensure(this)
+        focus = AudioFocus(this)
         player = WebPlayer()
+        player.onPlayRequested = { focus.request() }
 
         val openApp = PendingIntent.getActivity(
             this, 0, Intent(this, MainActivity::class.java),
@@ -204,6 +208,7 @@ class PlaybackService : MediaLibraryService() {
     override fun onDestroy() {
         PlaybackLog.log("svc", "service destroyed")
         WebHost.removeListener(stateListener)
+        focus.abandon()
         releaseLocks()
         scope.cancel()
         session?.release()
