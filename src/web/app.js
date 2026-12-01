@@ -14011,10 +14011,49 @@
       playListByIds(tracks.map((t) => t.id), start);
       return true;
     },
-    // The playing track's id and like state, for the car/lock-screen heart.
+    // The playing track, for the media notification, lock screen, car
+    // screens and the heart button. The apps read this rather than
+    // navigator.mediaSession, which Android's WebView doesn't implement.
     current() {
       const t = currentTrack();
-      return t ? { id: t.id, liked: !!t.isStarred } : null;
+      if (!t) return null;
+      let coverUrl = '';
+      try {
+        coverUrl = t.coverUrl ? new URL(t.coverUrl, location.origin).href : '';
+      } catch {}
+      return {
+        id: t.id,
+        liked: !!t.isStarred,
+        title: t.title || '',
+        artist: t.artist || '',
+        album: t.album || '',
+        coverUrl,
+      };
+    },
+    // Transport controls from the notification, lock screen, headset and car.
+    command(action, arg) {
+      switch (action) {
+        case 'play':
+          playCurrent();
+          return true;
+        case 'pause':
+          pauseCurrent();
+          return true;
+        case 'nexttrack':
+          nextTrack(true);
+          return true;
+        case 'previoustrack':
+          prevTrack();
+          return true;
+        case 'seekto':
+          if (Number.isFinite(arg) && Number.isFinite(audio.duration)) {
+            audio.currentTime = Math.max(0, Math.min(arg, audio.duration));
+            updateMediaPositionState(true);
+          }
+          return true;
+        default:
+          return false;
+      }
     },
     toggleLike() {
       const t = currentTrack();
