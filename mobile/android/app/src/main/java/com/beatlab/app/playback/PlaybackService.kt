@@ -1,8 +1,12 @@
 package com.beatlab.app.playback
 
 import android.app.PendingIntent
+import android.content.Context
 import android.content.Intent
+import android.net.wifi.WifiManager
+import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
@@ -22,9 +26,12 @@ import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.guava.future
+import kotlinx.coroutines.launch
 
 /**
  * Exposes the web player (via [WebPlayer]) to the media notification, lock
@@ -40,6 +47,9 @@ class PlaybackService : MediaLibraryService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private lateinit var player: WebPlayer
     private var session: MediaLibrarySession? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var lockReleaseJob: Job? = null
 
     /** Heart button (notification, lock screen, Android Auto): like / unlike the current song. */
     private val likeCommand = SessionCommand(ACTION_LIKE, Bundle.EMPTY)
@@ -50,6 +60,7 @@ class PlaybackService : MediaLibraryService() {
     private val stateListener: (WebPlayerState) -> Unit = { s ->
         if (pendingLike?.let { it.first != s.trackId || it.second == s.liked } == true) pendingLike = null
         updateButtons(s)
+        updateLocks(s.playing || s.buffering)
     }
 
     /** Last search's results, so Android Auto's count + page calls hit the API once. */
@@ -58,6 +69,7 @@ class PlaybackService : MediaLibraryService() {
     override fun onCreate() {
         super.onCreate()
         Api.init(this)
+        initLocks()
         WebHost.ensure(this)
         player = WebPlayer()
 
@@ -92,8 +104,52 @@ class PlaybackService : MediaLibraryService() {
         if (!player.playWhenReady) stopSelf()
     }
 
+    @Suppress("DEPRECATION")
+    private fun initLocks() {
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Beatlab:Playback")?.apply {
+            setReferenceCounted(false)
+        }
+        val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        val wifiMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+        } else {
+            WifiManager.WIFI_MODE_FULL_HIGH_PERF
+        }
+        wifiLock = wm?.createWifiLock(wifiMode, "Beatlab:Playback")?.apply {
+            setReferenceCounted(false)
+        }
+    }
+
+    /**
+     * Keeps CPU and Wi-Fi awake while the WebView is playing or buffering.
+     * Delays release briefly so track transitions don't drop the locks.
+     */
+    private fun updateLocks(active: Boolean) {
+        if (active) {
+            lockReleaseJob?.cancel()
+            lockReleaseJob = null
+            if (wakeLock?.isHeld == false) runCatching { wakeLock?.acquire() }
+            if (wifiLock?.isHeld == false) runCatching { wifiLock?.acquire() }
+        } else if (lockReleaseJob == null && (wakeLock?.isHeld == true || wifiLock?.isHeld == true)) {
+            lockReleaseJob = scope.launch {
+                delay(5000)
+                lockReleaseJob = null
+                releaseLocks()
+            }
+        }
+    }
+
+    private fun releaseLocks() {
+        lockReleaseJob?.cancel()
+        lockReleaseJob = null
+        if (wakeLock?.isHeld == true) runCatching { wakeLock?.release() }
+        if (wifiLock?.isHeld == true) runCatching { wifiLock?.release() }
+    }
+
     override fun onDestroy() {
         WebHost.removeListener(stateListener)
+        releaseLocks()
         scope.cancel()
         session?.release()
         player.release()

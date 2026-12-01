@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.MutableContextWrapper
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.view.ViewGroup
@@ -103,6 +104,11 @@ object WebHost {
         }
         wv.webViewClient = Client()
         wv.webChromeClient = chromeClient ?: android.webkit.WebChromeClient()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            // Keep the renderer at important priority even when the screen is locked
+            // or MainActivity is backgrounded, so playback & JS timers aren't frozen.
+            wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+        }
 
         if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
             WebViewCompat.addWebMessageListener(wv, "BeatlabAndroid", setOf(ORIGIN)) { _, message, sourceOrigin, isMainFrame, _ ->

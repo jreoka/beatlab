@@ -7569,6 +7569,9 @@
           handlePlaybackFailure(loadToken, track, { allowRetry: true, resumePos: 0, fromStall: false });
           return;
         }
+        if (document.visibilityState === 'hidden') {
+          state.pendingNetworkResume = { trackId: track.id, pos: 0, token: loadToken };
+        }
         updatePlayButton(false);
         clearNowPlaying(false);
         console.warn('Playback prevented or error:', e);
@@ -8973,6 +8976,7 @@
       }
       const watchToken = state.activeAudioToken;
       const watchPos = audio.currentTime || 0;
+      const stallMs = document.visibilityState === 'hidden' ? 6000 : 15000;
       state.stallTimer = setTimeout(() => {
         state.stallTimer = null;
         if (watchToken !== state.activeAudioToken) return;
@@ -8980,7 +8984,7 @@
         const cur = currentTrack();
         if (!cur) return;
         const nowPos = audio.currentTime || 0;
-        // Only intervene if playback genuinely hasn't progressed for 15s.
+        // Only intervene if playback genuinely hasn't progressed.
         if (Math.abs(nowPos - watchPos) < 0.25 && audio.readyState < 3) {
           handlePlaybackFailure(watchToken, cur, {
             allowRetry: true,
@@ -8990,7 +8994,7 @@
             networkError: true,
           });
         }
-      }, 15000);
+      }, stallMs);
     };
 
     audio.addEventListener('play', () => {
@@ -9146,6 +9150,15 @@
       if (cur && state.lastScrobbleCompleteId !== cur.id) {
         state.lastScrobbleCompleteId = cur.id;
         sendTrackEvent(cur.id, 'complete', 1);
+      }
+      // Keep MediaSession active across track transitions so Android doesn't drop
+      // the foreground media service while loading the next track in background.
+      if (
+        state.queueIndex + 1 < state.queue.length ||
+        (state.repeat === 'all' && state.queue.length > 0) ||
+        (state.autoplay && cur)
+      ) {
+        setMediaPlaybackState('playing');
       }
       nextTrack(false);
     });
