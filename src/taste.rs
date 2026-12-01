@@ -10917,13 +10917,16 @@ fn compose_coherent_mix(
         if !is_entity && compute_query_era_match(t, intent) <= -0.35 {
             return false;
         }
-        // A decade mix cannot be padded with tracks whose era is unknown unless
-        // they carry independent query evidence (curated batch or YTM radio).
-        if !is_entity && intent.year_range.is_some() && t.year == 0 {
+        // A decade or classic mix cannot be padded with tracks whose era is unknown
+        // unless they carry independent query evidence.
+        if !is_entity && (intent.year_range.is_some() || intent.wants_classic) && t.year == 0 {
             let prior = curated_priors.get(&t.song_key()).copied().unwrap_or(0.0);
             let ag_unknown = mix_artist_genres(t, artist_genres);
             let theme = compute_query_theme_match_with_artist(t, ag_unknown, intent);
-            if prior <= 0.0 && theme < 0.35 && !ytm_query_keys.contains(&t.song_key()) {
+            let ytm_ok = intent.year_range.is_some()
+                && !intent.wants_classic
+                && ytm_query_keys.contains(&t.song_key());
+            if prior <= 0.0 && theme < 0.35 && !ytm_ok {
                 return false;
             }
         }
@@ -12176,7 +12179,7 @@ fn compute_query_era_match(t: &Track, intent: &SearchIntent) -> f64 {
         if t.year <= 1996 {
             return 0.4;
         }
-        if t.year >= 2015 {
+        if t.year >= 2005 {
             return -0.4;
         }
     }
@@ -13132,6 +13135,20 @@ pub(crate) fn has_genre_clash(t: &Track, artist_genres: &str, wanted_genres: &[S
 
     if wanted_genres.iter().any(|g| genre_matches_text(&meta, g)) {
         return false;
+    }
+    if wanted_genres
+        .iter()
+        .any(|g| g.eq_ignore_ascii_case("Classic Rock"))
+        && !meta.contains("rock")
+    {
+        // "Alternative", "Indie", "Emo", etc. share `genre_family` 1 with Rock,
+        // so modern alt-pop artists (e.g. Billie Eilish) would otherwise pass
+        // a Classic Rock filter when they carry no rock tag.
+        const NON_CLASSIC_ROCK_SUBS: &[&str] =
+            &["alternative", "indie", "emo", "shoegaze", "nu metal"];
+        if NON_CLASSIC_ROCK_SUBS.iter().any(|s| contains_term(&meta, s)) {
+            return true;
+        }
     }
     let wanted_families: HashSet<u8> = wanted_genres
         .iter()
@@ -17278,6 +17295,60 @@ mod tests {
         assert!(ids.contains(&"dz:zep"), "ids={:?}", ids);
         assert!(!ids.contains(&"dz:mc1"), "ids={:?}", ids);
         assert!(!ids.contains(&"dz:mc2"), "ids={:?}", ids);
+    }
+
+    #[test]
+    fn classic_rock_hits_rejects_modern_alternative_and_unverified_ytm_tracks() {
+        let store = Store::open_memory().unwrap();
+        let (u, _) = store.authenticate_or_create_user("classic_hits_user", "pw").unwrap();
+        let sources = SourceRegistry::new(
+            crate::sources::deezer::DeezerSource::new(),
+            crate::sources::ytm::YtmSource::new(),
+            crate::sources::archive::ArchiveSource::new(),
+            Arc::new(crate::sources::local::LocalSource::new(store.clone(), vec![])),
+            crate::sources::soulseek::SoulseekSource::new(store.clone(), std::env::temp_dir()),
+        );
+        let taste = TasteEngine::new(store.clone(), sources);
+        let mk = |id: &str, src: &str, title: &str, artist: &str, genre: &str, year: i32| Track {
+            id: id.into(),
+            source: src.into(),
+            title: title.into(),
+            artist: artist.into(),
+            album: title.into(),
+            genre: genre.into(),
+            year,
+            duration: 210,
+            bitrate: 256,
+            meta: r#"{"rank":850000}"#.into(),
+            ..Default::default()
+        };
+
+        let queen = mk("dz:queen", "deezer", "Bohemian Rhapsody", "Queen", "Classic Rock", 1975);
+        let eagles = mk("dz:eagles", "deezer", "Hotel California", "Eagles", "Classic Rock", 1976);
+        let billie_alt = mk("dz:billie1", "deezer", "bad guy", "Billie Eilish", "Alternative", 2019);
+        let billie_ytm = mk("ytm:billie2", "ytm", "BIRDS OF A FEATHER", "Billie Eilish", "", 0);
+        let modern_rock = mk("dz:modrock", "deezer", "Sex on Fire", "Kings of Leon", "Rock", 2008);
+
+        let mut ctx = SearchMixContext::default();
+        ctx.ytm_radio = vec![billie_ytm.clone()];
+
+        let res = taste.search_and_refine_with_context(
+            u.id,
+            "classic rock hits",
+            vec![queen.clone(), eagles.clone(), billie_alt, modern_rock],
+            vec![(
+                "Classic Rock Hits".to_string(),
+                vec![queen.clone(), eagles.clone()],
+            )],
+            ctx,
+        );
+        let mix = res.instant_mix.expect("classic rock hits mix should exist");
+        let ids: Vec<&str> = mix.tracks.iter().map(|t| t.id.as_str()).collect();
+        assert!(ids.contains(&"dz:queen"), "ids={:?}", ids);
+        assert!(ids.contains(&"dz:eagles"), "ids={:?}", ids);
+        assert!(!ids.contains(&"dz:billie1"), "ids={:?}", ids);
+        assert!(!ids.contains(&"ytm:billie2"), "ids={:?}", ids);
+        assert!(!ids.contains(&"dz:modrock"), "ids={:?}", ids);
     }
 
     #[test]

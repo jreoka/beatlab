@@ -7,6 +7,7 @@ mod lobby;
 mod lobby_page;
 mod models;
 mod profile_page;
+mod ratelimit;
 mod remote_cache;
 mod share_page;
 mod sources;
@@ -306,6 +307,8 @@ async fn async_main() -> models::AppResult<()> {
             header::CONTENT_TYPE,
         ]);
 
+    let limiter = Arc::new(ratelimit::RateLimiter::from_env());
+
     let app = Router::new()
         // Embedded Web Player SPA
         .merge(web_ui_routes())
@@ -500,6 +503,10 @@ async fn async_main() -> models::AppResult<()> {
         .route("/api/admin/users/{id}/purge", post(admin::purge_user))
         .layer(compression_layer())
         .layer(cors)
+        .layer(middleware::from_fn_with_state(
+            (state.clone(), limiter),
+            ratelimit::rate_limit_middleware,
+        ))
         .with_state(state);
 
     let app = if let Some(ref allowed) = allowed_url {
