@@ -644,6 +644,16 @@
       });
     });
 
+    if (typeof navigator !== 'undefined' && navigator.connection && typeof navigator.connection.addEventListener === 'function') {
+      navigator.connection.addEventListener('change', () => {
+        if (state.pendingNetworkResume && navigator.onLine !== false) {
+          checkServerHealth().then((ok) => {
+            if (ok) resumePendingNetworkPlayback();
+          });
+        }
+      });
+    }
+
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'hidden') {
         const cur = currentTrack();
@@ -7058,7 +7068,56 @@
 
   const MAX_CONSECUTIVE_PLAY_FAILURES = 5;
 
-  function scheduleNetworkRetry(errToken, track, resumePos = 0, fromStall = false, maxRetries = 3) {
+  function schedulePendingNetworkPoll(delayMs = 10000) {
+    if (state.networkRetryTimer || !state.pendingNetworkResume) return;
+    state.networkRetryTimer = setTimeout(() => {
+      state.networkRetryTimer = null;
+      if (!state.pendingNetworkResume) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        schedulePendingNetworkPoll(delayMs);
+        return;
+      }
+      resumePendingNetworkPlayback();
+    }, delayMs);
+  }
+
+  function attemptAudioPlayOrReload(track, resumePos, retryAttempt, errToken, onFailure) {
+    const canReuseBuffered =
+      !audio.error &&
+      !!audio.getAttribute('src') &&
+      audio.readyState >= 3;
+    state.intentionalPause = false;
+    if (!canReuseBuffered) {
+      state.pendingSeekSec = resumePos > 0.5 ? resumePos : 0;
+      state.isSwitchingTrack = true;
+      state.switchGuardUntil = Date.now() + 800;
+      try {
+        audio.src = buildStreamUrl(track, state.compatAttemptedId === track.id, 0, retryAttempt);
+      } finally {
+        state.isSwitchingTrack = false;
+      }
+    }
+    audio.play().catch((e) => {
+      if (errToken !== state.activeAudioToken) return;
+      if (e && e.name === 'AbortError') return;
+      if (e && e.name === 'NotAllowedError') {
+        // Keep pendingNetworkResume so returning to the foreground can still auto-resume.
+        state.pendingNetworkResume = { trackId: track.id, pos: resumePos > 0.5 ? resumePos : 0, token: errToken };
+        updatePlayButton(false);
+        return;
+      }
+      onFailure(e);
+    });
+  }
+
+  function scheduleNetworkRetry(
+    errToken,
+    track,
+    resumePos = 0,
+    fromStall = false,
+    maxRetries = 3,
+    networkError = false
+  ) {
     if (!track || errToken !== state.activeAudioToken) return false;
     const cur = currentTrack();
     if (!cur || cur.id !== track.id) return false;
@@ -7080,7 +7139,7 @@
     }
 
     const attempt = ++state.networkRetryCount;
-    const delayMs = fromStall ? 400 : Math.min(8000, 1500 * Math.pow(2, attempt - 1));
+    const delayMs = Math.min(8000, (fromStall ? 2000 : 1500) * Math.pow(2, attempt - 1));
     state.networkRetryTimer = setTimeout(() => {
       state.networkRetryTimer = null;
       if (errToken !== state.activeAudioToken) return;
@@ -7090,29 +7149,15 @@
         state.pendingNetworkResume = { trackId: track.id, pos: safePos, token: errToken };
         return;
       }
-      state.pendingSeekSec = safePos;
-      state.intentionalPause = false;
-      state.isSwitchingTrack = true;
-      state.switchGuardUntil = Date.now() + 800;
-      try {
-        audio.src = buildStreamUrl(nowCur, state.compatAttemptedId === nowCur.id, 0, attempt);
-        audio.play().catch((e) => {
-          if (errToken !== state.activeAudioToken) return;
-          if (e && e.name === 'AbortError') return;
-          if (e && e.name !== 'NotAllowedError') {
-            handlePlaybackFailure(errToken, nowCur, {
-              allowRetry: true,
-              maxRetries,
-              resumePos: safePos,
-              fromStall: false,
-            });
-          } else {
-            updatePlayButton(false);
-          }
+      attemptAudioPlayOrReload(nowCur, safePos, attempt, errToken, () => {
+        handlePlaybackFailure(errToken, nowCur, {
+          allowRetry: true,
+          maxRetries,
+          resumePos: safePos,
+          fromStall: false,
+          networkError: networkError || fromStall,
         });
-      } finally {
-        state.isSwitchingTrack = false;
-      }
+      });
     }, delayMs);
     return true;
   }
@@ -7120,7 +7165,7 @@
   async function handlePlaybackFailure(
     errToken,
     track,
-    { allowRetry = true, maxRetries = 3, resumePos = 0, fromStall = false } = {}
+    { allowRetry = true, maxRetries = 3, resumePos = 0, fromStall = false, networkError = false } = {}
   ) {
     if (!track || errToken !== state.activeAudioToken) return;
     const cur = currentTrack();
@@ -7129,35 +7174,42 @@
 
     const safePos = Number.isFinite(resumePos) && resumePos > 0.5 ? resumePos : 0;
     const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+    const isNetworkFailure = !!(fromStall || networkError || isOffline);
     if (isOffline) {
-      scheduleNetworkRetry(errToken, cur, safePos, fromStall, maxRetries);
+      scheduleNetworkRetry(errToken, cur, safePos, fromStall, maxRetries, isNetworkFailure);
       checkServerHealth();
       return;
     }
 
-    if (allowRetry && scheduleNetworkRetry(errToken, cur, safePos, fromStall, maxRetries)) {
+    if (allowRetry && scheduleNetworkRetry(errToken, cur, safePos, fromStall, maxRetries, isNetworkFailure)) {
       checkServerHealth();
       return;
     }
 
-    state.autoSkipAttemptedToken = errToken;
     clearPlaybackRecovery();
 
     // Confirm the Beatlab server itself is reachable before skipping so a server
-    // outage pauses and resumes cleanly instead of burning through the queue.
+    // outage or weak-signal stream drop pauses and resumes cleanly instead of
+    // burning through the queue.
     const serverUp = await checkServerHealth();
     if (errToken !== state.activeAudioToken) return;
     const latestCur = currentTrack();
     if (!latestCur || latestCur.id !== track.id) return;
 
-    if (!serverUp) {
+    if (!serverUp || isNetworkFailure) {
       state.pendingNetworkResume = { trackId: latestCur.id, pos: safePos, token: errToken };
       updatePlayButton(false);
       clearNowPlaying(false);
-      showToast(`Unable to play "${latestCur.title}" right now`);
+      if (serverUp && isNetworkFailure) {
+        schedulePendingNetworkPoll(10000);
+        showToast(`Connection weak — waiting to resume "${latestCur.title}"`);
+      } else {
+        showToast(`Unable to play "${latestCur.title}" right now`);
+      }
       return;
     }
 
+    state.autoSkipAttemptedToken = errToken;
     state.consecutivePlayFailures = (state.consecutivePlayFailures || 0) + 1;
 
     const hasNextInQueue = state.queueIndex + 1 < state.queue.length;
@@ -7199,26 +7251,20 @@
       state.pendingNetworkResume = null;
       return;
     }
-    state.pendingNetworkResume = null;
-    state.networkRetryCount = 0;
-    state.pendingSeekSec = pending.pos > 0.5 ? pending.pos : 0;
-    state.intentionalPause = false;
-    state.isSwitchingTrack = true;
-    state.switchGuardUntil = Date.now() + 800;
-    try {
-      audio.src = buildStreamUrl(cur, state.compatAttemptedId === cur.id, 0, Date.now() % 10000);
-      audio.play().catch((e) => {
-        if (pending.token !== state.activeAudioToken) return;
-        if (e && e.name === 'AbortError') return;
-        if (e && e.name !== 'NotAllowedError') {
-          handlePlaybackFailure(pending.token, cur, { allowRetry: true, resumePos: pending.pos, fromStall: false });
-          return;
-        }
-        updatePlayButton(false);
-      });
-    } finally {
-      state.isSwitchingTrack = false;
+    if (state.networkRetryTimer) {
+      clearTimeout(state.networkRetryTimer);
+      state.networkRetryTimer = null;
     }
+    state.networkRetryCount = 0;
+    attemptAudioPlayOrReload(cur, pending.pos, Date.now() % 10000, pending.token, () => {
+      state.pendingNetworkResume = null;
+      handlePlaybackFailure(pending.token, cur, {
+        allowRetry: true,
+        resumePos: pending.pos,
+        fromStall: false,
+        networkError: true,
+      });
+    });
   }
 
   // Quality mark: yellow "H" for hi-res, yellow "L" for lossless, nothing otherwise.
@@ -8938,9 +8984,10 @@
         if (Math.abs(nowPos - watchPos) < 0.25 && audio.readyState < 3) {
           handlePlaybackFailure(watchToken, cur, {
             allowRetry: true,
-            maxRetries: 2,
+            maxRetries: 3,
             resumePos: nowPos,
             fromStall: true,
+            networkError: true,
           });
         }
       }, 15000);
@@ -9068,7 +9115,13 @@
         return;
       }
       if (code === 2 || isOffline) {
-        handlePlaybackFailure(errToken, cur, { allowRetry: true, maxRetries: 3, resumePos: pos, fromStall: false });
+        handlePlaybackFailure(errToken, cur, {
+          allowRetry: true,
+          maxRetries: 3,
+          resumePos: pos,
+          fromStall: false,
+          networkError: true,
+        });
         return;
       }
       if (code === 4) {
