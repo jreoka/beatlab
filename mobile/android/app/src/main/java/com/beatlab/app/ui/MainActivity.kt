@@ -41,18 +41,33 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         WindowCompat.setDecorFitsSystemWindows(window, false)
-        WindowCompat.getInsetsController(window, window.decorView).apply {
+        // No scrim behind the system bars: the page's own colours run to the edges.
+        if (Build.VERSION.SDK_INT >= 29) {
+            window.isStatusBarContrastEnforced = false
+            window.isNavigationBarContrastEnforced = false
+        }
+        val barIcons = WindowCompat.getInsetsController(window, window.decorView).apply {
             isAppearanceLightStatusBars = false
             isAppearanceLightNavigationBars = false
         }
+        // Dark status/nav icons over a light page (light theme), light icons otherwise.
+        WebHost.onPageLightChanged = { light ->
+            barIcons.isAppearanceLightStatusBars = light
+            barIcons.isAppearanceLightNavigationBars = light
+        }
 
         container = FrameLayout(this).apply { setBackgroundColor(0xFF0B0B0D.toInt()) }
-        // Keep the web player clear of the status bar, navigation bar, cutouts and keyboard.
+        // The web player draws behind the status and navigation bars; their
+        // sizes go to the page as --safe-top / --safe-bottom so its header and
+        // bottom bar pad themselves while their colours reach the screen edges.
+        // Only side cutouts and the keyboard shrink the view itself.
         ViewCompat.setOnApplyWindowInsetsListener(container) { v, insets ->
-            val bars = insets.getInsets(
-                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout() or WindowInsetsCompat.Type.ime()
-            )
-            v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+            val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
+            val keyboard = ime.bottom > bars.bottom
+            v.setPadding(bars.left, 0, bars.right, if (keyboard) ime.bottom else 0)
+            val density = resources.displayMetrics.density
+            WebHost.setSafeArea(bars.top / density, if (keyboard) 0f else bars.bottom / density)
             WindowInsetsCompat.CONSUMED
         }
         setContentView(container)
@@ -107,6 +122,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        WebHost.onPageLightChanged = null
         if (WebHost.chromeClient != null) WebHost.chromeClient = null
         WebHost.openExternal = null
         WebHost.detach(this)

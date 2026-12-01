@@ -716,13 +716,13 @@ const TEMPLATE: &str = r##"<!DOCTYPE html>
     @media (max-width: 760px) {
       body.in-room { overflow: hidden; overscroll-behavior: none; }
       .shell { padding: 0 16px; }
-      .topbar { height: 56px; padding-top: env(safe-area-inset-top); }
+      .topbar { height: 56px; padding-top: var(--safe-top, env(safe-area-inset-top, 0px)); }
       /* Join screen fills the phone: big cover up top, form at thumb height. */
-      .gate { display: flex; padding: 4px 0 calc(16px + env(safe-area-inset-bottom)); }
+      .gate { display: flex; padding: 4px 0 calc(16px + var(--safe-bottom, env(safe-area-inset-bottom, 0px))); }
       .gate-card {
         max-width: none;
         flex: 1;
-        min-height: calc(100dvh - 56px - 20px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+        min-height: calc(100dvh - 56px - 20px - var(--safe-top, env(safe-area-inset-top, 0px)) - var(--safe-bottom, env(safe-area-inset-bottom, 0px)));
         gap: 16px;
         padding: 20px 18px;
       }
@@ -751,8 +751,8 @@ const TEMPLATE: &str = r##"<!DOCTYPE html>
       .room {
         display: flex;
         flex-direction: column;
-        height: calc(100dvh - 56px - env(safe-area-inset-top));
-        padding-bottom: calc(74px + env(safe-area-inset-bottom));
+        height: calc(100dvh - 56px - var(--safe-top, env(safe-area-inset-top, 0px)));
+        padding-bottom: calc(74px + var(--safe-bottom, env(safe-area-inset-bottom, 0px)));
         gap: 0;
       }
       .stage {
@@ -799,7 +799,7 @@ const TEMPLATE: &str = r##"<!DOCTYPE html>
         min-height: 0;
         contain: none;
         border-radius: 22px 22px 0 0;
-        padding-bottom: env(safe-area-inset-bottom);
+        padding-bottom: var(--safe-bottom, env(safe-area-inset-bottom, 0px));
         transform: translateY(105%);
         transition: transform 0.32s cubic-bezier(0.2, 0.8, 0.2, 1);
         box-shadow: 0 -16px 48px rgba(0, 0, 0, 0.45);
@@ -840,7 +840,7 @@ const TEMPLATE: &str = r##"<!DOCTYPE html>
         right: 0;
         bottom: 0;
         z-index: 30;
-        padding: 8px 12px calc(8px + env(safe-area-inset-bottom));
+        padding: 8px 12px calc(8px + var(--safe-bottom, env(safe-area-inset-bottom, 0px)));
         background: var(--surface);
         border-top: 1px solid var(--border);
       }
@@ -894,7 +894,7 @@ const TEMPLATE: &str = r##"<!DOCTYPE html>
         position: fixed;
         left: 16px;
         right: 16px;
-        bottom: calc(82px + env(safe-area-inset-bottom));
+        bottom: calc(82px + var(--safe-bottom, env(safe-area-inset-bottom, 0px)));
         z-index: 31;
         padding: 9px 14px 9px 9px;
         border-radius: 16px;
@@ -914,7 +914,7 @@ const TEMPLATE: &str = r##"<!DOCTYPE html>
         text-overflow: ellipsis;
       }
       .chat-ticker .tk-body { min-width: 0; flex: 1; }
-      .toast { bottom: calc(90px + env(safe-area-inset-bottom)); }
+      .toast { bottom: calc(90px + var(--safe-bottom, env(safe-area-inset-bottom, 0px))); }
     }
     /* Short phones (SE-class): tighten the join screen so it fits without scrolling. */
     @media (max-width: 760px) and (max-height: 700px) {

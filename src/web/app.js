@@ -13922,6 +13922,17 @@
       playListByIds(tracks.map((t) => t.id), start);
       return true;
     },
+    // The playing track's id and like state, for the car/lock-screen heart.
+    current() {
+      const t = currentTrack();
+      return t ? { id: t.id, liked: !!t.isStarred } : null;
+    },
+    toggleLike() {
+      const t = currentTrack();
+      if (!t) return false;
+      toggleTrackLike(t.id, $('pb-like'));
+      return true;
+    },
   });
 
   init();

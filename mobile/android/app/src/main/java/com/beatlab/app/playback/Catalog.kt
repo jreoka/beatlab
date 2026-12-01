@@ -4,6 +4,8 @@ import android.net.Uri
 import android.os.Bundle
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.session.MediaConstants
+import com.beatlab.app.BuildConfig
 import com.beatlab.app.api.Api
 import com.beatlab.app.api.Collection
 import com.beatlab.app.api.CollectionKind
@@ -39,6 +41,28 @@ object Catalog {
     fun append(listKey: String, tracks: List<Track>) = put(listKey, lists[listKey].orEmpty() + tracks)
 
     fun cachedTrack(id: String): Track? = tracksById[id]
+
+    // ---- Android Auto presentation ----------------------------------------
+    // Hints on a browsable item say how its *children* are drawn: artwork
+    // grids for albums/mixes/playlists, plain lists for songs and categories.
+
+    private const val LIST = MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_LIST_ITEM
+    private const val GRID = MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_GRID_ITEM
+
+    private fun style(browsable: Int, playable: Int = LIST) = Bundle().apply {
+        putInt(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_BROWSABLE, browsable)
+        putInt(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_PLAYABLE, playable)
+    }
+
+    /** Root-level defaults (returned with the library root). */
+    fun rootStyle(): Bundle = style(GRID)
+
+    private fun Bundle.group(title: String?) = apply {
+        if (title != null) putString(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_GROUP_TITLE, title)
+    }
+
+    private fun icon(name: String): Uri =
+        Uri.parse("android.resource://${BuildConfig.APPLICATION_ID}/drawable/$name")
 
     /** Returns (listKey, trackId) for a playable media id, or null. */
     fun parseTrackId(mediaId: String): Pair<String, String>? {
@@ -77,19 +101,20 @@ object Catalog {
     // ---- Browse tree --------------------------------------------------------
 
     suspend fun children(parentId: String): List<MediaItem> = when (parentId) {
+        // Shown by Android Auto as tabs.
         ROOT -> listOf(
-            folder("home", "Home"),
-            folder("library", "Library"),
-            folder("mixes", "Mixes"),
+            folder("home", "Home", style(GRID), icon("ic_tab_home")),
+            folder("mixes", "Mixes", style(GRID), icon("ic_tab_mixes")),
+            folder("library", "Library", style(LIST), icon("ic_tab_library")),
         )
         "home" -> {
             val h = Api.home()
             put("quick", h.quickPicks); put("recent", h.recent); put("trending", h.trending)
             buildList {
-                if (h.quickPicks.isNotEmpty()) add(listFolder("quick", "Quick picks", h.quickPicks))
-                if (h.recent.isNotEmpty()) add(listFolder("recent", "Recently played", h.recent))
-                if (h.trending.isNotEmpty()) add(listFolder("trending", "Trending", h.trending))
-                addAll(h.albums.take(8).map(::collectionItem))
+                if (h.quickPicks.isNotEmpty()) add(listFolder("quick", "Quick picks", h.quickPicks, "For you"))
+                if (h.recent.isNotEmpty()) add(listFolder("recent", "Recently played", h.recent, "For you"))
+                if (h.trending.isNotEmpty()) add(listFolder("trending", "Trending", h.trending, "For you"))
+                addAll(h.albums.take(12).map { collectionItem(it, "Popular albums") })
             }
         }
         "mixes" -> {
@@ -101,9 +126,9 @@ object Catalog {
             put("liked", l.liked); put("librecent", l.recent)
             listOf(
                 listFolder("liked", "Liked songs", l.liked),
-                folder("playlists", "Playlists"),
-                folder("albums", "Albums"),
-                folder("artists", "Artists"),
+                folder("playlists", "Playlists", style(GRID)),
+                folder("albums", "Albums", style(GRID)),
+                folder("artists", "Artists", style(GRID)),
             )
         }
         "playlists" -> Api.library().playlists.map(::collectionItem)
@@ -115,7 +140,7 @@ object Catalog {
         }
     }
 
-    private fun folder(id: String, title: String, art: Uri? = null) = MediaItem.Builder()
+    private fun folder(id: String, title: String, children: Bundle, art: Uri? = null) = MediaItem.Builder()
         .setMediaId(id)
         .setMediaMetadata(
             MediaMetadata.Builder()
@@ -123,24 +148,26 @@ object Catalog {
                 .setIsBrowsable(true)
                 .setIsPlayable(false)
                 .setMediaType(MediaMetadata.MEDIA_TYPE_FOLDER_MIXED)
+                .setExtras(children)
                 .apply { if (art != null) setArtworkUri(art) }
                 .build()
         ).build()
 
-    private fun listFolder(key: String, title: String, tracks: List<Track>) = MediaItem.Builder()
+    private fun listFolder(key: String, title: String, tracks: List<Track>, group: String? = null) = MediaItem.Builder()
         .setMediaId(key)
         .setMediaMetadata(
             MediaMetadata.Builder()
                 .setTitle(title)
-                .setSubtitle("${tracks.size} songs")
+                .setSubtitle(if (tracks.size == 1) "1 song" else "${tracks.size} songs")
                 .setIsBrowsable(true)
                 .setIsPlayable(false)
                 .setMediaType(MediaMetadata.MEDIA_TYPE_PLAYLIST)
+                .setExtras(style(LIST).group(group))
                 .setArtworkUri(tracks.firstOrNull()?.let { ArtworkProvider.uriFor(it.coverUrl) })
                 .build()
         ).build()
 
-    fun collectionItem(c: Collection) = MediaItem.Builder()
+    fun collectionItem(c: Collection, group: String? = null) = MediaItem.Builder()
         .setMediaId(collectionKey(c))
         .setMediaMetadata(
             MediaMetadata.Builder()
@@ -156,10 +183,24 @@ object Catalog {
                     }
                 )
                 .setArtworkUri(ArtworkProvider.uriFor(c.coverUrl))
+                .setExtras(style(LIST).group(group))
                 .build()
         ).build()
 
-    fun playable(listKey: String, t: Track): MediaItem = MediaItem.Builder()
+    /**
+     * Runs a search and returns songs, albums and artists as one list,
+     * grouped under headers (Android Auto search results).
+     */
+    suspend fun search(query: String): List<MediaItem> {
+        val key = searchKey(query)
+        val r = Api.search(query)
+        put(key, r.tracks)
+        return r.tracks.map { playable(key, it, "Songs") } +
+            r.albums.map { collectionItem(it, "Albums") } +
+            r.artists.map { collectionItem(it, "Artists") }
+    }
+
+    fun playable(listKey: String, t: Track, group: String? = null): MediaItem = MediaItem.Builder()
         .setMediaId(trackMediaId(listKey, t))
         .setMediaMetadata(
             MediaMetadata.Builder()
@@ -171,7 +212,7 @@ object Catalog {
                 .setMediaType(MediaMetadata.MEDIA_TYPE_MUSIC)
                 .setDurationMs(if (t.duration > 0) t.duration * 1000L else null)
                 .setArtworkUri(ArtworkProvider.uriFor(t.coverUrl))
-                .setExtras(Bundle().apply { putString("trackId", t.id) })
+                .setExtras(Bundle().apply { putString("trackId", t.id) }.group(group))
                 .build()
         ).build()
 

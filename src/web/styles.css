@@ -141,7 +141,7 @@ a {
   display: grid;
   place-items: center;
   overflow-y: auto;
-  padding: max(18px, env(safe-area-inset-top)) 16px max(18px, env(safe-area-inset-bottom));
+  padding: max(18px, var(--safe-top, env(safe-area-inset-top, 0px))) 16px max(18px, var(--safe-bottom, env(safe-area-inset-bottom, 0px)));
   background: var(--bg);
   z-index: 100;
 }
@@ -4182,7 +4182,7 @@ a {
   .app-shell {
     grid-template-columns: 1fr;
     height: calc(100vh - var(--mobile-nav-h) - var(--mobile-player-h));
-    height: calc(100dvh - var(--mobile-nav-h) - var(--mobile-player-h) - env(safe-area-inset-bottom));
+    height: calc(100dvh - var(--mobile-nav-h) - var(--mobile-player-h) - var(--safe-bottom, env(safe-area-inset-bottom, 0px)));
     padding: 0;
   }
   .sidebar,
@@ -4194,7 +4194,7 @@ a {
   /* Two-row spacious mobile header */
   .topbar {
     height: auto;
-    padding: calc(8px + env(safe-area-inset-top)) 12px 10px;
+    padding: calc(8px + var(--safe-top, env(safe-area-inset-top, 0px))) 12px 10px;
     display: grid;
     grid-template-columns: auto minmax(0, 1fr);
     grid-template-rows: auto auto;
@@ -4504,7 +4504,7 @@ a {
     position: fixed;
     left: 0;
     right: 0;
-    bottom: calc(var(--mobile-nav-h) + env(safe-area-inset-bottom));
+    bottom: calc(var(--mobile-nav-h) + var(--safe-bottom, env(safe-area-inset-bottom, 0px)));
     height: var(--mobile-player-h);
     display: flex;
     align-items: center;
@@ -4588,8 +4588,8 @@ a {
     bottom: 0;
     left: 0;
     right: 0;
-    height: calc(var(--mobile-nav-h) + env(safe-area-inset-bottom));
-    padding-bottom: env(safe-area-inset-bottom);
+    height: calc(var(--mobile-nav-h) + var(--safe-bottom, env(safe-area-inset-bottom, 0px)));
+    padding-bottom: var(--safe-bottom, env(safe-area-inset-bottom, 0px));
     background: var(--surface);
     border-top: 1px solid var(--border);
     z-index: 95;
@@ -4654,7 +4654,7 @@ a {
     align-items: center;
     gap: 7px;
     position: absolute;
-    top: calc(96px + env(safe-area-inset-top));
+    top: calc(96px + var(--safe-top, env(safe-area-inset-top, 0px)));
     left: 50%;
     transform: translate(-50%, -36px);
     z-index: 86;
@@ -4732,7 +4732,7 @@ a {
     max-height: 74dvh;
     border-radius: 10px 10px 0 0;
     border-bottom: none;
-    padding: 8px 12px calc(16px + env(safe-area-inset-bottom));
+    padding: 8px 12px calc(16px + var(--safe-bottom, env(safe-area-inset-bottom, 0px)));
     animation: sheetSlideUp 0.2s cubic-bezier(0.22, 1, 0.36, 1);
     overscroll-behavior-y: contain;
   }
@@ -4835,7 +4835,7 @@ a {
     font-size: 16px;
   }
   .toast {
-    bottom: calc(var(--mobile-nav-h) + var(--mobile-player-h) + env(safe-area-inset-bottom) + 12px);
+    bottom: calc(var(--mobile-nav-h) + var(--mobile-player-h) + var(--safe-bottom, env(safe-area-inset-bottom, 0px)) + 12px);
     max-width: calc(100vw - 24px);
     width: max-content;
     text-align: center;
@@ -4872,7 +4872,7 @@ html.is-standalone body {
 }
 
 html.is-standalone .topbar {
-  padding-top: max(10px, env(safe-area-inset-top));
+  padding-top: max(10px, var(--safe-top, env(safe-area-inset-top, 0px)));
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -6630,10 +6630,10 @@ html, body {
        two-row header rules. Re-assert them here so the search box stays
        inside the header instead of overflowing onto the content below. */
     height: auto;
-    padding: calc(8px + env(safe-area-inset-top)) 16px 8px;
+    padding: calc(8px + var(--safe-top, env(safe-area-inset-top, 0px))) 16px 8px;
   }
   html.is-standalone .topbar {
-    padding-top: max(10px, env(safe-area-inset-top));
+    padding-top: max(10px, var(--safe-top, env(safe-area-inset-top, 0px)));
   }
   .search-box input {
     border-radius: 999px;
@@ -6912,7 +6912,7 @@ body:not(.audio-playing) .qp-wave span { animation-play-state: paused; }
     align-items: center;
     gap: 8px;
     height: auto;
-    padding: calc(8px + env(safe-area-inset-top)) 16px 8px;
+    padding: calc(8px + var(--safe-top, env(safe-area-inset-top, 0px))) 16px 8px;
     border-bottom: 0;
   }
   .topbar-left {
@@ -7049,7 +7049,7 @@ body:not(.audio-playing) .qp-wave span { animation-play-state: paused; }
     --mini-track: rgba(255, 255, 255, 0.18);
     left: 8px;
     right: 8px;
-    bottom: calc(var(--mobile-nav-h) + env(safe-area-inset-bottom));
+    bottom: calc(var(--mobile-nav-h) + var(--safe-bottom, env(safe-area-inset-bottom, 0px)));
     height: calc(var(--mobile-player-h) - 8px);
     padding: 0 4px 0 8px;
     gap: 4px;
@@ -7151,7 +7151,7 @@ body:not(.audio-playing) .qp-wave span { animation-play-state: paused; }
     border-left: 0;
     border-right: 0;
     border-bottom: 0;
-    padding: 8px 14px calc(20px + env(safe-area-inset-bottom));
+    padding: 8px 14px calc(20px + var(--safe-bottom, env(safe-area-inset-bottom, 0px)));
     overscroll-behavior: contain;
   }
   .ctx-sheet-head {
@@ -7181,7 +7181,7 @@ body:not(.audio-playing) .qp-wave span { animation-play-state: paused; }
     font-size: 14px;
   }
   .modal-backdrop {
-    padding: calc(12px + env(safe-area-inset-top)) 12px calc(12px + env(safe-area-inset-bottom));
+    padding: calc(12px + var(--safe-top, env(safe-area-inset-top, 0px))) 12px calc(12px + var(--safe-bottom, env(safe-area-inset-bottom, 0px)));
   }
   /* Full-page Settings experience on mobile */
   .modal-backdrop.modal-fullscreen-mobile,
@@ -7206,7 +7206,7 @@ body:not(.audio-playing) .qp-wave span { animation-play-state: paused; }
     max-height: none;
   }
   .settings-modal-head {
-    padding: calc(10px + env(safe-area-inset-top)) 16px 6px 10px;
+    padding: calc(10px + var(--safe-top, env(safe-area-inset-top, 0px))) 16px 6px 10px;
     justify-content: flex-start;
     gap: 8px;
     background: var(--bg);
@@ -7255,7 +7255,7 @@ body:not(.audio-playing) .qp-wave span { animation-play-state: paused; }
     color: var(--accent);
   }
   .settings-body {
-    padding: 18px 16px calc(32px + env(safe-area-inset-bottom));
+    padding: 18px 16px calc(32px + var(--safe-bottom, env(safe-area-inset-bottom, 0px)));
     -webkit-overflow-scrolling: touch;
     overscroll-behavior-y: contain;
   }
@@ -7793,7 +7793,7 @@ body:not(.audio-playing) .fs-player .fs-cover {
   }
   .fs-inner {
     max-width: 560px;
-    padding: calc(clamp(8px, 1.6dvh, 14px) + env(safe-area-inset-top)) 24px calc(clamp(16px, 2.8dvh, 24px) + env(safe-area-inset-bottom));
+    padding: calc(clamp(8px, 1.6dvh, 14px) + var(--safe-top, env(safe-area-inset-top, 0px))) 24px calc(clamp(16px, 2.8dvh, 24px) + var(--safe-bottom, env(safe-area-inset-bottom, 0px)));
   }
   .fs-topbar {
     margin: 0 -8px 0;
@@ -7813,7 +7813,7 @@ body:not(.audio-playing) .fs-player .fs-cover {
   }
   /* Cover centred between topbar and title block; title sits above the controls */
   .fs-art-col {
-    --cover: min(100%, max(180px, calc(100dvh - 380px - env(safe-area-inset-top) - env(safe-area-inset-bottom))));
+    --cover: min(100%, max(180px, calc(100dvh - 380px - var(--safe-top, env(safe-area-inset-top, 0px)) - var(--safe-bottom, env(safe-area-inset-bottom, 0px)))));
     flex: 1;
     justify-content: flex-end;
     padding-top: 16px;
@@ -9694,7 +9694,7 @@ html[data-theme="light"] .imix-art-shimmer {
     height: 100dvh;
   }
   .main-view {
-    padding: 14px 16px calc(var(--mobile-nav-h) + var(--mobile-player-h) + var(--mobile-player-gap) + env(safe-area-inset-bottom) + 28px);
+    padding: 14px 16px calc(var(--mobile-nav-h) + var(--mobile-player-h) + var(--mobile-player-gap) + var(--safe-bottom, env(safe-area-inset-bottom, 0px)) + 28px);
   }
 
   /* ---- Frosted translucent top header ---- */
@@ -9706,7 +9706,7 @@ html[data-theme="light"] .imix-art-shimmer {
     backdrop-filter: blur(20px) saturate(180%);
     -webkit-backdrop-filter: blur(20px) saturate(180%);
     border-bottom: 1px solid rgba(255, 255, 255, 0.05);
-    padding: calc(10px + env(safe-area-inset-top)) 14px 10px;
+    padding: calc(10px + var(--safe-top, env(safe-area-inset-top, 0px))) 14px 10px;
     gap: 10px;
   }
   html[data-theme="light"] .topbar {
@@ -9714,7 +9714,7 @@ html[data-theme="light"] .imix-art-shimmer {
     border-bottom-color: rgba(0, 0, 0, 0.06);
   }
   html.is-standalone .topbar {
-    padding-top: max(12px, env(safe-area-inset-top));
+    padding-top: max(12px, var(--safe-top, env(safe-area-inset-top, 0px)));
   }
   .search-box input {
     height: 38px;
@@ -9753,8 +9753,8 @@ html[data-theme="light"] .imix-art-shimmer {
   /* ---- 4-tab Native Solid Bottom Navigation ---- */
   .mobile-nav {
     grid-template-columns: repeat(4, 1fr);
-    height: calc(var(--mobile-nav-h) + env(safe-area-inset-bottom));
-    padding: 4px 10px env(safe-area-inset-bottom);
+    height: calc(var(--mobile-nav-h) + var(--safe-bottom, env(safe-area-inset-bottom, 0px)));
+    padding: 4px 10px var(--safe-bottom, env(safe-area-inset-bottom, 0px));
     background: var(--bg);
     backdrop-filter: none;
     -webkit-backdrop-filter: none;
@@ -9803,7 +9803,7 @@ html[data-theme="light"] .imix-art-shimmer {
     --mini-track: rgba(255, 255, 255, 0.16);
     left: 10px;
     right: 10px;
-    bottom: calc(var(--mobile-nav-h) + env(safe-area-inset-bottom) + var(--mobile-player-gap));
+    bottom: calc(var(--mobile-nav-h) + var(--safe-bottom, env(safe-area-inset-bottom, 0px)) + var(--mobile-player-gap));
     height: var(--mobile-player-h);
     padding: 0 8px 0 9px;
     gap: 8px;
@@ -10028,7 +10028,7 @@ html[data-theme="light"] .imix-art-shimmer {
     box-shadow: 0 14px 36px rgba(15, 20, 30, 0.15);
   }
   .toast {
-    bottom: calc(var(--mobile-nav-h) + var(--mobile-player-h) + var(--mobile-player-gap) + env(safe-area-inset-bottom) + 14px);
+    bottom: calc(var(--mobile-nav-h) + var(--mobile-player-h) + var(--mobile-player-gap) + var(--safe-bottom, env(safe-area-inset-bottom, 0px)) + 14px);
     border-radius: 999px;
     padding: 10px 18px;
     background: rgba(36, 36, 44, 0.95);

@@ -22,6 +22,9 @@ data class WebPlayerState(
     val artist: String = "",
     val album: String = "",
     val artwork: String = "",
+    /** The web player's track id (matches the API's), empty if unknown. */
+    val trackId: String = "",
+    val liked: Boolean = false,
     val playing: Boolean = false,
     val buffering: Boolean = false,
     val positionMs: Long = 0,
@@ -54,6 +57,23 @@ object WebHost {
 
     /** Called for links that leave Beatlab; the activity opens them in a browser. */
     var openExternal: ((Uri) -> Unit)? = null
+    /** Called (on the main thread) when the page switches between a light and a dark colour. */
+    var onPageLightChanged: ((Boolean) -> Unit)? = null
+        set(value) {
+            field = value
+            pageLight?.let { value?.invoke(it) }
+        }
+    private var pageLight: Boolean? = null
+
+    /** Sets --safe-top / --safe-bottom (CSS px) on the page; re-applied on every page load. */
+    private var safeAreaJs: String? = null
+
+    fun setSafeArea(topPx: Float, bottomPx: Float) {
+        val js = "(function(s){s.setProperty('--safe-top','${topPx}px');s.setProperty('--safe-bottom','${bottomPx}px');})(document.documentElement.style)"
+        safeAreaJs = js
+        main.post { webView?.evaluateJavascript(js, null) }
+    }
+
     /** Set by the activity to handle `<input type=file>`. */
     var chromeClient: android.webkit.WebChromeClient? = null
         set(value) {
@@ -121,6 +141,7 @@ object WebHost {
     fun pause() = run("window.__beatlabNative && __beatlabNative.command('pause')")
     fun next() = run("window.__beatlabNative && __beatlabNative.command('nexttrack')")
     fun previous() = run("window.__beatlabNative && __beatlabNative.command('previoustrack')")
+    fun toggleLike() = run("window.__beatlabNative && __beatlabNative.toggleLike()")
     fun seekTo(ms: Long) = run("window.__beatlabNative && __beatlabNative.command('seekto', ${ms / 1000.0})")
 
     /** Plays raw WebTrack JSON objects (from the API) starting at [index]. */
@@ -148,6 +169,12 @@ object WebHost {
             pending.forEach { webView?.evaluateJavascript(it, null) }
             pending.clear()
         }
+        (msg.opt("light") as? Boolean)?.let { light ->
+            if (light != pageLight) {
+                pageLight = light
+                onPageLightChanged?.invoke(light)
+            }
+        }
         val token = msg.optString("token")
         if (token != (Api.token.value ?: "")) Api.saveToken(token.ifEmpty { null })
 
@@ -157,6 +184,8 @@ object WebHost {
             artist = s.optString("artist"),
             album = s.optString("album"),
             artwork = s.optString("artwork"),
+            trackId = s.optString("id"),
+            liked = s.optBoolean("liked"),
             playing = !s.optBoolean("paused", true),
             buffering = s.optBoolean("buffering"),
             positionMs = (s.optDouble("position", 0.0) * 1000).toLong(),
@@ -177,7 +206,16 @@ object WebHost {
         override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
             pageReady = false
         }
+
+        override fun onPageCommitVisible(view: WebView, url: String?) {
+            safeAreaJs?.let { view.evaluateJavascript(it, null) }
+        }
+
+        override fun onPageFinished(view: WebView, url: String?) {
+            safeAreaJs?.let { view.evaluateJavascript(it, null) }
+        }
     }
+
 
     /**
      * Injected before the web player loads. It captures the player's Media
@@ -203,10 +241,12 @@ object WebHost {
       var md = navigator.mediaSession && navigator.mediaSession.metadata;
       var a = audio();
       if (!md || !md.title || !a) return null;
+      var api = window.BeatlabNative, cur = api && api.current ? api.current() : null;
       var cover = document.getElementById('pb-cover');
       var art = cover && /^https:/.test(cover.src) && !/\/cover\/default/.test(cover.src) ? cover.src : '';
       return {
         title: md.title, artist: md.artist || '', album: md.album || '', artwork: art,
+        id: cur ? String(cur.id || '') : '', liked: !!(cur && cur.liked),
         paused: !!(a.paused || a.ended),
         buffering: !a.paused && a.readyState < 3,
         position: isFinite(a.currentTime) ? a.currentTime : 0,
@@ -214,10 +254,30 @@ object WebHost {
       };
     } catch (e) { return null; }
   }
+  // Whether the page's theme-color (any CSS colour) is light, for the
+  // status/nav bar icon colour. Null when unknown.
+  var lastTheme = null, lastLight = null;
+  function pageLight() {
+    try {
+      var meta = document.querySelector('meta[name="theme-color"]');
+      var color = meta ? meta.getAttribute('content') || '' : '';
+      if (!color || !document.body) return null;
+      if (color === lastTheme) return lastLight;
+      var probe = document.createElement('span');
+      probe.style.display = 'none';
+      probe.style.color = color;
+      document.body.appendChild(probe);
+      var rgb = (getComputedStyle(probe).color.match(/[\d.]+/g) || []).map(Number);
+      probe.remove();
+      lastTheme = color;
+      lastLight = rgb.length >= 3 ? (0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]) > 160 : null;
+      return lastLight;
+    } catch (e) { return null; }
+  }
   function report() {
     var token = '';
     try { token = localStorage.getItem('beatlab_token') || ''; } catch (e) {}
-    try { BeatlabAndroid.postMessage(JSON.stringify({ state: read(), token: token })); } catch (e) {}
+    try { BeatlabAndroid.postMessage(JSON.stringify({ state: read(), token: token, light: pageLight() })); } catch (e) {}
   }
   window.__beatlabNative = {
     command: function (action, arg) {
@@ -230,6 +290,12 @@ object WebHost {
         if (action === 'play') a.play(); else if (action === 'pause') a.pause();
       }
       setTimeout(report, 150);
+    },
+    toggleLike: function () {
+      var api = window.BeatlabNative;
+      var ok = !!(api && api.toggleLike && api.toggleLike());
+      setTimeout(report, 500); setTimeout(report, 1500);
+      return ok;
     },
     playTracks: function (json, index) {
       var api = window.BeatlabNative;
