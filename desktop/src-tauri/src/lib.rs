@@ -1,7 +1,7 @@
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::webview::NewWindowResponse;
-use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_opener::OpenerExt;
 
 /// The Beatlab server this app is built for.
@@ -93,6 +93,25 @@ pub fn run() {
             let _ = build_tray(&handle);
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running Beatlab");
+        .on_window_event(|window, event| {
+            // Closing the window keeps Beatlab running in the tray (music keeps
+            // playing); "Quit Beatlab" in the tray menu exits for real. Without a
+            // tray there'd be no way back, so then closing quits as usual.
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == "main" && window.app_handle().tray_by_id("main").is_some() {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
+        .build(tauri::generate_context!())
+        .expect("error while building Beatlab")
+        .run(|app, event| {
+            // macOS: clicking the Dock icon brings the hidden window back.
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = event {
+                show_main(app);
+            }
+            let _ = (app, event);
+        });
 }
