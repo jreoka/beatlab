@@ -1,4 +1,3 @@
-use crate::loudness::{measure_file_loudness, TrackLoudness};
 use crate::models::{err_msg, primary_artist, upgrade_cover_url, AppResult, LyricLine, LyricsData, Track};
 use crate::sources::local::extract_embedded_cover;
 use crate::sources::soulseek::{GrowingFile, SlskFile};
@@ -121,14 +120,12 @@ pub struct StreamEngine {
     in_flight_resolutions: Arc<StdMutex<HashMap<String, Arc<Notify>>>>,
     in_flight_downloads: Arc<StdMutex<HashSet<String>>>,
     in_flight_warms: Arc<StdMutex<HashSet<String>>>,
-    in_flight_loudness: Arc<StdMutex<HashMap<String, Arc<Notify>>>>,
     in_flight_embeds: Arc<StdMutex<HashMap<String, Arc<Notify>>>>,
     warm_sem: Arc<Semaphore>,
     light_warm_sem: Arc<Semaphore>,
     cache_sem: Arc<Semaphore>,
     stream_proc_sem: Arc<Semaphore>,
     embed_sem: Arc<Semaphore>,
-    loudness_sem: Arc<Semaphore>,
 }
 
 impl StreamEngine {
@@ -259,14 +256,12 @@ impl StreamEngine {
             in_flight_resolutions: Arc::new(StdMutex::new(HashMap::new())),
             in_flight_downloads: Arc::new(StdMutex::new(HashSet::new())),
             in_flight_warms: Arc::new(StdMutex::new(HashSet::new())),
-            in_flight_loudness: Arc::new(StdMutex::new(HashMap::new())),
             in_flight_embeds: Arc::new(StdMutex::new(HashMap::new())),
             warm_sem: Arc::new(Semaphore::new(2)),
             light_warm_sem: Arc::new(Semaphore::new(1)),
             cache_sem: Arc::new(Semaphore::new(2)),
             stream_proc_sem: Arc::new(Semaphore::new(8)),
             embed_sem: Arc::new(Semaphore::new(2)),
-            loudness_sem: Arc::new(Semaphore::new(1)),
         }
     }
 
@@ -484,7 +479,6 @@ impl StreamEngine {
                         );
                         this.prune_hot_cache();
                         this.note_audio_access(&tid, &p, &ext2);
-                        this.spawn_analyze_loudness(&tid, p);
                     }
                 });
             }
@@ -512,7 +506,6 @@ impl StreamEngine {
                         .unwrap_or(&track.format)
                         .to_string();
                     self.note_audio_access(&track.id, &local_path, &ext);
-                    self.spawn_analyze_loudness(&track.id, local_path.clone());
                     return Some(PlayTarget::LocalFile {
                         content_type: mime_for_audio_ext(&ext).to_string(),
                         path: local_path,
@@ -569,7 +562,6 @@ impl StreamEngine {
                     .unwrap_or(&track.format)
                     .to_string();
                 self.note_audio_access(&track.id, &p, &ext);
-                self.spawn_analyze_loudness(&track.id, p.clone());
                 return Ok(PlayTarget::LocalFile {
                     content_type: mime_for_audio_ext(&ext).to_string(),
                     path: p,
@@ -613,7 +605,6 @@ impl StreamEngine {
         if let Some(local_path) = track.stream_url.strip_prefix("file:") {
             let p = PathBuf::from(local_path);
             if p.exists() {
-                self.spawn_analyze_loudness(&track.id, p.clone());
                 return Ok(PlayTarget::LocalFile {
                     content_type: mime_for_audio_ext(&track.format).to_string(),
                     path: p,
@@ -700,18 +691,7 @@ impl StreamEngine {
     }
 
     fn find_local_or_cached_sibling(&self, track: &Track) -> Option<PlayTarget> {
-        let (sib_id, path, format) = self.find_local_or_cached_sibling_path(track)?;
-        if let Ok(Some(m)) = self.store.get_track_loudness(&sib_id) {
-            if m.exact {
-                let src = if self.store.has_ebur128_loudness(&sib_id) {
-                    "ebur128"
-                } else {
-                    "tag"
-                };
-                let _ = self.store.upsert_track_loudness(&track.id, m, src);
-            }
-        }
-        self.spawn_analyze_loudness(&track.id, path.clone());
+        let (_, path, format) = self.find_local_or_cached_sibling_path(track)?;
         Some(PlayTarget::LocalFile {
             content_type: mime_for_audio_ext(&format).to_string(),
             path,
@@ -758,317 +738,6 @@ impl StreamEngine {
             }
         }
         None
-    }
-
-    /// Background EBU R128 loudness analysis for any local or cached audio file.
-    pub fn spawn_analyze_loudness(&self, track_id: &str, path: PathBuf) {
-        if track_id.trim().is_empty() || !path.exists() {
-            return;
-        }
-        if self.store.has_ebur128_loudness(track_id) {
-            return;
-        }
-        if !self.ffmpeg_available
-            && self
-                .store
-                .get_track_loudness(track_id)
-                .ok()
-                .flatten()
-                .is_some_and(|m| m.exact)
-        {
-            return;
-        }
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        let notify = {
-            let mut map = self
-                .in_flight_loudness
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            if map.contains_key(track_id) {
-                return;
-            }
-            let n = Arc::new(Notify::new());
-            map.insert(track_id.to_string(), Arc::clone(&n));
-            n
-        };
-        let this = self.clone();
-        let tid = track_id.to_string();
-        handle.spawn(async move {
-            let _guard = NotifyLeaderGuard {
-                map: Arc::clone(&this.in_flight_loudness),
-                key: tid.clone(),
-                notify,
-            };
-            let Ok(Ok(_permit)) = tokio::time::timeout(
-                Duration::from_secs(120),
-                this.loudness_sem.clone().acquire_owned(),
-            )
-            .await
-            else {
-                return;
-            };
-            if this.store.has_ebur128_loudness(&tid) {
-                return;
-            }
-            if let Some((m, src)) = measure_file_loudness(&path, this.ffmpeg_available).await {
-                let _ = this.store.upsert_track_loudness(&tid, m, src);
-                debug!(
-                    track_id = %tid,
-                    lufs = m.lufs,
-                    true_peak_db = m.true_peak_db,
-                    source = src,
-                    "measured track loudness"
-                );
-            }
-        });
-    }
-
-    /// Ensures loudness is measured once for an on-disk file, coordinating with any
-    /// in-flight scan so duplicate ffmpeg processes are never spawned.
-    async fn ensure_local_file_loudness(
-        &self,
-        track_id: &str,
-        owner_id: &str,
-        path: &Path,
-        timeout: Duration,
-    ) -> Option<TrackLoudness> {
-        if let Ok(Some(m)) = self.store.get_track_loudness(track_id) {
-            if m.exact {
-                return Some(m);
-            }
-        }
-        let (notify, is_leader) = {
-            let mut map = self
-                .in_flight_loudness
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            if let Some(existing) = map.get(track_id) {
-                (Arc::clone(existing), false)
-            } else {
-                let n = Arc::new(Notify::new());
-                map.insert(track_id.to_string(), Arc::clone(&n));
-                (n, true)
-            }
-        };
-        if !is_leader {
-            let _ = tokio::time::timeout(timeout, notify.notified()).await;
-            return self.store.get_track_loudness(track_id).ok().flatten();
-        }
-        let _guard = NotifyLeaderGuard {
-            map: Arc::clone(&self.in_flight_loudness),
-            key: track_id.to_string(),
-            notify,
-        };
-        if let Ok(Some(m)) = self.store.get_track_loudness(track_id) {
-            if m.exact {
-                return Some(m);
-            }
-        }
-        let Ok(Ok(_permit)) =
-            tokio::time::timeout(timeout, self.loudness_sem.clone().acquire_owned()).await
-        else {
-            return self.store.get_track_loudness(track_id).ok().flatten();
-        };
-        if let Ok(Some((m, src))) =
-            tokio::time::timeout(timeout, measure_file_loudness(path, self.ffmpeg_available)).await
-        {
-            let _ = self.store.upsert_track_loudness(track_id, m, src);
-            if owner_id != track_id {
-                let _ = self.store.upsert_track_loudness(owner_id, m, src);
-            }
-            return Some(m);
-        }
-        // If ffmpeg timed out on a large file, try embedded ReplayGain/R128/iTunNORM
-        // tags immediately and continue exact EBU R128 analysis in the background.
-        let p_tag = path.to_path_buf();
-        if let Ok(Some(tag_m)) =
-            tokio::task::spawn_blocking(move || crate::loudness::read_tag_loudness(&p_tag)).await
-        {
-            let _ = self.store.upsert_track_loudness(track_id, tag_m, "tag");
-            if owner_id != track_id {
-                let _ = self.store.upsert_track_loudness(owner_id, tag_m, "tag");
-            }
-            self.spawn_analyze_loudness(track_id, path.to_path_buf());
-            return Some(tag_m);
-        }
-        self.spawn_analyze_loudness(track_id, path.to_path_buf());
-        self.store.get_track_loudness(track_id).ok().flatten()
-    }
-
-    /// Resolves a track's loudness on demand. Returns `(loudness, pending)`:
-    /// - Already measured in DB -> returns immediately.
-    /// - Present on local disk (local library, hot cache, or local/cached sibling) ->
-    ///   measures directly (fast, ~0.3-0.6s) and persists for all future plays.
-    /// - Known YouTube video ID or cold `resolve:` track -> fetches YouTube's
-    ///   pre-computed BS.1770 LKFS (~120ms) or shares the single-flight stream
-    ///   resolution so playback starts at exact normalized loudness from 0:00.
-    pub async fn ensure_track_loudness(&self, track: &Track) -> (Option<TrackLoudness>, bool) {
-        if let Ok(Some(m)) = self.store.get_track_loudness(&track.id) {
-            if m.exact {
-                if self.ffmpeg_available && !self.store.has_ebur128_loudness(&track.id) {
-                    if let Some(p) = self.existing_local_audio_path(track) {
-                        self.spawn_analyze_loudness(&track.id, p);
-                    }
-                }
-                return (Some(m), false);
-            }
-        }
-
-        // Check if this exact track or a matching sibling already lives on local disk.
-        let disk_path = if let Some(p) = self.existing_local_audio_path(track) {
-            Some((track.id.clone(), p))
-        } else if let Some((sib_id, p, _)) = self.find_local_or_cached_sibling_path(track) {
-            if let Ok(Some(m)) = self.store.get_track_loudness(&sib_id) {
-                if m.exact {
-                    let src = if self.store.has_ebur128_loudness(&sib_id) {
-                        "ebur128"
-                    } else {
-                        "tag"
-                    };
-                    let _ = self.store.upsert_track_loudness(&track.id, m, src);
-                    return (Some(m), false);
-                }
-            }
-            Some((sib_id, p))
-        } else {
-            None
-        };
-
-        if let Some((owner_id, path)) = disk_path {
-            let m = self
-                .ensure_local_file_loudness(&track.id, &owner_id, &path, Duration::from_secs(12))
-                .await;
-            let pending = m.is_none();
-            return (m, pending);
-        }
-
-        // Known YouTube video ID -> fetch YouTube's pre-computed BS.1770 LKFS directly (~120ms).
-        let known_vid = track
-            .stream_url
-            .strip_prefix("ytm:")
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                self.store
-                    .kv_get(&format!("ytmvid:{}", track.id))
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            });
-        if let Some(vid) = known_vid {
-            if let Some(m) = self.sources.ytm.fetch_video_loudness(&vid).await {
-                let _ = self.store.upsert_track_loudness(&track.id, m, "ytm_lkfs");
-                return (Some(m), false);
-            }
-        } else if track.stream_url.starts_with("resolve:") {
-            // Cold Deezer / `resolve:ytm:` track: run single-flight YTM resolution
-            // directly (shared with `/api/web/stream/:id` so there is zero wasted work
-            // and no race if `/api/web/loudness/:id` arrives before `/api/web/stream/:id`).
-            let _ = tokio::time::timeout(
-                Duration::from_secs(8),
-                self.resolve_ytm_singleflight(track, false),
-            )
-            .await;
-            if let Ok(Some(m)) = self.store.get_track_loudness(&track.id) {
-                if m.exact {
-                    return (Some(m), false);
-                }
-            }
-        }
-
-        // If stream resolution is currently running (e.g. cold `slsk://` fallback),
-        // wait briefly for it so we pick up any loudness written during resolution.
-        let res_notify = {
-            self.in_flight_resolutions
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .get(&track.id)
-                .cloned()
-        };
-        if let Some(n) = res_notify {
-            let _ = tokio::time::timeout(Duration::from_secs(6), n.notified()).await;
-            if let Ok(Some(m)) = self.store.get_track_loudness(&track.id) {
-                if m.exact {
-                    return (Some(m), false);
-                }
-            }
-        }
-
-        // Same for any in-flight loudness measurement started by another request.
-        let loud_notify = {
-            self.in_flight_loudness
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .get(&track.id)
-                .cloned()
-        };
-        if let Some(n) = loud_notify {
-            let _ = tokio::time::timeout(Duration::from_secs(6), n.notified()).await;
-            if let Ok(Some(m)) = self.store.get_track_loudness(&track.id) {
-                if m.exact {
-                    return (Some(m), false);
-                }
-            }
-        }
-
-        let stored = self.store.get_track_loudness(&track.id).ok().flatten();
-        // If still unmeasured and background caching/loudness analysis is active or
-        // likely to run once streaming begins, report `pending = true` so the client
-        // can smoothly apply loudness once ffmpeg finishes scanning the cached file.
-        let is_pending = stored.is_none()
-            && self.ffmpeg_available
-            && track.source != "radio"
-            && !track.stream_url.contains("/preview/");
-        (stored, is_pending)
-    }
-
-    fn existing_local_audio_path(&self, track: &Track) -> Option<PathBuf> {
-        if let Ok(Some(entry)) = self.store.get_cache_entry(&track.id) {
-            let p = PathBuf::from(&entry.path);
-            if p.exists() && std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0) > 4096 {
-                return Some(p);
-            }
-        }
-        if let Some(local_path) = track.stream_url.strip_prefix("file:") {
-            let p = PathBuf::from(local_path);
-            if p.exists() {
-                return Some(p);
-            }
-        }
-        None
-    }
-
-    /// Gently analyzes already-cached and local tracks that don't yet have an
-    /// EBU R128 loudness row, one file at a time so playback stays unaffected.
-    pub async fn backfill_missing_loudness(&self, limit: usize) -> usize {
-        if !self.ffmpeg_available {
-            return 0;
-        }
-        let items = match self.store.tracks_missing_loudness(limit) {
-            Ok(v) => v,
-            Err(_) => return 0,
-        };
-        let mut analyzed = 0usize;
-        for (tid, path_str) in items {
-            let p = PathBuf::from(&path_str);
-            if !p.exists() {
-                continue;
-            }
-            if self.store.has_ebur128_loudness(&tid) {
-                continue;
-            }
-            let Ok(_permit) = self.loudness_sem.clone().acquire_owned().await else {
-                break;
-            };
-            if let Some((m, src)) = measure_file_loudness(&p, self.ffmpeg_available).await {
-                if self.store.upsert_track_loudness(&tid, m, src).is_ok() {
-                    analyzed += 1;
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(120)).await;
-        }
-        analyzed
     }
 
     async fn resolve_ytm_singleflight(
@@ -1122,37 +791,6 @@ impl StreamEngine {
         }
     }
 
-    async fn resolve_ytm_stream_with_loudness(
-        &self,
-        track: &Track,
-        video_id: &str,
-    ) -> AppResult<crate::sources::ytm::ResolvedStream> {
-        let already_known = self
-            .store
-            .get_track_loudness(&track.id)
-            .ok()
-            .flatten()
-            .is_some_and(|m| m.exact);
-        let resolved = self.sources.ytm.resolve_stream(video_id).await?;
-        if !already_known {
-            if let Some(m) = resolved.loudness {
-                let _ = self.store.upsert_track_loudness(&track.id, m, "ytm_lkfs");
-            } else {
-                // Fallback loudness lookup if the winning player client omitted `audioConfig`.
-                let sources = self.sources.clone();
-                let store = self.store.clone();
-                let tid = track.id.clone();
-                let vid = video_id.to_string();
-                tokio::spawn(async move {
-                    if let Some(m) = sources.ytm.fetch_video_loudness(&vid).await {
-                        let _ = store.upsert_track_loudness(&tid, m, "ytm_lkfs");
-                    }
-                });
-            }
-        }
-        Ok(resolved)
-    }
-
     async fn perform_ytm_resolve(&self, track: &Track) -> AppResult<CachedResolved> {
         let direct = track.stream_url.starts_with("ytm:");
         let vid_key = format!("ytmvid:{}", track.id);
@@ -1160,7 +798,7 @@ impl StreamEngine {
         // restarts instead of re-searching YouTube Music on every first play.
         if !direct {
             if let Some(vid) = self.store.kv_get(&vid_key).filter(|v| !v.trim().is_empty()) {
-                match self.resolve_ytm_stream_with_loudness(track, &vid).await {
+                match self.sources.ytm.resolve_stream(&vid).await {
                     Ok(resolved) => return Ok(self.cache_resolved(track, resolved).await),
                     Err(e) => {
                         // Video removed or region-blocked: forget it and search again.
@@ -1198,7 +836,7 @@ impl StreamEngine {
                 })?
         };
 
-        let resolved = self.resolve_ytm_stream_with_loudness(track, &video_id).await?;
+        let resolved = self.sources.ytm.resolve_stream(&video_id).await?;
         if !direct {
             self.store.kv_set(&vid_key, &video_id);
         }
@@ -1327,14 +965,12 @@ impl StreamEngine {
         if let Ok(Some(entry)) = self.store.get_cache_entry(&track.id) {
             let p = PathBuf::from(&entry.path);
             if p.exists() {
-                self.spawn_analyze_loudness(&track.id, p);
                 return;
             }
         }
         if let Some(local_path) = track.stream_url.strip_prefix("file:") {
             let p = PathBuf::from(local_path);
             if p.exists() {
-                self.spawn_analyze_loudness(&track.id, p);
                 return;
             }
         }
@@ -1378,37 +1014,6 @@ impl StreamEngine {
                 return (StatusCode::BAD_GATEWAY, format!("Stream error: {}", e)).into_response();
             }
         };
-
-        // For an on-disk file that has never been measured yet, complete its fast
-        // one-time EBU R128 scan (~250ms) before streaming the first audio bytes so
-        // playback always starts at exact normalized loudness with zero mid-song shift.
-        // Only do this inline wait on initial start (no Range or `bytes=0-`), never
-        // on mid-song Range chunks/seeks so playback never stalls on a slow scan.
-        let is_initial_range = req_headers
-            .get(header::RANGE)
-            .and_then(|v| v.to_str().ok())
-            .map(|r| r.trim().starts_with("bytes=0-"))
-            .unwrap_or(true);
-        if is_initial_range {
-            if let PlayTarget::LocalFile { ref path, .. } = resolved {
-                if self
-                    .store
-                    .get_track_loudness(&track.id)
-                    .ok()
-                    .flatten()
-                    .is_none()
-                {
-                    let _ = self
-                        .ensure_local_file_loudness(
-                            &track.id,
-                            &track.id,
-                            path,
-                            Duration::from_millis(1500),
-                        )
-                        .await;
-                }
-            }
-        }
 
         let resolved_ext = play_target_ext(&resolved, track);
         let is_alac = is_alac_m4a(&resolved_ext, track);
@@ -1987,7 +1592,6 @@ impl StreamEngine {
                     &final_path.to_string_lossy(),
                     meta.len() as i64,
                 );
-                self.spawn_analyze_loudness(track_id, final_path);
                 return Ok(());
             }
             let _ = tokio::fs::remove_file(&final_path).await;
@@ -2085,7 +1689,6 @@ impl StreamEngine {
         self.store
             .upsert_cache_entry(track_id, &final_path.to_string_lossy(), final_bytes)?;
         self.prune_hot_cache();
-        self.spawn_analyze_loudness(track_id, final_path.clone());
 
         // Mirror the hot copy into the optional cool tier. A failure here is
         // non-fatal: the local cache is already usable.

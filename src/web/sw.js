@@ -22,7 +22,6 @@ const STATIC_PATHS = new Set([
   '/apple-touch-icon.png',
   '/web/styles.css',
   '/web/app.js',
-  '/web/limiter-worklet.js',
 ]);
 
 self.addEventListener('install', (event) => {

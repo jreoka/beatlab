@@ -1294,152 +1294,13 @@ const TEMPLATE: &str = r##"<!DOCTYPE html>
       if (offsetSec > 0.5) u += `&t=${offsetSec.toFixed(2)}`;
       return u;
     }
-    // Loudness normalization: one gain per track, turned up only as far as the
-    // measured true peak allows (plus 1 dB caught by the look-ahead limiter
-    // worklet), so loud songs never clip. Same rules as the main web player.
-    const NORM_TARGET_LUFS = -7.0;
-    const NORM_CEILING_LIN = Math.pow(10, -1.0 / 20);
-    const NORM_LIMITER_DEPTH_LIN = Math.pow(10, 1.0 / 20);
-    const NORM_DEFAULT_GAIN = 1.0;
-    const NORM = {
-      ctx: null, source: null, gainNode: null, limiterNode: null, ready: false, failed: false, connecting: false,
-      trackId: '', loudness: null, metaRetryDoneFor: '', reqToken: 0, retryTimer: null, inFlight: false, cache: new Map(),
-    };
-    function computeNormGain(vol, muted, loudness) {
-      if (muted || vol <= 0) return 0;
-      if (loudness && Number.isFinite(loudness.lufs) && loudness.lufs > -60 && loudness.lufs <= -1) {
-        const gainDb = Math.max(-18, Math.min(16, NORM_TARGET_LUFS - loudness.lufs));
-        const trackGain = Math.pow(10, gainDb / 20);
-        const tpDb = Number.isFinite(loudness.truePeakDb) ? loudness.truePeakDb : 0;
-        const tpLin = Math.max(0.01, Math.min(4.0, Math.pow(10, tpDb / 20)));
-        const maxSafe = (NORM_CEILING_LIN * (NORM.limiterNode ? NORM_LIMITER_DEPTH_LIN : 1)) / tpLin;
-        return Math.min(vol * trackGain, maxSafe);
-      }
-      return Math.min(vol * NORM_DEFAULT_GAIN, 1.0);
-    }
-    function attachLimiter(ctx, gainNode) {
-      if (!ctx.audioWorklet || typeof AudioWorkletNode === 'undefined') return;
-      ctx.audioWorklet.addModule('/web/limiter-worklet.js').then(() => {
-        if (NORM.limiterNode || NORM.gainNode !== gainNode) return;
-        const lim = new AudioWorkletNode(ctx, 'beatlab-limiter', {
-          numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [2],
-          processorOptions: { lookaheadMs: 5, releaseMs: 300 },
-        });
-        lim.parameters.get('ceiling').value = NORM_CEILING_LIN;
-        lim.connect(ctx.destination);
-        gainNode.disconnect(ctx.destination);
-        gainNode.connect(lim);
-        NORM.limiterNode = lim;
-        applyVolume(0.05);
-      }).catch(() => {});
-    }
-    function ensureNormGraph() {
-      if (NORM.ready) {
-        if (NORM.ctx && NORM.ctx.state !== 'running') NORM.ctx.resume().catch(() => {});
-        return;
-      }
-      if (NORM.failed || NORM.connecting) return;
-      const AC = window.AudioContext || window.webkitAudioContext;
-      if (!AC) { NORM.failed = true; return; }
-      if (navigator.audioSession) { try { navigator.audioSession.type = 'playback'; } catch {} }
-      try { if (!NORM.ctx) { try { NORM.ctx = new AC({ latencyHint: 'playback' }); } catch { NORM.ctx = new AC(); } } } catch { NORM.failed = true; return; }
-      const ctx = NORM.ctx;
-      const wire = () => {
-        if (NORM.ready) return;
-        try {
-          NORM.source = ctx.createMediaElementSource(audio);
-          NORM.gainNode = ctx.createGain();
-          NORM.source.connect(NORM.gainNode);
-          NORM.gainNode.connect(ctx.destination);
-          NORM.ready = true;
-          NORM.connecting = false;
-          ctx.addEventListener('statechange', () => {
-            if (ctx.state !== 'running' && !audio.paused && !audio.ended) ctx.resume().catch(() => {});
-          });
-          applyVolume(0);
-          attachLimiter(ctx, NORM.gainNode);
-        } catch {
-          NORM.failed = true;
-          NORM.connecting = false;
-        }
-      };
-      if (ctx.state === 'running') { wire(); return; }
-      NORM.connecting = true;
-      ctx.resume().then(() => {
-        if (ctx.state === 'running' && !NORM.ready) wire();
-        else NORM.connecting = false;
-      }).catch(() => { NORM.connecting = false; });
-    }
-    document.addEventListener('pointerdown', ensureNormGraph, { capture: true, once: true });
-    document.addEventListener('keydown', ensureNormGraph, { capture: true, once: true });
-    function applyVolume(rampSec = 0) {
+    if (navigator.audioSession) { try { navigator.audioSession.type = 'playback'; } catch {} }
+    function applyVolume() {
       const muted = S.muted || S.volume === 0;
-      const target = computeNormGain(S.volume, muted, NORM.loudness);
       audio.muted = muted;
-      if (NORM.ready && NORM.gainNode && NORM.ctx) {
-        audio.volume = 1;
-        const p = NORM.gainNode.gain;
-        const now = NORM.ctx.currentTime;
-        try {
-          p.cancelScheduledValues(now);
-          if (rampSec > 0.05) {
-            p.setValueAtTime(p.value, now);
-            p.linearRampToValueAtTime(target, now + rampSec);
-          } else if (rampSec > 0) {
-            p.setTargetAtTime(target, now, 0.012);
-          } else {
-            p.setValueAtTime(target, now);
-          }
-        } catch { p.value = target; }
-      } else {
-        audio.volume = Math.max(0, Math.min(1, target));
-      }
+      audio.volume = muted ? 0 : Math.max(0, Math.min(1, S.volume));
       $('vol-icon').innerHTML = audio.muted ? ICON.volOff : ICON.volOn;
       $('vol').value = String(S.volume);
-    }
-    function canApplyPrePlayLobbyGain() {
-      return audio.paused || audio.readyState < 3 || (audio.currentTime || 0) < 0.35;
-    }
-    function fetchLobbyLoudnessPrePlay(t, attempt = 0) {
-      if (!t || !t.id || NORM.trackId !== t.id || NORM.loudness || NORM.inFlight) return;
-      const tok = NORM.reqToken;
-      NORM.inFlight = true;
-      fetch(`/api/lobby/${encodeURIComponent(CODE)}/loudness/${encodeURIComponent(t.id)}?lid=${encodeURIComponent(lid)}`)
-        .then((r) => (r.ok ? r.json() : null))
-        .then((d) => {
-          if (tok === NORM.reqToken) NORM.inFlight = false;
-          if (!d || tok !== NORM.reqToken || NORM.trackId !== t.id) return;
-          if (Number.isFinite(Number(d.lufs)) && Number(d.lufs) > -60 && Number(d.lufs) <= -1) {
-            const norm = { lufs: Number(d.lufs), truePeakDb: Number.isFinite(Number(d.truePeakDb)) ? Number(d.truePeakDb) : 0 };
-            NORM.cache.set(t.id, norm);
-            NORM.loudness = norm;
-            applyVolume(canApplyPrePlayLobbyGain() ? 0 : 0.6);
-            return;
-          }
-          const retryDelays = [1500, 2500, 4000, 6000, 8000, 10000];
-          if (d.pending && attempt < retryDelays.length) {
-            NORM.retryTimer = setTimeout(() => {
-              NORM.retryTimer = null;
-              fetchLobbyLoudnessPrePlay(t, attempt + 1);
-            }, retryDelays[attempt]);
-          }
-        })
-        .catch(() => {
-          if (tok === NORM.reqToken) NORM.inFlight = false;
-        });
-    }
-    function syncLobbyLoudness(t) {
-      if (NORM.retryTimer) { clearTimeout(NORM.retryTimer); NORM.retryTimer = null; }
-      NORM.reqToken++;
-      NORM.inFlight = false;
-      NORM.metaRetryDoneFor = '';
-      if (!t || !t.id) { NORM.trackId = ''; NORM.loudness = null; applyVolume(0); return; }
-      NORM.trackId = t.id;
-      const cached = NORM.cache.get(t.id);
-      if (cached) { NORM.loudness = cached; applyVolume(0); return; }
-      NORM.loudness = null;
-      applyVolume(0);
-      fetchLobbyLoudnessPrePlay(t);
     }
     function unlockAudio() {
       // iOS/Safari only let audio start inside a tap; play a blip of silence now
@@ -1481,7 +1342,6 @@ const TEMPLATE: &str = r##"<!DOCTYPE html>
     }
     function playAudio() {
       if (!shouldPlay()) return;
-      ensureNormGraph();
       let p;
       try { p = audio.play(); } catch { return; }
       if (p && p.catch) {
@@ -1498,8 +1358,6 @@ const TEMPLATE: &str = r##"<!DOCTYPE html>
       S.compatTried = '';
       S.settleUntil = Date.now() + 2500;
       audio.playbackRate = 1;
-      ensureNormGraph();
-      syncLobbyLoudness(t);
       const compat = !canPlay(t.format);
       const exp = expectedSec();
       if (compat && exp > 2) {
@@ -1588,10 +1446,6 @@ const TEMPLATE: &str = r##"<!DOCTYPE html>
     audio.addEventListener('loadedmetadata', () => {
       if (!S.loadedId) return;
       const t = curTrack();
-      if (t && t.id === NORM.trackId && !NORM.loudness && NORM.metaRetryDoneFor !== t.id) {
-        NORM.metaRetryDoneFor = t.id;
-        fetchLobbyLoudnessPrePlay(t);
-      }
       if (S.checkOffset && t && t.duration > 0 && Number.isFinite(audio.duration)) {
         S.checkOffset = false;
         // The server ignored ?t= (no transcoder available): we got the whole file.
@@ -2290,7 +2144,7 @@ const TEMPLATE: &str = r##"<!DOCTYPE html>
       S.volume = Math.max(0, Math.min(1, parseFloat(e.target.value) || 0));
       S.muted = S.volume === 0;
       store.set('beatlab_vol', String(S.volume));
-      applyVolume(0.015);
+      applyVolume();
     });
     window.addEventListener('pagehide', () => {
       if (!S.joined || !navigator.sendBeacon) return;

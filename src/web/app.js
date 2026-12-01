@@ -843,7 +843,6 @@
         if (prev) {
           if (!t.year && prev.year > 0) t.year = prev.year;
           if (!t.genre && prev.genre) t.genre = prev.genre;
-          if (!t.loudness && prev.loudness) t.loudness = prev.loudness;
         }
         state.trackMap.set(t.id, t);
       }
@@ -891,316 +890,20 @@
   }
 
   // ---------------------------------------------------------------------------
-  // Playback output & always-on EBU R128 loudness normalization
+  // Playback output: songs play exactly as mastered, at the slider volume.
   // ---------------------------------------------------------------------------
-  // One constant gain per track, from the server's ITU-R BS.1770-4 measurement:
-  // hot masters are turned down towards NORM_TARGET_LUFS, and quieter tracks
-  // are turned up only as far as their measured true peak allows. A track is
-  // never pushed more than NORM_LIMITER_DEPTH_DB past the -1 dBTP ceiling, and
-  // that last dB is caught by a transparent look-ahead limiter (AudioWorklet,
-  // /web/limiter-worklet.js), so loud songs never clip or distort. Without the
-  // worklet, gain stops at the ceiling instead.
-  const NORM_TARGET_LUFS = -7.0;
-  const NORM_CEILING_DBTP = -1.0;
-  const NORM_LIMITER_DEPTH_DB = 1.0;
-  const NORM_MIN_GAIN_DB = -18.0;
-  const NORM_MAX_GAIN_DB = 16.0;
-  // Matches a typical -7 LUFS modern master normalized to -7.0 LUFS (0 dB) so
-  // unmeasured tracks start at full listening volume without dipping quietly.
-  const NORM_DEFAULT_UNMEASURED_GAIN = 1.0;
-  const NORM_CEILING_LIN = Math.pow(10, NORM_CEILING_DBTP / 20);
-
-  const audioNorm = {
-    ctx: null,
-    source: null,
-    gainNode: null,
-    limiterNode: null,
-    ready: false,
-    failed: false,
-    connecting: false,
-    currentTrackId: '',
-    currentLoudness: null,
-    hasOwnLoudness: false,
-    metaRetryDoneFor: '',
-    reqToken: 0,
-    abortController: null,
-    retryTimer: null,
-    inFlight: false,
-  };
-
-  function isValidLoudness(l) {
-    return (
-      !!l &&
-      typeof l === 'object' &&
-      Number.isFinite(Number(l.lufs)) &&
-      Number(l.lufs) > -60 &&
-      Number(l.lufs) <= -1
-    );
-  }
-
-  function normalizeLoudnessObj(l) {
-    if (!isValidLoudness(l)) return null;
-    const tp = Number(l.truePeakDb);
-    return {
-      lufs: Number(l.lufs),
-      truePeakDb: Number.isFinite(tp) && tp > -60 && tp <= 12 ? tp : 0,
-    };
-  }
-
-  function computeNormalizedOutputGain(userVol, muted, loudness) {
-    if (muted || userVol <= 0) return 0;
-    if (loudness && isValidLoudness(loudness)) {
-      const gainDb = Math.max(NORM_MIN_GAIN_DB, Math.min(NORM_MAX_GAIN_DB, NORM_TARGET_LUFS - loudness.lufs));
-      const trackGain = Math.pow(10, gainDb / 20);
-      const tpDb = Number.isFinite(loudness.truePeakDb) ? loudness.truePeakDb : 0;
-      const tpLin = Math.max(0.01, Math.min(4.0, Math.pow(10, tpDb / 20)));
-      // Peaks may reach the ceiling, plus the limiter's small catch range when
-      // the limiter is running.
-      const headroomDb = audioNorm.limiterNode ? NORM_LIMITER_DEPTH_DB : 0;
-      const maxSafeTotal = (NORM_CEILING_LIN * Math.pow(10, headroomDb / 20)) / tpLin;
-      return Math.min(userVol * trackGain, maxSafeTotal);
-    }
-    return Math.min(userVol * NORM_DEFAULT_UNMEASURED_GAIN, 1.0);
-  }
-
-  // Loads the look-ahead limiter and splices it in after the gain node. The
-  // graph already plays (gain -> destination) while this loads.
-  function attachAudioNormLimiter(ctx, gainNode) {
-    if (!ctx.audioWorklet || typeof AudioWorkletNode === 'undefined') return;
-    ctx.audioWorklet
-      .addModule('/web/limiter-worklet.js')
-      .then(() => {
-        if (audioNorm.limiterNode || audioNorm.gainNode !== gainNode) return;
-        const limiter = new AudioWorkletNode(ctx, 'beatlab-limiter', {
-          numberOfInputs: 1,
-          numberOfOutputs: 1,
-          outputChannelCount: [2],
-          processorOptions: { lookaheadMs: 5, releaseMs: 300 },
-        });
-        limiter.parameters.get('ceiling').value = NORM_CEILING_LIN;
-        limiter.connect(ctx.destination);
-        // Same task, so the audio thread sees both changes together; removing
-        // the direct path first means a failure can only drop, never double, it.
-        gainNode.disconnect(ctx.destination);
-        gainNode.connect(limiter);
-        audioNorm.limiterNode = limiter;
-        applyOutputVolume(0.05);
-      })
-      .catch(() => {
-        // No worklet support: gain alone keeps peaks under the ceiling.
-      });
-  }
-
-  function ensureAudioNormGraph() {
-    if (audioNorm.ready) {
-      if (audioNorm.ctx && audioNorm.ctx.state !== 'running') {
-        audioNorm.ctx.resume().catch(() => {});
-      }
-      return;
-    }
-    if (audioNorm.failed || audioNorm.connecting) return;
-    const AC = typeof window !== 'undefined' && (window.AudioContext || window.webkitAudioContext);
-    if (!AC) {
-      audioNorm.failed = true;
-      return;
-    }
-    if (typeof navigator !== 'undefined' && navigator.audioSession) {
-      try {
-        navigator.audioSession.type = 'playback';
-      } catch {}
-    }
+  if (typeof navigator !== 'undefined' && navigator.audioSession) {
     try {
-      if (!audioNorm.ctx) {
-        try {
-          audioNorm.ctx = new AC({ latencyHint: 'playback' });
-        } catch {
-          audioNorm.ctx = new AC();
-        }
-      }
-    } catch {
-      audioNorm.failed = true;
-      return;
-    }
-    const ctx = audioNorm.ctx;
-    const wireGraph = () => {
-      if (audioNorm.ready) return;
-      try {
-        const source = ctx.createMediaElementSource(audio);
-        const gainNode = ctx.createGain();
-        source.connect(gainNode);
-        gainNode.connect(ctx.destination);
-        audioNorm.source = source;
-        audioNorm.gainNode = gainNode;
-        audioNorm.ready = true;
-        audioNorm.connecting = false;
-        ctx.addEventListener('statechange', () => {
-          if (ctx.state !== 'running' && !audio.paused && !audio.ended) {
-            ctx.resume().catch(() => {});
-          }
-        });
-        applyOutputVolume(0);
-        attachAudioNormLimiter(ctx, gainNode);
-      } catch {
-        audioNorm.failed = true;
-        audioNorm.connecting = false;
-      }
-    };
-    if (ctx.state === 'running') {
-      wireGraph();
-      return;
-    }
-    audioNorm.connecting = true;
-    ctx
-      .resume()
-      .then(() => {
-        if (ctx.state === 'running' && !audioNorm.ready) {
-          wireGraph();
-        } else {
-          audioNorm.connecting = false;
-        }
-      })
-      .catch(() => {
-        audioNorm.connecting = false;
-      });
+      navigator.audioSession.type = 'playback';
+    } catch {}
   }
 
-  // Unlock and wire the AudioContext on the very first pointer/key interaction
-  // (before `click` triggers play) so the first song never switches audio paths.
-  if (typeof document !== 'undefined') {
-    const prewarmAudioGraph = () => {
-      ensureAudioNormGraph();
-      if (audioNorm.ready || audioNorm.failed) {
-        document.removeEventListener('pointerdown', prewarmAudioGraph, true);
-        document.removeEventListener('keydown', prewarmAudioGraph, true);
-      }
-    };
-    document.addEventListener('pointerdown', prewarmAudioGraph, true);
-    document.addEventListener('keydown', prewarmAudioGraph, true);
-  }
-
-  function applyOutputVolume(rampSec = 0) {
+  function applyOutputVolume() {
     // On mobile viewports the in-app volume slider is hidden and hardware volume
-    // buttons control loudness, so always drive unity (1.0) unless muted.
+    // buttons control loudness, so always play at full element volume.
     const sliderVol = isMobileViewport() ? 1 : Math.max(0, Math.min(1, Number(state.volume) || 0));
-    const effectiveVol = state.muted ? 0 : sliderVol;
-    const target = computeNormalizedOutputGain(effectiveVol, state.muted, audioNorm.currentLoudness);
     audio.muted = state.muted;
-    if (audioNorm.ready && audioNorm.gainNode && audioNorm.ctx) {
-      audio.volume = 1;
-      const param = audioNorm.gainNode.gain;
-      const now = audioNorm.ctx.currentTime;
-      try {
-        param.cancelScheduledValues(now);
-        if (rampSec > 0.05) {
-          param.setValueAtTime(param.value, now);
-          param.linearRampToValueAtTime(target, now + rampSec);
-        } else if (rampSec > 0) {
-          param.setTargetAtTime(target, now, 0.012);
-        } else {
-          param.setValueAtTime(target, now);
-        }
-      } catch {
-        param.value = target;
-      }
-    } else {
-      audio.volume = Math.max(0, Math.min(1, target));
-    }
-  }
-
-  function cancelLoudnessSync() {
-    if (audioNorm.retryTimer) {
-      clearTimeout(audioNorm.retryTimer);
-      audioNorm.retryTimer = null;
-    }
-    if (audioNorm.abortController) {
-      try {
-        audioNorm.abortController.abort();
-      } catch {}
-      audioNorm.abortController = null;
-    }
-    audioNorm.inFlight = false;
-    audioNorm.reqToken++;
-  }
-
-  function storeTrackLoudness(trackId, loudness) {
-    const norm = normalizeLoudnessObj(loudness);
-    if (!trackId || !norm) return null;
-    const mapped = state.trackMap.get(trackId);
-    if (mapped) mapped.loudness = norm;
-    for (const q of state.queue) {
-      if (q && q.id === trackId) q.loudness = norm;
-    }
-    return norm;
-  }
-
-  function isPrePlayGainWindow() {
-    return audio.paused || audio.readyState < 3 || (audio.currentTime || 0) < 0.35;
-  }
-
-  function fetchTrackLoudness(trackId, attempt = 0) {
-    if (!trackId || !state.token) return;
-    if (audioNorm.currentTrackId !== trackId || audioNorm.hasOwnLoudness || audioNorm.inFlight) return;
-    const reqToken = audioNorm.reqToken;
-    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    audioNorm.abortController = ctrl;
-    audioNorm.inFlight = true;
-    api(`/api/web/loudness/${encodeURIComponent(trackId)}`, {
-      signal: ctrl ? ctrl.signal : undefined,
-    })
-      .then((res) => {
-        if (reqToken === audioNorm.reqToken) audioNorm.inFlight = false;
-        if (reqToken !== audioNorm.reqToken || audioNorm.currentTrackId !== trackId) return;
-        if (res && isValidLoudness(res)) {
-          const norm = storeTrackLoudness(trackId, res);
-          if (norm) {
-            audioNorm.currentLoudness = norm;
-            audioNorm.hasOwnLoudness = true;
-            // Instant when applied before playback begins; gentle glide if loudness
-            // finished slightly after playback started so songs never play unnormalized.
-            applyOutputVolume(isPrePlayGainWindow() ? 0 : 0.6);
-          }
-          return;
-        }
-        // Background caching + EBU R128 scan may still be running (e.g. Soulseek FLAC,
-        // Archive.org, or a YouTube track without pre-computed audioConfig).
-        const retryDelays = [1500, 2500, 4000, 6000, 8000, 10000];
-        if (res && res.pending && attempt < retryDelays.length) {
-          audioNorm.retryTimer = setTimeout(() => {
-            audioNorm.retryTimer = null;
-            fetchTrackLoudness(trackId, attempt + 1);
-          }, retryDelays[attempt]);
-        }
-      })
-      .catch(() => {
-        if (reqToken === audioNorm.reqToken) audioNorm.inFlight = false;
-      });
-  }
-
-  function syncLoudnessForTrack(track, { fallbackLoudness = null } = {}) {
-    cancelLoudnessSync();
-    if (!track || !track.id) {
-      audioNorm.currentTrackId = '';
-      audioNorm.currentLoudness = null;
-      audioNorm.hasOwnLoudness = false;
-      audioNorm.metaRetryDoneFor = '';
-      applyOutputVolume(0);
-      return;
-    }
-    const trackId = track.id;
-    audioNorm.currentTrackId = trackId;
-    audioNorm.metaRetryDoneFor = '';
-    const known = normalizeLoudnessObj(track.loudness || state.trackMap.get(trackId)?.loudness);
-    if (known) {
-      audioNorm.currentLoudness = known;
-      audioNorm.hasOwnLoudness = true;
-      applyOutputVolume(0);
-      return;
-    }
-    const bridge = normalizeLoudnessObj(fallbackLoudness);
-    audioNorm.currentLoudness = bridge;
-    audioNorm.hasOwnLoudness = false;
-    applyOutputVolume(0);
-    fetchTrackLoudness(trackId, 0);
+    audio.volume = state.muted ? 0 : sliderVol;
   }
 
   function setMediaPlaybackState(value) {
@@ -2872,7 +2575,6 @@
         syncPlayingTrackRows(cur ? cur.id : '');
         renderQueuePanel();
         if (cur) {
-          syncLoudnessForTrack(cur);
           audio.src = buildStreamUrl(cur);
           syncMediaSession(cur, true);
           if (savedSec > 0) {
@@ -7601,7 +7303,6 @@
       state.compatAttemptedId = '';
       state.pendingSeekSec = currentPos > 0.35 ? currentPos : 0;
       refreshActiveTrackUpgradeUI(newTrack);
-      syncLoudnessForTrack(newTrack, { fallbackLoudness: audioNorm.currentLoudness });
       state.isSwitchingTrack = true;
       state.switchGuardUntil = Date.now() + 800;
       try {
@@ -7628,14 +7329,6 @@
     // Audio is already playing smoothly: pre-connect the higher-quality stream on a
     // muted offscreen probe so the listener hears zero silence while Soulseek/Archive
     // connects, and only hot-swap once the upgraded stream is actually ready to play.
-    if (!normalizeLoudnessObj(newTrack.loudness || state.trackMap.get(newTrack.id)?.loudness)) {
-      api(`/api/web/loudness/${encodeURIComponent(newTrack.id)}`)
-        .then((lr) => {
-          if (lr && isValidLoudness(lr)) storeTrackLoudness(newTrack.id, lr);
-        })
-        .catch(() => {});
-    }
-
     const probe = document.createElement('audio');
     probe.preload = 'auto';
     probe.muted = true;
@@ -7671,14 +7364,11 @@
 
       const livePos = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
       const wasPlaying = !audio.paused && !state.intentionalPause;
-      const prevLoudness = audioNorm.currentLoudness;
 
       swapQueueSlot();
       state.compatAttemptedId = '';
       state.pendingSeekSec = livePos > 0.35 ? livePos : 0;
       refreshActiveTrackUpgradeUI(newTrack);
-      ensureAudioNormGraph();
-      syncLoudnessForTrack(newTrack, { fallbackLoudness: prevLoudness });
 
       state.isSwitchingTrack = true;
       state.switchGuardUntil = Date.now() + 800;
@@ -7758,7 +7448,6 @@
       state.lyricsAbortController = null;
     }
     state.lyricsReqToken++;
-    cancelLoudnessSync();
   }
 
   function beginQueueFetch() {
@@ -7783,8 +7472,6 @@
     clearPlaybackRecovery();
 
     applyCommittedMediaUI(track);
-    ensureAudioNormGraph();
-    syncLoudnessForTrack(track);
     state.intentionalPause = false;
     state.hiddenResumeAttempted = false;
     state.isSwitchingTrack = true;
@@ -7841,31 +7528,11 @@
     state.queueWarmTimer = setTimeout(() => {
       state.queueWarmTimer = null;
       if (loadToken !== state.activeAudioToken) return;
-      const prefetchLoudness = (track) => {
-        if (!track || !track.id) return;
-        const already = normalizeLoudnessObj(track.loudness || state.trackMap.get(track.id)?.loudness);
-        if (already) return;
-        api(`/api/web/loudness/${encodeURIComponent(track.id)}`)
-          .then((lr) => {
-            if (lr && isValidLoudness(lr)) storeTrackLoudness(track.id, lr);
-          })
-          .catch(() => {});
-      };
-      api(`/api/web/warm/${encodeURIComponent(next.id)}`, { method: 'POST' })
-        .then((res) => {
-          if (res && res.loudness && storeTrackLoudness(next.id, res.loudness)) return;
-          prefetchLoudness(next);
-        })
-        .catch(() => {});
+      api(`/api/web/warm/${encodeURIComponent(next.id)}`, { method: 'POST' }).catch(() => {});
       if (next2) {
         setTimeout(() => {
           if (loadToken !== state.activeAudioToken) return;
-          api(`/api/web/warm/${encodeURIComponent(next2.id)}`, { method: 'POST' })
-            .then((res) => {
-              if (res && res.loudness && storeTrackLoudness(next2.id, res.loudness)) return;
-              prefetchLoudness(next2);
-            })
-            .catch(() => {});
+          api(`/api/web/warm/${encodeURIComponent(next2.id)}`, { method: 'POST' }).catch(() => {});
         }, 1050);
       }
     }, 150);
@@ -9249,7 +8916,6 @@
 
     audio.addEventListener('play', () => {
       clearStallWatch();
-      ensureAudioNormGraph();
       state.intentionalPause = false;
       updatePlayButton(true);
       syncMediaSession(currentTrack(), false);
@@ -9259,7 +8925,6 @@
     audio.addEventListener('playing', () => {
       reportPendingPlay();
       clearStallWatch();
-      ensureAudioNormGraph();
       setAudioLoading(false);
       state.intentionalPause = false;
       state.hiddenResumeAttempted = false;
@@ -9316,18 +8981,6 @@
       if (state.queue.length) saveServerQueue();
     });
     audio.addEventListener('loadedmetadata', () => {
-      ensureAudioNormGraph();
-      const cur = currentTrack();
-      if (
-        cur &&
-        cur.id === audioNorm.currentTrackId &&
-        !audioNorm.hasOwnLoudness &&
-        !audioNorm.inFlight &&
-        audioNorm.metaRetryDoneFor !== cur.id
-      ) {
-        audioNorm.metaRetryDoneFor = cur.id;
-        fetchTrackLoudness(cur.id, 0);
-      }
       if (state.pendingSeekSec > 0) {
         const target = state.pendingSeekSec;
         state.pendingSeekSec = 0;
@@ -9478,7 +9131,7 @@
       state.volume = clamped;
       state.muted = clamped === 0;
       $('pb-volume').value = String(clamped);
-      applyOutputVolume(0.015);
+      applyOutputVolume();
       localStorage.setItem('beatlab_vol', String(clamped));
       updateVolumeIcon();
     };
