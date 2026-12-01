@@ -6456,6 +6456,60 @@ pub async fn track_artists(
     }))
 }
 
+#[derive(Deserialize)]
+pub struct TrackArtistsBatchReq {
+    #[serde(default)]
+    ids: Vec<String>,
+}
+
+/// Most ids one batch request looks up; the web player sends what's on screen.
+const TRACK_ARTISTS_BATCH_MAX: usize = 40;
+
+/// Credited artists for several tracks at once, for lists of songs on screen.
+/// Deezer tracks not looked up yet are fetched (the Deezer client throttles
+/// itself) and stored, so each song is only ever looked up once.
+pub async fn track_artists_batch(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<TrackArtistsBatchReq>,
+) -> Response {
+    if let Err(r) = require_web_user(&state, &headers) {
+        return r;
+    }
+    let mut seen = HashSet::new();
+    let tracks: Vec<Track> = req
+        .ids
+        .iter()
+        .map(|id| id.trim())
+        .filter(|id| !id.is_empty() && seen.insert(id.to_string()))
+        .take(TRACK_ARTISTS_BATCH_MAX)
+        .filter_map(|id| state.store.get_track(id).ok().flatten())
+        .collect();
+    let blocked = state.sources.deezer.is_blocked();
+    let lookups = tracks.into_iter().map(|mut track| {
+        let state = state.clone();
+        async move {
+            if track.needs_artist_lookup() && !blocked {
+                if let Some(list) = state.sources.deezer.fetch_track_artists(&track.id).await {
+                    track.set_meta_artists_dz(&list);
+                    if let Err(e) = state.store.set_track_meta(&track.id, &track.meta) {
+                        tracing::warn!("saving artist credits for {} failed: {}", track.id, e);
+                    }
+                }
+            }
+            json!({
+                "id": track.id,
+                "artist": track.artist_credit(),
+                "artistId": track.artist_id(),
+                "artists": track.artists(),
+                "artistsComplete": !track.needs_artist_lookup(),
+            })
+        }
+    });
+    let out: Vec<Value> = futures::future::join_all(lookups).await;
+    json_res(json!({ "tracks": out }))
+}
+
 pub async fn warm_track(
     State(state): State<AppState>,
     Path(id): Path<String>,

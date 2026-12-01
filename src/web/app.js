@@ -867,6 +867,7 @@
           if (!t.genre && prev.genre) t.genre = prev.genre;
         }
         state.trackMap.set(t.id, t);
+        queueArtistLookup(t);
       }
     }
     return list;
@@ -6878,44 +6879,96 @@
     return `<span class="artist-links" data-artists-tid="${esc(t.id)}" data-stop="${stop ? '1' : '0'}">${links}</span>`;
   }
 
-  // Deezer lists featured artists only per song, so the first time one plays
-  // the server looks its credits up; every copy of the song then updates.
+  // Deezer lists featured artists only per song, so songs not looked up yet
+  // arrive with just the main artist (artistsComplete === false). Songs that
+  // reach the page are queued here and looked up in batches; each answer
+  // updates every copy of the song and its artist links in place.
   const artistLookups = new Set();
+  const pendingArtistIds = new Set();
+  let artistFlushTimer = null;
+  const ARTIST_BATCH = 40;
+
+  function queueArtistLookup(t) {
+    if (!t || t.artistsComplete !== false || artistLookups.has(t.id)) return;
+    artistLookups.add(t.id);
+    pendingArtistIds.add(t.id);
+    if (!artistFlushTimer) artistFlushTimer = setTimeout(flushArtistLookups, 350);
+  }
+
+  async function flushArtistLookups() {
+    artistFlushTimer = null;
+    const ids = [...pendingArtistIds];
+    pendingArtistIds.clear();
+    for (let i = 0; i < ids.length; i += ARTIST_BATCH) {
+      const chunk = ids.slice(i, i + ARTIST_BATCH);
+      let d;
+      try {
+        d = await api('/api/web/tracks/artists', { method: 'POST', body: JSON.stringify({ ids: chunk }) });
+      } catch {
+        chunk.forEach((id) => artistLookups.delete(id));
+        continue;
+      }
+      const answered = new Set();
+      for (const r of (d && d.tracks) || []) {
+        answered.add(r.id);
+        if (r.artistsComplete === false) artistLookups.delete(r.id);
+        applyTrackArtists(r);
+      }
+      // Not saved on the server yet (e.g. a search still being stored): try again on play.
+      chunk.forEach((id) => {
+        if (!answered.has(id)) artistLookups.delete(id);
+      });
+    }
+  }
+
+  // The song now playing is looked up straight away.
   async function ensureTrackArtists(track) {
-    if (!track || track.artistsComplete !== false || artistLookups.has(track.id)) return;
-    artistLookups.add(track.id);
-    let d;
-    try {
-      d = await api(`/api/web/track/${encodeURIComponent(track.id)}/artists`);
-    } catch {
-      artistLookups.delete(track.id);
+    if (!track || track.artistsComplete !== false) return;
+    if (pendingArtistIds.has(track.id)) {
+      pendingArtistIds.delete(track.id);
+    } else if (artistLookups.has(track.id)) {
       return;
     }
-    if (!d || !Array.isArray(d.artists) || !d.artists.length) return;
+    artistLookups.add(track.id);
+    try {
+      applyTrackArtists(await api(`/api/web/track/${encodeURIComponent(track.id)}/artists`), track);
+    } catch {
+      artistLookups.delete(track.id);
+    }
+  }
+
+  function applyTrackArtists(d, extra = null) {
+    if (!d || !d.id || !Array.isArray(d.artists) || !d.artists.length) return;
+    const id = d.id;
+    const before = state.trackMap.get(id) || extra;
+    const changed =
+      !before ||
+      before.artist !== (d.artist || before.artist) ||
+      JSON.stringify(before.artists || []) !== JSON.stringify(d.artists);
     const patch = (t) => {
-      if (!t || t.id !== track.id) return;
+      if (!t || t.id !== id) return;
       t.artists = d.artists;
       if (d.artist) t.artist = d.artist;
       t.artistsComplete = d.artistsComplete !== false;
     };
-    patch(state.trackMap.get(track.id));
-    patch(track);
+    patch(state.trackMap.get(id));
+    patch(extra);
     let inQueue = false;
     for (const t of state.queue) {
-      if (t && t.id === track.id) {
+      if (t && t.id === id) {
         patch(t);
         inQueue = true;
       }
     }
     if (Array.isArray(state.unshuffledQueue)) state.unshuffledQueue.forEach(patch);
+    if (!changed) return;
 
+    const t = state.trackMap.get(id) || extra;
     document.querySelectorAll('.artist-links[data-artists-tid]').forEach((el) => {
-      if (el.dataset.artistsTid !== track.id) return;
-      const t = state.trackMap.get(track.id) || track;
-      el.outerHTML = artistLinksHtml(t, el.dataset.stop !== '0');
+      if (el.dataset.artistsTid === id) el.outerHTML = artistLinksHtml(t, el.dataset.stop !== '0');
     });
     const cur = currentTrack();
-    if (cur && cur.id === track.id) {
+    if (cur && cur.id === id) {
       $('pb-artist').innerHTML = playerBarSubHtml(cur);
       $('fs-artist').innerHTML = fsArtistHtml(cur);
       if ($('fs-mini-artist')) $('fs-mini-artist').innerHTML = `${esc(cur.artist)}${yearTag(cur.year)}`;
