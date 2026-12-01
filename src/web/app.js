@@ -6833,12 +6833,11 @@
   }
 
   // Player bar line under the title: "Artist · Album · 1999". The album is
-  // left out when unknown or when it just repeats the song title (singles).
+  // left out only when unknown.
   function playerBarSubHtml(t) {
     const album = String(t.album || '').trim();
-    const showAlbum = album && album.toLowerCase() !== String(t.title || '').trim().toLowerCase();
     return `<span class="pb-artist-name">${esc(t.artist)}</span>`
-      + (showAlbum ? `&nbsp;&middot;&nbsp;<span class="pb-album-name">${esc(album)}</span>` : '')
+      + (album ? `&nbsp;&middot;&nbsp;<span class="pb-album-name">${esc(album)}</span>` : '')
       + yearTag(t.year);
   }
 
