@@ -1215,9 +1215,11 @@ fn ts_to_local(ts: i64, offset: FixedOffset) -> DateTime<FixedOffset> {
         .with_timezone(&offset)
 }
 
+/// One key per recording, matching how hearts and play counts pool copies: AAC and hi-res
+/// copies, remasters and compilation copies count as one song; live or remixed takes don't.
 fn canonical_song_key(track: &Track, fallback_id: &str) -> String {
     if !track.title.trim().is_empty() && !track.artist.trim().is_empty() {
-        track.song_key()
+        track.recording_key()
     } else {
         fallback_id.to_string()
     }
