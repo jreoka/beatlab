@@ -30,6 +30,29 @@ fn show_main(app: &AppHandle) {
     }
 }
 
+/// When the main window last lost focus. Clicking the tray icon steals focus
+/// from the window before the click arrives (Windows especially), so "was it
+/// in front just now?" is judged by how recently it lost focus.
+static LAST_BLUR: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// Tray click: hide the window if it's already up front, otherwise bring it
+/// forward (showing / restoring it if hidden, minimized or behind others).
+fn toggle_main(app: &AppHandle) {
+    let Some(w) = app.get_webview_window("main") else { return };
+    let visible = w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false);
+    let just_blurred = LAST_BLUR
+        .lock()
+        .ok()
+        .and_then(|t| *t)
+        .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(400));
+    let in_front = w.is_focused().unwrap_or(false) || just_blurred;
+    if visible && in_front {
+        let _ = w.hide();
+    } else {
+        show_main(app);
+    }
+}
+
 /// Product token the web app looks for to show this as the Beatlab desktop
 /// app (not "Edge"/"Safari") in the account's sessions list.
 const UA_PRODUCT: &str = "BeatlabDesktop";
@@ -117,7 +140,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         })
         .on_tray_icon_event(|tray, event| {
             if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
-                show_main(tray.app_handle());
+                toggle_main(tray.app_handle());
             }
         })
         .build(app)?;
@@ -139,6 +162,13 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if let WindowEvent::Focused(focused) = event {
+                if window.label() == "main" {
+                    if let Ok(mut t) = LAST_BLUR.lock() {
+                        *t = if *focused { None } else { Some(std::time::Instant::now()) };
+                    }
+                }
+            }
             // Closing the window keeps Beatlab running in the tray (music keeps
             // playing); "Quit Beatlab" in the tray menu exits for real. Without a
             // tray there'd be no way back, so then closing quits as usual.
