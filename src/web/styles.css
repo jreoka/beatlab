@@ -5747,7 +5747,7 @@ html, body {
   color: var(--bg);
 }
 
-/* Quality mark: small yellow square with "L" (lossless) or "H" (hi-res) */
+/* Quality mark: yellow "L" (lossless) or "H" (hi-res) on a slightly darker yellow square */
 .quality-mark {
   display: inline-flex;
   align-items: center;
@@ -5755,8 +5755,8 @@ html, body {
   width: 16px;
   height: 16px;
   border-radius: 3px;
-  background: #e2b93b;
-  color: #1a1400;
+  background: #a8841c;
+  color: #ffe270;
   font-size: 11px;
   font-weight: 800;
   line-height: 1;
