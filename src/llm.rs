@@ -422,6 +422,81 @@ pub struct LlmInstantMixSpec {
     pub familiarity: String,
 }
 
+/// How the LLM read a free-text search box query.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct LlmSearchRewrite {
+    /// True when the query is already a plain artist/song/album lookup and should
+    /// be searched as typed.
+    pub literal: bool,
+    /// The core subject the listener is asking about (artist, album, show, game,
+    /// film, ...), used for relevance ranking.
+    pub entity: String,
+    /// Catalog-style search queries that should surface the requested songs.
+    pub queries: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawSearchRewrite {
+    #[serde(default)]
+    literal: Option<bool>,
+    #[serde(default)]
+    entity: Option<String>,
+    #[serde(default)]
+    queries: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedSearchRewrite {
+    created_at: i64,
+    rewrite: LlmSearchRewrite,
+}
+
+const SEARCH_REWRITE_CACHE_TTL_SECS: i64 = 7 * 24 * 3600;
+
+fn search_rewrite_kv_key(norm_query: &str) -> String {
+    format!("llm:search_rewrite:v1:{norm_query}")
+}
+
+const SEARCH_REWRITE_SYSTEM_PROMPT: &str = "You interpret queries typed into a music app's search box. \
+Decide whether the query is a plain lookup (an artist, song, or album name typed as-is, possibly misspelled) \
+or a natural-language request that a literal text search would get wrong (for example asking for the music \
+of a show, film, anime, game, or person; songs by someone; a soundtrack; openings/themes; a described vibe).\n\
+Respond ONLY with one JSON object: {\"literal\": bool, \"entity\": string, \"queries\": [string]}.\n\
+- literal=true: the query should be searched exactly as typed. entity=\"\" and queries=[].\n\
+- literal=false: `entity` is the core subject written with its canonical, correctly spelled name \
+(e.g. the official title of a show or the artist's real name). `queries` are 1-3 short search strings \
+(2-6 words) that would find the requested songs on Deezer or YouTube Music, such as the canonical work \
+name combined with soundtrack/opening/ending/theme wording, or the artist name alone. Never invent song titles.\n\
+No markdown, no commentary.";
+
+fn sanitize_search_rewrite(raw: RawSearchRewrite, original: &str) -> LlmSearchRewrite {
+    let entity = clean_text(raw.entity.as_deref().unwrap_or_default(), 80);
+    let orig_low = original.trim().to_lowercase();
+    let mut seen = HashSet::new();
+    let queries: Vec<String> = raw
+        .queries
+        .into_iter()
+        .map(|q| clean_text(&q, 80))
+        .filter(|q| !q.is_empty() && q.to_lowercase() != orig_low)
+        .filter(|q| seen.insert(q.to_lowercase()))
+        .take(3)
+        .collect();
+    let literal = raw.literal.unwrap_or(true) || (entity.is_empty() && queries.is_empty());
+    if literal {
+        return LlmSearchRewrite {
+            literal: true,
+            ..Default::default()
+        };
+    }
+    LlmSearchRewrite {
+        literal: false,
+        entity,
+        queries,
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CachedInstantMixSpec {
     created_at: i64,
@@ -678,6 +753,48 @@ impl LlmCurator {
             store.kv_set(&cache_key, &serialized);
         }
         Ok(spec)
+    }
+
+    /// Reads a search-box query and, when it is a natural-language request rather
+    /// than a literal artist/song/album lookup, returns the subject and catalog
+    /// queries to search instead. Results (including "literal") are cached per query.
+    pub async fn interpret_search_query(
+        &self,
+        store: &Store,
+        raw_query: &str,
+    ) -> AppResult<LlmSearchRewrite> {
+        let trimmed = clean_text(raw_query, 160);
+        if trimmed.is_empty() {
+            return Ok(LlmSearchRewrite {
+                literal: true,
+                ..Default::default()
+            });
+        }
+        let cache_key = search_rewrite_kv_key(&trimmed.to_lowercase());
+        let now = Utc::now().timestamp();
+        if let Some(raw_cached) = store.kv_get(&cache_key) {
+            if let Ok(cached) = serde_json::from_str::<CachedSearchRewrite>(&raw_cached) {
+                if now - cached.created_at < SEARCH_REWRITE_CACHE_TTL_SECS {
+                    return Ok(cached.rewrite);
+                }
+            }
+        }
+        let usr_prompt = format!("Search query: \"{trimmed}\"");
+        let raw_content = self
+            .call_chat_completions(SEARCH_REWRITE_SYSTEM_PROMPT, &usr_prompt)
+            .await?;
+        let json_str = extract_json_object(&raw_content)
+            .ok_or_else(|| err_msg("LLM search rewrite did not contain a JSON object"))?;
+        let parsed: RawSearchRewrite = serde_json::from_str(json_str)
+            .map_err(|e| err_msg(format!("Failed to parse LLM search rewrite JSON: {e}")))?;
+        let rewrite = sanitize_search_rewrite(parsed, &trimmed);
+        if let Ok(serialized) = serde_json::to_string(&CachedSearchRewrite {
+            created_at: now,
+            rewrite: rewrite.clone(),
+        }) {
+            store.kv_set(&cache_key, &serialized);
+        }
+        Ok(rewrite)
     }
 
     pub fn load_experience(store: &Store, user_id: i64) -> Option<DailyLlmExperience> {
@@ -3052,6 +3169,91 @@ mod tests {
         let extracted = extract_json_object(&out).unwrap();
         let parsed: Value = serde_json::from_str(extracted).unwrap();
         assert_eq!(parsed["editionTitle"], "Test Edition");
+        server.abort();
+    }
+
+    #[test]
+    fn search_rewrite_sanitizer_falls_back_to_literal() {
+        let lit = sanitize_search_rewrite(
+            RawSearchRewrite { literal: Some(false), entity: Some(" ".into()), queries: vec![] },
+            "daft punk",
+        );
+        assert!(lit.literal);
+        let rw = sanitize_search_rewrite(
+            RawSearchRewrite {
+                literal: Some(false),
+                entity: Some("Re:Zero".into()),
+                queries: vec![
+                    "Re:Zero opening".into(),
+                    "re:zero OPENING".into(),
+                    "music from rezero".into(),
+                    "Re:Zero soundtrack".into(),
+                    "Re:Zero ending".into(),
+                    "Re:Zero insert song".into(),
+                ],
+            },
+            "music from rezero",
+        );
+        assert!(!rw.literal);
+        assert_eq!(rw.entity, "Re:Zero");
+        assert_eq!(
+            rw.queries,
+            vec!["Re:Zero opening", "Re:Zero soundtrack", "Re:Zero ending"]
+        );
+    }
+
+    #[tokio::test]
+    async fn interpret_search_query_rewrites_and_caches() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_srv = calls.clone();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(payload): Json<Value>| {
+                let calls_srv = calls_srv.clone();
+                async move {
+                    calls_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let user = payload["messages"][1]["content"].as_str().unwrap_or("").to_string();
+                    let content = if user.contains("rezero") {
+                        "{\"literal\":false,\"entity\":\"Re:Zero\",\"queries\":[\"Re:Zero opening\",\"Re:Zero OST\"]}"
+                    } else {
+                        "{\"literal\":true,\"entity\":\"\",\"queries\":[]}"
+                    };
+                    Json(json!({"choices": [{"message": {"role": "assistant", "content": content}}]}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let cfg = LlmConfig {
+            endpoint_base: format!("http://{addr}/v1"),
+            completions_url: format!("http://{addr}/v1/chat/completions"),
+            api_key: String::new(),
+            model: "demo-model".to_string(),
+            refresh_hour: 4,
+            temperature: 0.7,
+            max_tokens: None,
+            timeout_secs: 15,
+            extra_system_prompt: None,
+            extra_headers: vec![],
+            reasoning_effort: None,
+        };
+        let curator = LlmCurator::new_with_config(cfg);
+        let store = Store::open_memory().unwrap();
+
+        let rw = curator.interpret_search_query(&store, "the songs in rezero").await.unwrap();
+        assert!(!rw.literal);
+        assert_eq!(rw.entity, "Re:Zero");
+        assert_eq!(rw.queries, vec!["Re:Zero opening", "Re:Zero OST"]);
+        let again = curator.interpret_search_query(&store, "The Songs in ReZero ").await.unwrap();
+        assert_eq!(again, rw);
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "second lookup should hit the cache");
+
+        let lit = curator.interpret_search_query(&store, "daft punk").await.unwrap();
+        assert!(lit.literal);
         server.abort();
     }
 

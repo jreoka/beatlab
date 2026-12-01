@@ -3741,14 +3741,29 @@ pub async fn search(
         .map(str::to_lowercase);
 
     let intent = crate::taste::parse_search_intent(&query);
-    let base_query = intent
+    let mut base_query = intent
         .entity_query
         .as_deref()
         .unwrap_or(&query)
         .to_string();
 
+    // Natural-language queries ("songs from <show>", "<artist>'s music", ...) are
+    // interpreted by the LLM, when one is configured, into the real subject plus
+    // catalog-style search queries. Plain lookups come back as literal and are
+    // searched as typed. Runs alongside the literal search so plain lookups pay
+    // no extra latency beyond the first (cached) interpretation.
+    let rewrite_fut = search_rewrite_for(&state, &intent, &query);
+
     if phase.as_deref() == Some("slow") {
-        let slow_tracks = state.sources.search_slow(&base_query, 20).await;
+        let slow_query = match rewrite_fut.await {
+            Some(rw) => rw
+                .queries
+                .first()
+                .cloned()
+                .unwrap_or_else(|| rw.entity.clone()),
+            None => base_query.clone(),
+        };
+        let slow_tracks = state.sources.search_slow(&slow_query, 20).await;
         if !slow_tracks.is_empty() {
             let store = state.store.clone();
             let to_save = slow_tracks.clone();
@@ -3779,8 +3794,13 @@ pub async fn search(
         }
     };
 
-    let ((all_tracks, _ytm_hints), (dz_albums, dz_artists), (raw_tracks_extra, _raw_ytm_hints)) =
-        tokio::join!(
+    let (
+        rewrite,
+        (all_tracks, _ytm_hints),
+        (mut dz_albums, mut dz_artists),
+        (raw_tracks_extra, _raw_ytm_hints),
+    ) = tokio::join!(
+            rewrite_fut,
             async {
                 if fast_only {
                     state.sources.search_fast_with_ytm_hints(&base_query, 20).await
@@ -3793,6 +3813,39 @@ pub async fn search(
         );
 
     let mut combined = [all_tracks, raw_tracks_extra].concat();
+    let mut rank_query = query.clone();
+    if let Some(rw) = rewrite {
+        // The literal results matched the wording, not the request; replace them.
+        let subject = if rw.entity.is_empty() {
+            rw.queries.first().cloned().unwrap_or_default()
+        } else {
+            rw.entity.clone()
+        };
+        let mut queries = rw.queries.clone();
+        if queries.is_empty() {
+            queries.push(subject.clone());
+        }
+        let sources = &state.sources;
+        let searches = queries.iter().map(|q| async move {
+            if fast_only {
+                sources.search_fast_with_ytm_hints(q, 20).await.0
+            } else {
+                sources.search_all_with_ytm_hints(q, 20).await.0
+            }
+        });
+        let (batches, (alb, art)) = tokio::join!(
+            futures::future::join_all(searches),
+            state.sources.search_deezer_catalog(&subject, 12),
+        );
+        let rewritten: Vec<Track> = batches.into_iter().flatten().collect();
+        if !rewritten.is_empty() {
+            combined = rewritten;
+            dz_albums = alb;
+            dz_artists = art;
+            base_query = subject.clone();
+            rank_query = subject;
+        }
+    }
     crate::sources::disambiguate_batch_tracks(&mut combined, &dz_artists);
     let _ = state.store.hydrate_track_metadata(&mut combined);
     if !dz_albums.is_empty() {
@@ -3853,7 +3906,7 @@ pub async fn search(
     build_search_response_with_options(
         state,
         user.id,
-        query,
+        rank_query,
         base_query,
         combined,
         Vec::new(),
@@ -3863,6 +3916,40 @@ pub async fn search(
         false,
     )
     .await
+}
+
+/// Upper bound on how long search waits for the LLM to interpret a query.
+const SEARCH_REWRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Asks the configured LLM whether a search query is a natural-language request
+/// and, if so, what to search for instead. `None` means search the query as typed
+/// (no LLM, single word, already understood by the intent parser, timeout, error,
+/// or the LLM judged it a literal lookup).
+async fn search_rewrite_for(
+    state: &AppState,
+    intent: &crate::taste::SearchIntent,
+    query: &str,
+) -> Option<crate::llm::LlmSearchRewrite> {
+    let llm = state.llm.as_ref()?;
+    if intent.is_theme_mix
+        || intent.entity_query.is_some()
+        || query.split_whitespace().count() < 2
+    {
+        return None;
+    }
+    match tokio::time::timeout(
+        SEARCH_REWRITE_TIMEOUT,
+        llm.interpret_search_query(&state.store, query),
+    )
+    .await
+    {
+        Ok(Ok(rw)) if !rw.literal => Some(rw),
+        Ok(Err(e)) => {
+            tracing::warn!("search rewrite failed: {e}");
+            None
+        }
+        _ => None,
+    }
 }
 
 struct BuiltInstantMix {
