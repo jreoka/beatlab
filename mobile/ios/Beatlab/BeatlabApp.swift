@@ -5,11 +5,21 @@ import WebKit
 struct BeatlabApp: App {
     var body: some Scene {
         WindowGroup {
-            WebPlayerView()
-                .ignoresSafeArea()
-                .background(Color(red: 0x0B / 255, green: 0x0B / 255, blue: 0x0D / 255).ignoresSafeArea())
-                .preferredColorScheme(.dark)
+            RootView()
         }
+    }
+}
+
+/// The web player full screen. The status bar icons follow the page: dark
+/// icons over a light page (light theme), light icons otherwise.
+struct RootView: View {
+    @ObservedObject private var bridge = WebBridge.shared
+
+    var body: some View {
+        WebPlayerView()
+            .ignoresSafeArea()
+            .background(Color(red: 0x0B / 255, green: 0x0B / 255, blue: 0x0D / 255).ignoresSafeArea())
+            .preferredColorScheme(bridge.pageIsLight ? .light : .dark)
     }
 }
 

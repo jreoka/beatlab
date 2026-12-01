@@ -27,6 +27,9 @@ final class WebBridge: NSObject, ObservableObject {
     static let shared = WebBridge()
 
     @Published private(set) var state = WebPlayerState()
+    /// Whether the page's top colour (theme-color) is light, so the status bar
+    /// icons can switch to dark (light theme, full-screen player tint).
+    @Published private(set) var pageIsLight = false
     let webView: WKWebView
 
     private var pageReady = false
@@ -120,6 +123,7 @@ final class WebBridge: NSObject, ObservableObject {
             pending.forEach { webView.evaluateJavaScript($0, completionHandler: nil) }
             pending.removeAll()
         }
+        if let light = body["light"] as? Bool, light != pageIsLight { pageIsLight = light }
         let token = body["token"] as? String ?? ""
         if token != (API.shared.token ?? "") { API.shared.setToken(token.isEmpty ? nil : token) }
 
@@ -228,10 +232,29 @@ final class WebBridge: NSObject, ObservableObject {
           };
         } catch (e) { return null; }
       }
+      // Whether the page's theme-color (any CSS colour) is light. Null when unknown.
+      var lastTheme = null, lastLight = null;
+      function pageLight() {
+        try {
+          var meta = document.querySelector('meta[name="theme-color"]');
+          var color = meta ? meta.getAttribute('content') || '' : '';
+          if (!color || !document.body) return null;
+          if (color === lastTheme) return lastLight;
+          var probe = document.createElement('span');
+          probe.style.display = 'none';
+          probe.style.color = color;
+          document.body.appendChild(probe);
+          var rgb = (getComputedStyle(probe).color.match(/[\\d.]+/g) || []).map(Number);
+          probe.remove();
+          lastTheme = color;
+          lastLight = rgb.length >= 3 ? (0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]) > 160 : null;
+          return lastLight;
+        } catch (e) { return null; }
+      }
       function report() {
         var token = '';
         try { token = localStorage.getItem('beatlab_token') || ''; } catch (e) {}
-        try { window.webkit.messageHandlers.beatlab.postMessage({ state: read(), token: token }); } catch (e) {}
+        try { window.webkit.messageHandlers.beatlab.postMessage({ state: read(), token: token, light: pageLight() }); } catch (e) {}
       }
       window.__beatlabNative = {
         command: function (action, arg) {
