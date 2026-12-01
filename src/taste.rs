@@ -8315,7 +8315,10 @@ impl TasteEngine {
         let pool_ids: HashSet<String> = pool.iter().map(|t| t.id.clone()).collect();
         for slot in pool.iter_mut() {
             if let Some(mine) = own.get(&slot.song_key()) {
-                if mine.id != slot.id && !pool_ids.contains(&mine.id) {
+                if mine.id != slot.id
+                    && !pool_ids.contains(&mine.id)
+                    && (!is_short_edit_track(mine) || is_short_edit_track(slot))
+                {
                     *slot = mine.clone();
                 }
             }
@@ -8591,7 +8594,8 @@ impl TasteEngine {
             .drain(..)
             .map(|t| {
                 let mut s = score_track_core(&t, &sctx.prof, &sctx.stats, ScoreMode::Supermix)
-                    - recent_penalties.penalty_for(&t);
+                    - recent_penalties.penalty_for(&t)
+                    - short_edit_radio_penalty(None, &t);
                 if mode == RadioMode::Default {
                     s += default_radio_variety_jitter() - play_count_fatigue(&t, &sctx);
                 }
@@ -8620,7 +8624,9 @@ impl TasteEngine {
                 } else {
                     0.0
                 };
-                let s = order_prior + fam_adj + jitter - recent_penalties.penalty_for(&t);
+                let s = order_prior + fam_adj + jitter
+                    - recent_penalties.penalty_for(&t)
+                    - short_edit_radio_penalty(None, &t);
                 (s, t)
             })
             .collect();
@@ -9365,9 +9371,11 @@ impl TasteEngine {
                     }
                 };
                 let temp_recent_penalty = recent_penalties.penalty_for(&t);
+                let short_edit_penalty = short_edit_radio_penalty(Some(seed), &t);
                 (
                     trust_prior + sim_prior + user_fit + known_artist_bonus + mode_adj
                         - clutter_penalty
+                        - short_edit_penalty
                         - temp_recent_penalty,
                     t,
                 )
@@ -9954,6 +9962,7 @@ impl TasteEngine {
                     let recent_pen = recent_penalties.penalty_for(&t);
                     let score = rank_prior + default_radio_variety_jitter()
                         - play_count_fatigue(&t, &sctx)
+                        - short_edit_radio_penalty(None, &t)
                         - recent_pen;
                     if recent_pen > 0.5 {
                         recent_scored.push((score, t));
@@ -9994,7 +10003,9 @@ impl TasteEngine {
         recent_penalties: &RecentHeardPenalties,
         count: usize,
     ) -> Vec<Track> {
-        if picks.is_empty() || recent_penalties.is_empty() {
+        if picks.is_empty()
+            || (recent_penalties.is_empty() && !picks.iter().any(is_short_edit_track))
+        {
             return dedup_and_interleave_fill(picks, count);
         }
         let total = picks.len().max(1) as f64;
@@ -10003,7 +10014,8 @@ impl TasteEngine {
             .enumerate()
             .map(|(idx, t)| {
                 let base = ((total - idx as f64) / total) * 4.5;
-                (base - recent_penalties.penalty_for(&t), t)
+                let pen = recent_penalties.penalty_for(&t) + short_edit_radio_penalty(None, &t);
+                (base - pen, t)
             })
             .collect();
         scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
@@ -14630,6 +14642,42 @@ fn is_radio_tribute_or_novelty_clutter(seed: &Track, t: &Track) -> bool {
         .any(|m| cand_low.contains(m) && !seed_low.contains(m))
 }
 
+/// Title/album markers for anime "TV size" cuts and other shortened edits.
+const SHORT_EDIT_MARKERS: &[&str] = &[
+    "tv size",
+    "tv-size",
+    "tvsize",
+    "tvサイズ",
+    "tv ver",
+    "tv edit",
+    "tv mix",
+    "anime size",
+    "anime ver",
+    "short ver",
+    "short size",
+    "short edit",
+    "short mix",
+    "ショートバージョン",
+    "ショートver",
+];
+
+/// True when a track looks like a TV-size / shortened edit of a song.
+fn is_short_edit_track(t: &Track) -> bool {
+    let low = format!("{} {}", t.title, t.album).to_lowercase();
+    SHORT_EDIT_MARKERS.iter().any(|m| low.contains(m))
+}
+
+/// Soft ranking penalty that keeps TV-size / short edits out of Up Next unless
+/// nothing better is available (or the seed itself is a short edit).
+fn short_edit_radio_penalty(seed: Option<&Track>, t: &Track) -> f64 {
+    if !is_short_edit_track(t) || seed.is_some_and(is_short_edit_track) {
+        return 0.0;
+    }
+    SHORT_EDIT_RADIO_PENALTY
+}
+
+const SHORT_EDIT_RADIO_PENALTY: f64 = 6.0;
+
 fn default_radio_variety_jitter() -> f64 {
     use rand::Rng;
     rand::thread_rng().gen_range(0.0..0.45)
@@ -15201,6 +15249,31 @@ fn merge_albums_dedup(primary: Vec<AlbumSummary>, secondary: Vec<AlbumSummary>) 
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn tv_size_edits_are_penalized_in_radio_unless_seed_is_one() {
+        let mk = |title: &str, album: &str| Track {
+            id: title.into(),
+            title: title.into(),
+            album: album.into(),
+            artist: "LiSA".into(),
+            ..Default::default()
+        };
+        let full = mk("Gurenge", "Gurenge");
+        let tv = mk("Gurenge (TV Size)", "Gurenge");
+        let tv_jp = mk("紅蓮華 (TVサイズ)", "");
+        let tv_ver = mk("Unravel - TV ver.", "");
+        let tv_album = mk("Gurenge", "Anime Openings TV-Size Collection");
+        assert!(!is_short_edit_track(&full));
+        for t in [&tv, &tv_jp, &tv_ver, &tv_album] {
+            assert!(is_short_edit_track(t), "{}", t.title);
+            assert!(short_edit_radio_penalty(Some(&full), t) > 0.0);
+            assert!(short_edit_radio_penalty(None, t) > 0.0);
+        }
+        assert_eq!(short_edit_radio_penalty(Some(&full), &full), 0.0);
+        // Seeding radio from a TV-size track shouldn't punish similar edits.
+        assert_eq!(short_edit_radio_penalty(Some(&tv), &tv_ver), 0.0);
+    }
 
     #[test]
     fn original_recording_leads_covers_with_the_same_title() {
