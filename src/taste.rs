@@ -3614,7 +3614,7 @@ impl TasteEngine {
     /// Resolve a list of LLM-picked `{ artist, title }` songs into real playable tracks,
     /// preserving the LLM's sequencing order. Checks SQLite/local catalog first, then
     /// resolves remaining picks concurrently via YouTube Music with Deezer fallback.
-    async fn resolve_llm_picked_tracks(
+    pub(crate) async fn resolve_llm_picked_tracks(
         &self,
         user_id: i64,
         picks: &[crate::llm::LlmInstantMixTrack],
