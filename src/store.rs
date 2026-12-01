@@ -1902,6 +1902,13 @@ impl Store {
     // Tracks, Albums Metadata & Artists Metadata
     // -------------------------------------------------------------------------
 
+    /// Replaces one track's meta JSON.
+    pub fn set_track_meta(&self, track_id: &str, meta: &str) -> AppResult<()> {
+        let conn = self.lock();
+        conn.execute("UPDATE tracks SET meta = ?1 WHERE id = ?2", params![meta, track_id])?;
+        Ok(())
+    }
+
     pub fn upsert_tracks(&self, tracks: &[Track]) -> AppResult<()> {
         if tracks.is_empty() {
             return Ok(());
@@ -1932,7 +1939,16 @@ impl Store {
                     size = CASE WHEN excluded.size > 0 THEN excluded.size ELSE tracks.size END,
                     stream_url = CASE WHEN excluded.stream_url != '' THEN excluded.stream_url ELSE tracks.stream_url END,
                     cover_url = CASE WHEN excluded.cover_url != '' THEN excluded.cover_url ELSE tracks.cover_url END,
-                    meta = CASE WHEN excluded.meta != '' THEN excluded.meta ELSE tracks.meta END,
+                    meta = CASE
+                        WHEN excluded.meta = '' THEN tracks.meta
+                        -- Keep looked-up artist credits (Track::artists) when a
+                        -- listing that doesn't carry them re-saves the track.
+                        WHEN json_valid(excluded.meta) AND json_valid(tracks.meta)
+                            AND json_type(excluded.meta, '$.artists') IS NULL
+                            AND json_type(tracks.meta, '$.artists') = 'array'
+                            THEN json_set(excluded.meta, '$.artists', json(json_extract(tracks.meta, '$.artists')))
+                        ELSE excluded.meta
+                    END,
                     deezer_id = CASE WHEN excluded.deezer_id != '' THEN excluded.deezer_id ELSE tracks.deezer_id END",
             )?;
             let now = Utc::now().timestamp();
@@ -8237,6 +8253,27 @@ mod tests {
             deezer_id: id.trim_start_matches("dz:").into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn upsert_keeps_looked_up_artist_credits() {
+        let store = Store::open_memory().unwrap();
+        let mut t = sample_track("dz:3137601121", "BURN", "yama", "BURN");
+        t.meta = r#"{"deezer_artist_id":98064702,"rank":1}"#.into();
+        store.upsert_tracks(&[t.clone()]).unwrap();
+
+        let mut enriched = store.get_track("dz:3137601121").unwrap().unwrap();
+        enriched.set_meta_artists_dz(&[("yama".into(), 98064702), ("WurtS".into(), 124263812)]);
+        store.set_track_meta(&enriched.id, &enriched.meta).unwrap();
+
+        // A search listing re-saves the track with meta that has no credits.
+        t.meta = r#"{"deezer_artist_id":98064702,"rank":2}"#.into();
+        store.upsert_tracks(&[t]).unwrap();
+        let got = store.get_track("dz:3137601121").unwrap().unwrap();
+        assert_eq!(got.artist_credit(), "yama, WurtS");
+        assert_eq!(got.artists()[1].id, "ar:dz:124263812");
+        assert!(got.meta.contains(r#""rank":2"#));
+        assert!(!got.needs_artist_lookup());
     }
 
     #[test]

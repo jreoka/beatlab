@@ -263,6 +263,8 @@ pub struct YtmCandidate {
     pub title: String,
     pub artist: String,
     pub artist_id: String,
+    /// Every linked artist in the byline, as (name, browse id).
+    pub artists: Vec<(String, String)>,
     pub album: String,
     pub year: i32,
     pub duration: i32,
@@ -1160,15 +1162,32 @@ fn candidate_to_track(c: YtmCandidate, created: i64) -> Option<Track> {
     let moods = classify_moods_str(&c.title, &album, "", "");
     let cover_url = upgrade_cover_url(&c.cover_url);
     let watch_url = format!("https://music.youtube.com/watch?v={}", c.video_id);
-    let meta = if c.artist_id.trim().is_empty() {
+    let meta = if c.artist_id.trim().is_empty() && c.artists.len() < 2 {
         watch_url
     } else {
-        serde_json::json!({
+        let mut m = serde_json::json!({
             "ytm_video_id": c.video_id,
-            "ytm_artist_id": c.artist_id.trim(),
             "webpage_url": watch_url,
-        })
-        .to_string()
+        });
+        if !c.artist_id.trim().is_empty() {
+            m["ytm_artist_id"] = Value::String(c.artist_id.trim().to_string());
+        }
+        if c.artists.len() > 1 {
+            // Each featured artist keeps its own artist page (Track::artists).
+            m["artists"] = Value::Array(
+                c.artists
+                    .iter()
+                    .map(|(name, id)| {
+                        if id.is_empty() {
+                            serde_json::json!({ "name": name })
+                        } else {
+                            serde_json::json!({ "name": name, "ytm": id })
+                        }
+                    })
+                    .collect(),
+            );
+        }
+        m.to_string()
     };
     Some(Track {
         id: format!("ytm:{}", c.video_id),
@@ -1346,6 +1365,7 @@ fn extract_panel_candidate(item: &Value, seed_video_id: &str) -> Option<YtmCandi
 
     let mut artist = String::new();
     let mut artist_id = String::new();
+    let mut artists: Vec<(String, String)> = Vec::new();
     let mut album = String::new();
     let mut year = 0i32;
     let mut duration = item
@@ -1372,6 +1392,9 @@ fn extract_panel_candidate(item: &Value, seed_video_id: &str) -> Option<YtmCandi
                 .map(str::trim)
                 .unwrap_or("");
             if page_type == "MUSIC_PAGE_TYPE_ARTIST" {
+                if !artists.iter().any(|(n, _)| n == part) {
+                    artists.push((part.to_string(), browse_id.to_string()));
+                }
                 if artist.is_empty() {
                     artist = part.to_string();
                     if !browse_id.is_empty() {
@@ -1424,6 +1447,7 @@ fn extract_panel_candidate(item: &Value, seed_video_id: &str) -> Option<YtmCandi
         title,
         artist,
         artist_id,
+        artists,
         album,
         year,
         duration,
@@ -1462,6 +1486,7 @@ fn extract_candidate(item: &Value) -> Option<YtmCandidate> {
 
     let mut artist = String::new();
     let mut artist_id = String::new();
+    let mut artists: Vec<(String, String)> = Vec::new();
     let mut album = String::new();
     let mut year = 0i32;
     let mut duration = 0i32;
@@ -1484,6 +1509,9 @@ fn extract_candidate(item: &Value) -> Option<YtmCandidate> {
                 .map(str::trim)
                 .unwrap_or("");
             if page_type == "MUSIC_PAGE_TYPE_ARTIST" {
+                if !artists.iter().any(|(n, _)| n == part) {
+                    artists.push((part.to_string(), browse_id.to_string()));
+                }
                 if artist.is_empty() {
                     artist = part.to_string();
                     if !browse_id.is_empty() {
@@ -1540,6 +1568,7 @@ fn extract_candidate(item: &Value) -> Option<YtmCandidate> {
         title,
         artist,
         artist_id,
+        artists,
         album,
         year,
         duration,

@@ -303,8 +303,13 @@ pub struct WebTrack {
     pub id: String,
     pub source: String,
     pub title: String,
+    /// The artist line to show; `artists` has each credited artist separately.
     pub artist: String,
     pub artist_id: String,
+    pub artists: Vec<crate::models::ArtistRef>,
+    /// False while the source's full credits are still to be looked up
+    /// (`/api/web/track/{id}/artists`).
+    pub artists_complete: bool,
     pub album: String,
     pub album_id: String,
     pub genre: String,
@@ -387,8 +392,10 @@ fn to_web_track_with_maps(
         id: t.id.clone(),
         source: t.source.clone(),
         title: t.title.clone(),
-        artist: t.artist.clone(),
+        artist: t.artist_credit(),
         artist_id: t.artist_id(),
+        artists: t.artists(),
+        artists_complete: !t.needs_artist_lookup(),
         album: t.album.clone(),
         album_id: t.album_id(),
         genre: t.genre.clone(),
@@ -6416,6 +6423,37 @@ pub async fn save_queue(
         },
     );
     json_res(json!({ "ok": true }))
+}
+
+/// A track's credited artists. Deezer only lists featured artists on its
+/// single-track endpoint, so the first request for a Deezer track looks them
+/// up and stores them; later requests (and every track listing) have them.
+pub async fn track_artists(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = require_web_user(&state, &headers) {
+        return r;
+    }
+    let Some(mut track) = state.store.get_track(&id).ok().flatten() else {
+        return err_res(StatusCode::NOT_FOUND, "Track not found");
+    };
+    if track.needs_artist_lookup() && !state.sources.deezer.is_blocked() {
+        if let Some(list) = state.sources.deezer.fetch_track_artists(&track.id).await {
+            track.set_meta_artists_dz(&list);
+            if let Err(e) = state.store.set_track_meta(&track.id, &track.meta) {
+                tracing::warn!("saving artist credits for {} failed: {}", track.id, e);
+            }
+        }
+    }
+    json_res(json!({
+        "id": track.id,
+        "artist": track.artist_credit(),
+        "artistId": track.artist_id(),
+        "artists": track.artists(),
+        "artistsComplete": !track.needs_artist_lookup(),
+    }))
 }
 
 pub async fn warm_track(

@@ -1976,7 +1976,9 @@
         return;
       }
       if (window.innerWidth > 780 && artistEl) {
-        App.goCurrentArtist();
+        const one = e.target.closest('#pb-artist [data-artist-id]');
+        if (one && one.dataset.artistId) navigate(`artist/${encodeURIComponent(one.dataset.artistId)}`);
+        else App.goCurrentArtist();
         return;
       }
       const ignored = pointerDownIgnored || isInteractive(e.target);
@@ -4835,6 +4837,16 @@
         hintName = cur.artist;
       }
       if (!hintName || !isSoloHint(hintName)) {
+        // A featured artist: its own name from a song's credits.
+        for (const t of state.trackMap.values()) {
+          const credit = Array.isArray(t.artists) ? t.artists.find((a) => a && a.id === id && a.name) : null;
+          if (credit) {
+            hintName = credit.name;
+            break;
+          }
+        }
+      }
+      if (!hintName || !isSoloHint(hintName)) {
         for (const t of state.trackMap.values()) {
           if (t.artistId === id && t.artist) {
             if (!hintName) hintName = t.artist;
@@ -5196,7 +5208,7 @@
             <div class="tr-title">${esc(t.title)}</div>
           </div>
           <div class="tr-sub">
-            <span class="clickable" onclick="event.stopPropagation();App.navigate('artist/${navSeg(t.artistId)}')">${esc(t.artist)}</span>
+            ${artistLinksHtml(t)}
             ${t.album ? ` · <span class="clickable" onclick="event.stopPropagation();App.navigate('album/${navSeg(t.albumId)}')">${esc(t.album)}</span>` : ''}
             ${yearTag(t.year)}
           </div>
@@ -6663,7 +6675,7 @@
                           <div class="tr-title">${esc(t.title)}</div>
                         </div>
                         <div class="tr-sub">
-                          <span class="clickable" onclick="event.stopPropagation();App.navigate('artist/${navSeg(t.artistId)}')">${esc(t.artist)}</span>
+                          ${artistLinksHtml(t)}
                           ${t.album ? ` · <span class="clickable" onclick="event.stopPropagation();App.navigate('album/${navSeg(t.albumId)}')">${esc(t.album)}</span>` : ''}
                         </div>
                       </div>
@@ -6846,9 +6858,84 @@
 
   // Player bar line under the title: "Artist · Album · 1999". The album is
   // left out only when unknown.
+  // ---- Artist credits ----
+  // A song can credit several artists ("BURN" by yama and WurtS). The server
+  // sends them in t.artists ({ name, id }); older data has only artist/artistId.
+  function trackArtists(t) {
+    const list = Array.isArray(t && t.artists) ? t.artists.filter((a) => a && a.name && a.id) : [];
+    return list.length ? list : [{ name: (t && t.artist) || '', id: (t && t.artistId) || '' }];
+  }
+
+  // Each credited artist as its own link. The wrapper names the track so the
+  // links can be redrawn once a credits lookup (ensureTrackArtists) finishes.
+  function artistLinksHtml(t, stop = true) {
+    const links = trackArtists(t)
+      .map(
+        (a) =>
+          `<span class="clickable" onclick="${stop ? 'event.stopPropagation();' : ''}App.navigate('artist/${navSeg(a.id)}')">${esc(a.name)}</span>`,
+      )
+      .join(', ');
+    return `<span class="artist-links" data-artists-tid="${esc(t.id)}" data-stop="${stop ? '1' : '0'}">${links}</span>`;
+  }
+
+  // Deezer lists featured artists only per song, so the first time one plays
+  // the server looks its credits up; every copy of the song then updates.
+  const artistLookups = new Set();
+  async function ensureTrackArtists(track) {
+    if (!track || track.artistsComplete !== false || artistLookups.has(track.id)) return;
+    artistLookups.add(track.id);
+    let d;
+    try {
+      d = await api(`/api/web/track/${encodeURIComponent(track.id)}/artists`);
+    } catch {
+      artistLookups.delete(track.id);
+      return;
+    }
+    if (!d || !Array.isArray(d.artists) || !d.artists.length) return;
+    const patch = (t) => {
+      if (!t || t.id !== track.id) return;
+      t.artists = d.artists;
+      if (d.artist) t.artist = d.artist;
+      t.artistsComplete = d.artistsComplete !== false;
+    };
+    patch(state.trackMap.get(track.id));
+    patch(track);
+    let inQueue = false;
+    for (const t of state.queue) {
+      if (t && t.id === track.id) {
+        patch(t);
+        inQueue = true;
+      }
+    }
+    if (Array.isArray(state.unshuffledQueue)) state.unshuffledQueue.forEach(patch);
+
+    document.querySelectorAll('.artist-links[data-artists-tid]').forEach((el) => {
+      if (el.dataset.artistsTid !== track.id) return;
+      const t = state.trackMap.get(track.id) || track;
+      el.outerHTML = artistLinksHtml(t, el.dataset.stop !== '0');
+    });
+    const cur = currentTrack();
+    if (cur && cur.id === track.id) {
+      $('pb-artist').innerHTML = playerBarSubHtml(cur);
+      $('fs-artist').innerHTML = fsArtistHtml(cur);
+      if ($('fs-mini-artist')) $('fs-mini-artist').innerHTML = `${esc(cur.artist)}${yearTag(cur.year)}`;
+    }
+    if (inQueue) renderQueuePanel();
+  }
+
+  // Expanded player: each artist links to its page, then album and year.
+  function fsArtistHtml(t) {
+    return `${artistLinksHtml(t, false)}${t.album ? ` · <span class="clickable" onclick="App.goCurrentAlbum()">${esc(t.album)}</span>` : ''}${yearTag(t.year)}`;
+  }
+
   function playerBarSubHtml(t) {
     const album = String(t.album || '').trim();
-    return `<span class="pb-artist-name">${esc(t.artist)}</span>`
+    // No inline handlers here: the bar's own click handler decides (artist
+    // page on desktop, expand the player on mobile).
+    const names = trackArtists(t)
+      .map((a) => `<span class="pb-artist-link" data-artist-id="${esc(a.id)}">${esc(a.name)}</span>`)
+      .join(', ');
+    return `<span class="pb-artist-name">${names}</span>`
       + (album ? `&nbsp;&middot;&nbsp;<span class="pb-album-name">${esc(album)}</span>` : '')
       + yearTag(t.year);
   }
@@ -6995,7 +7082,7 @@
                 ${searchQuery && t.isTasteMatch ? '<span class="taste-pill">For You</span>' : ''}
               </div>
               <div class="tr-sub">
-                <span class="clickable" onclick="event.stopPropagation();App.navigate('artist/${navSeg(t.artistId)}')">${esc(t.artist)}</span>
+                ${artistLinksHtml(t)}
                 ${t.album ? ` · <span class="clickable" onclick="event.stopPropagation();App.navigate('album/${navSeg(t.albumId)}')">${esc(t.album)}</span>` : ''}
                 ${showYear ? yearTag(t.year) : ''}
               </div>
@@ -8050,6 +8137,7 @@
     }
     setMarqueeText($('pb-title'), track.title);
     $('pb-artist').innerHTML = playerBarSubHtml(track);
+    ensureTrackArtists(track);
     $('pb-like').classList.toggle('active', !!track.isStarred);
     setQualityMark($('pb-quality'), track);
     $('pb-duration').textContent = fmtTime(track.duration);
@@ -8058,7 +8146,7 @@
     if ($('pb-mini-progress-fill')) $('pb-mini-progress-fill').style.width = '0%';
 
     setMarqueeText($('fs-title'), track.title);
-    $('fs-artist').innerHTML = `<span class="clickable" onclick="App.goCurrentArtist()">${esc(track.artist)}</span>${track.album ? ` · <span class="clickable" onclick="App.goCurrentAlbum()">${esc(track.album)}</span>` : ''}${yearTag(track.year)}`;
+    $('fs-artist').innerHTML = fsArtistHtml(track);
     if ($('fs-mini-title')) $('fs-mini-title').textContent = track.title;
     if ($('fs-mini-artist')) $('fs-mini-artist').innerHTML = `${esc(track.artist)}${yearTag(track.year)}`;
     if ($('fs-like')) $('fs-like').classList.toggle('active', !!track.isStarred);
@@ -8129,7 +8217,7 @@
     const cur = currentTrack();
     if (cur && cur.id === trackId) {
       $('pb-artist').innerHTML = playerBarSubHtml(cur);
-      $('fs-artist').innerHTML = `<span class="clickable" onclick="App.goCurrentArtist()">${esc(cur.artist)}</span>${cur.album ? ` · <span class="clickable" onclick="App.goCurrentAlbum()">${esc(cur.album)}</span>` : ''}${yearTag(cur.year)}`;
+      $('fs-artist').innerHTML = fsArtistHtml(cur);
       if ($('fs-mini-artist')) $('fs-mini-artist').innerHTML = `${esc(cur.artist)}${yearTag(cur.year)}`;
     }
     if (inQueue) {
@@ -9844,7 +9932,15 @@
       <button class="ctx-item" onclick="App.closeTrackMenu();App.addToQueue(${tidArg})">Add to Queue</button>
       <button class="ctx-item" onclick="App.closeTrackMenu();App.startRadioForId(${tidArg})">Start Song Radio</button>
       <button class="ctx-item" onclick="App.closeTrackMenu();App.navigate('album/${navSeg(t.albumId)}')">Go to Album</button>
-      <button class="ctx-item" onclick="App.closeTrackMenu();App.navigate('artist/${navSeg(t.artistId)}')">Go to Artist</button>
+      ${(() => {
+        const list = trackArtists(t);
+        return list
+          .map(
+            (a) =>
+              `<button class="ctx-item" onclick="App.closeTrackMenu();App.navigate('artist/${navSeg(a.id)}')">${list.length > 1 ? `Go to ${esc(a.name)}` : 'Go to Artist'}</button>`,
+          )
+          .join('');
+      })()}
       <hr class="ctx-sep">
       <button class="ctx-item ctx-item-icon danger" onclick="App.closeTrackMenu();App.markNotInterested(${tidArg})">
         ${ICONS.eyeOff}
@@ -11412,8 +11508,8 @@
         ? (() => {
             const nt = nowPlaying.track;
             const npSub = nt.album
-              ? `<span class="clickable" onclick="event.stopPropagation();App.navigate('artist/${navSeg(nt.artistId)}')">${esc(nt.artist)}</span> · <span class="clickable" onclick="event.stopPropagation();App.navigate('album/${navSeg(nt.albumId)}')">${esc(nt.album)}</span>`
-              : `<span class="clickable" onclick="event.stopPropagation();App.navigate('artist/${navSeg(nt.artistId)}')">${esc(nt.artist)}</span>`;
+              ? `${artistLinksHtml(nt)} · <span class="clickable" onclick="event.stopPropagation();App.navigate('album/${navSeg(nt.albumId)}')">${esc(nt.album)}</span>`
+              : artistLinksHtml(nt);
             return `<div class="profile-now-playing" onclick="App.playSingle(${esc(JSON.stringify(nt.id))})" role="button" tabindex="0" aria-label="Play ${esc(nt.title)}">
               <img class="profile-np-art" src="${esc(nt.coverUrl)}" loading="lazy" alt="" />
               <div class="profile-np-info">
