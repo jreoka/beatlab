@@ -256,6 +256,109 @@ impl Track {
         format!("ar:{}", slug(name))
     }
 
+    /// Every credited artist, main artist first. Comes from the source's own
+    /// per-artist credits when stored in meta (`"artists": [{"name", "dz" | "ytm"}]`),
+    /// otherwise from splitting a combined credit like "yama, WurtS" or "A feat. B".
+    pub fn artists(&self) -> Vec<ArtistRef> {
+        let primary_id = self.artist_id();
+        if let Some(mut list) = self.meta_artists() {
+            // The main artist leads, with the same id as artist_id().
+            if let Some(pos) = list.iter().position(|a| a.id == primary_id) {
+                let main = list.remove(pos);
+                list.insert(0, main);
+            }
+            return list;
+        }
+        let names = split_artist_credit(&self.artist);
+        if names.len() <= 1 {
+            return vec![ArtistRef {
+                name: self.artist.trim().to_string(),
+                id: primary_id,
+            }];
+        }
+        names
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let id = if i == 0 { primary_id.clone() } else { format!("ar:{}", slug(&name)) };
+                ArtistRef { name, id }
+            })
+            .collect()
+    }
+
+    /// The artist line to show: the stored credit, or the names from the
+    /// source's per-artist credits when it has more than one.
+    pub fn artist_credit(&self) -> String {
+        match self.meta_artists() {
+            Some(list) if list.len() > 1 => self.artists().iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", "),
+            _ => self.artist.clone(),
+        }
+    }
+
+    /// Deezer only lists featured artists on the single-track endpoint, so
+    /// a Deezer track's full credits are looked up once (see
+    /// [`set_meta_artists`](Self::set_meta_artists)).
+    pub fn needs_artist_lookup(&self) -> bool {
+        self.source == "deezer" && self.id.starts_with("dz:") && self.meta_artists().is_none()
+    }
+
+    fn meta_artists(&self) -> Option<Vec<ArtistRef>> {
+        let trimmed = self.meta.trim();
+        if !trimmed.starts_with('{') {
+            return None;
+        }
+        let val = serde_json::from_str::<serde_json::Value>(trimmed).ok()?;
+        let list: Vec<ArtistRef> = val
+            .get("artists")?
+            .as_array()?
+            .iter()
+            .filter_map(|a| {
+                let name = a.get("name")?.as_str()?.trim().to_string();
+                if name.is_empty() {
+                    return None;
+                }
+                let id_of = |key: &str| match a.get(key) {
+                    Some(serde_json::Value::Number(n)) => n.as_u64().filter(|&u| u > 0).map(|u| u.to_string()),
+                    Some(serde_json::Value::String(s)) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
+                    _ => None,
+                };
+                let id = if let Some(dz) = id_of("dz") {
+                    format!("ar:dz:{}", dz)
+                } else if let Some(ytm) = id_of("ytm") {
+                    format!("ar:ytm:{}", ytm)
+                } else {
+                    format!("ar:{}", slug(&name))
+                };
+                Some(ArtistRef { name, id })
+            })
+            .collect();
+        (!list.is_empty()).then_some(list)
+    }
+
+    /// Stores the source's per-artist credits: (name, Deezer artist id) pairs.
+    pub fn set_meta_artists_dz(&mut self, artists: &[(String, u64)]) {
+        let list: Vec<serde_json::Value> = artists
+            .iter()
+            .filter(|(name, _)| !name.trim().is_empty())
+            .map(|(name, id)| {
+                let mut o = serde_json::Map::new();
+                o.insert("name".into(), serde_json::Value::String(name.trim().to_string()));
+                if *id > 0 {
+                    o.insert("dz".into(), serde_json::Value::from(*id));
+                }
+                serde_json::Value::Object(o)
+            })
+            .collect();
+        if list.is_empty() {
+            return;
+        }
+        let mut obj = parse_meta_object(&self.meta);
+        obj.insert("artists".into(), serde_json::Value::Array(list));
+        if let Ok(s) = serde_json::to_string(&obj) {
+            self.meta = s;
+        }
+    }
+
     pub fn matches_artist_id(&self, want_id: &str) -> bool {
         if self.artist_id() == want_id {
             return true;
@@ -920,6 +1023,55 @@ fn comma_collab_split_pos(s: &str) -> Option<usize> {
     Some(pos)
 }
 
+/// One credited artist on a track: display name and artist page id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ArtistRef {
+    pub name: String,
+    pub id: String,
+}
+
+/// Splits a combined artist credit into names: "yama, WurtS", "A feat. B",
+/// "A × B", "A vs. B", "A、B". Names that contain a comma or "&" themselves
+/// ("Tyler, The Creator", "Earth, Wind & Fire") stay whole.
+pub fn split_artist_credit(s: &str) -> Vec<String> {
+    fn split_ci(s: &str, sep: &str) -> Vec<String> {
+        let low = s.to_ascii_lowercase();
+        let mut out = Vec::new();
+        let mut start = 0;
+        while let Some(rel) = low[start..].find(sep) {
+            let pos = start + rel;
+            if !s.is_char_boundary(pos) || !s.is_char_boundary(pos + sep.len()) {
+                break;
+            }
+            out.push(s[start..pos].to_string());
+            start = pos + sep.len();
+        }
+        out.push(s[start..].to_string());
+        out
+    }
+
+    let mut parts = vec![s.trim().to_string()];
+    for sep in [" feat. ", " feat ", " ft. ", " ft ", " featuring ", " vs. ", " vs ", " × ", "、"] {
+        parts = parts.iter().flat_map(|p| split_ci(p, sep)).collect();
+    }
+    let mut names: Vec<String> = Vec::new();
+    for part in parts {
+        let mut rest = part.trim().trim_matches(|c| c == '(' || c == ')').trim().to_string();
+        while let Some(pos) = comma_collab_split_pos(&rest) {
+            let left = rest[..pos].trim().to_string();
+            names.push(left);
+            rest = rest[pos + 2..].trim().to_string();
+        }
+        names.push(rest);
+    }
+    let mut seen = HashSet::new();
+    names
+        .into_iter()
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty() && seen.insert(n.to_lowercase()))
+        .collect()
+}
+
 /// Extracts primary artist display name by stripping release tags, channel suffixes, and collab trailers.
 pub fn primary_artist(s: &str) -> String {
     let mut cleaned = strip_release_tags(s);
@@ -1392,6 +1544,63 @@ mod tests {
         assert!(!is_solo_artist_name("yama × WurtS"));
         assert!(is_solo_artist_name("yama"));
         assert!(is_solo_artist_name("Tyler, The Creator"));
+    }
+
+    #[test]
+    fn split_artist_credit_splits_collabs_but_keeps_band_names() {
+        assert_eq!(split_artist_credit("yama, WurtS"), vec!["yama", "WurtS"]);
+        assert_eq!(split_artist_credit("yama × WurtS"), vec!["yama", "WurtS"]);
+        assert_eq!(split_artist_credit("A feat. B"), vec!["A", "B"]);
+        assert_eq!(split_artist_credit("A Feat. B, C"), vec!["A", "B", "C"]);
+        assert_eq!(split_artist_credit("milet × Aimer × 幾田りら"), vec!["milet", "Aimer", "幾田りら"]);
+        assert_eq!(split_artist_credit("YOASOBI、Ado"), vec!["YOASOBI", "Ado"]);
+        assert_eq!(split_artist_credit("Tyler, The Creator"), vec!["Tyler, The Creator"]);
+        assert_eq!(split_artist_credit("Earth, Wind & Fire"), vec!["Earth, Wind & Fire"]);
+        assert_eq!(split_artist_credit("Harry Connick, Jr."), vec!["Harry Connick, Jr."]);
+        assert_eq!(split_artist_credit("Daft Punk"), vec!["Daft Punk"]);
+        assert_eq!(split_artist_credit(""), Vec::<String>::new());
+    }
+
+    #[test]
+    fn track_artists_prefers_source_credits_and_keeps_main_artist_first() {
+        let mut t = Track {
+            id: "dz:3137601121".into(),
+            source: "deezer".into(),
+            artist: "yama".into(),
+            meta: r#"{"deezer_artist_id":98064702}"#.into(),
+            ..Default::default()
+        };
+        assert!(t.needs_artist_lookup());
+        assert_eq!(t.artists(), vec![ArtistRef { name: "yama".into(), id: "ar:dz:98064702".into() }]);
+        assert_eq!(t.artist_credit(), "yama");
+
+        t.set_meta_artists_dz(&[("WurtS".into(), 124263812), ("yama".into(), 98064702)]);
+        assert!(!t.needs_artist_lookup());
+        assert_eq!(
+            t.artists(),
+            vec![
+                ArtistRef { name: "yama".into(), id: "ar:dz:98064702".into() },
+                ArtistRef { name: "WurtS".into(), id: "ar:dz:124263812".into() },
+            ]
+        );
+        assert_eq!(t.artist_credit(), "yama, WurtS");
+        assert_eq!(t.deezer_artist_id().as_deref(), Some("98064702"));
+
+        let ytm = Track {
+            id: "ytm:abc".into(),
+            source: "ytm".into(),
+            artist: "yama, WurtS".into(),
+            meta: r#"{"ytm_artist_id":"UCy","artists":[{"name":"yama","ytm":"UCy"},{"name":"WurtS","ytm":"UCw"}]}"#.into(),
+            ..Default::default()
+        };
+        assert_eq!(ytm.artists()[1], ArtistRef { name: "WurtS".into(), id: "ar:ytm:UCw".into() });
+
+        let local = Track { artist: "A feat. B".into(), ..Default::default() };
+        let refs = local.artists();
+        assert_eq!(refs.len(), 2);
+        assert_eq!(refs[0].id, local.artist_id());
+        assert_eq!(refs[1], ArtistRef { name: "B".into(), id: "ar:b".into() });
+        assert!(!local.needs_artist_lookup());
     }
 
     #[test]

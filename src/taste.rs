@@ -11160,6 +11160,34 @@ fn evaluate_search_candidates(
     let lex_query_words = crate::store::normalize_search_words(&lex_query_low);
     let mut evals: Vec<EvaluatedSearchTrack> = Vec::with_capacity(deduped.len());
 
+    // Popularity of each recording (Deezer rank), shared with copies of the
+    // same song from other sources (a lossless rip, a YouTube upload), and the
+    // most popular recording of each title. Used below to put the original
+    // above covers when many versions share one title.
+    let mut rank_by_song: HashMap<String, u64> = HashMap::new();
+    for t in &deduped {
+        if let Some(r) = parse_deezer_rank(&t.meta).filter(|&r| r > 0) {
+            let e = rank_by_song.entry(t.song_key()).or_insert(0);
+            *e = (*e).max(r);
+        }
+    }
+    let title_key = |t: &Track| {
+        crate::store::normalize_search_words(&crate::models::core_song_title(&t.title)).join(" ")
+    };
+    let mut top_rank_by_title: HashMap<String, u64> = HashMap::new();
+    let mut versions_by_title: HashMap<String, usize> = HashMap::new();
+    for t in &deduped {
+        let key = title_key(t);
+        if key.is_empty() {
+            continue;
+        }
+        *versions_by_title.entry(key.clone()).or_insert(0) += 1;
+        if let Some(&r) = rank_by_song.get(&t.song_key()) {
+            let e = top_rank_by_title.entry(key).or_insert(0);
+            *e = (*e).max(r);
+        }
+    }
+
     for t in deduped {
         if is_hidden_track(&t, &sctx.prof) {
             continue;
@@ -11290,10 +11318,14 @@ fn evaluate_search_candidates(
         };
         let al_words = crate::store::normalize_search_words(&primary_artist(&t.artist));
 
+        // Song plus artist ("save the world iori") counts as exact too, so a
+        // more popular or better-liked song that only shares the title can't
+        // outrank the one the listener named.
         let is_exact_entity = !is_junk
             && !is_unrequested_cover
             && (tl == lex_query_low
                 || al == lex_query_low
+                || crate::store::query_names_title_and_artist(&t, &lex_query_low)
                 || (!lex_query_words.is_empty()
                     && (tl_words == lex_query_words
                         || al_words == lex_query_words
@@ -11316,9 +11348,12 @@ fn evaluate_search_candidates(
                 0.0
             }
         } else if is_exact_entity {
-            56.0 + (lex - 250.0).max(0.0) / 50.0
+            // Capped: past a clean title match, the rest of the lexical score is
+            // mostly album-name and audio-quality noise, which mustn't decide
+            // between versions of the same song.
+            56.0 + ((lex - 250.0) / 50.0).clamp(0.0, 8.0)
         } else if is_exact_core_title {
-            54.0 + (lex - 250.0).max(0.0) / 50.0
+            54.0 + ((lex - 250.0) / 50.0).clamp(0.0, 8.0)
         } else if lex >= 450.0 {
             44.0 + (lex - 450.0) / 50.0
         } else if lex >= 280.0 {
@@ -11338,11 +11373,34 @@ fn evaluate_search_candidates(
                 pop_bonus * 0.65
             };
 
+        // Many versions of the searched song (the original plus covers,
+        // remixes and re-uploads) all land in the same exact-title tier, where
+        // audio quality or an album named after the song would otherwise
+        // decide. The original is almost always by far the most listened-to,
+        // so rank each version by its popularity relative to the most popular
+        // one; the leader gets up to 4 points (replacing the plain popularity
+        // term in this tier). Listening taste still outweighs it.
+        let version_bonus = if !intent.is_theme_mix && (is_exact_entity || is_exact_core_title) {
+            let key = title_key(&t);
+            let top = top_rank_by_title.get(&key).copied().unwrap_or(0);
+            let versions = versions_by_title.get(&key).copied().unwrap_or(0);
+            match rank_by_song.get(&song_key) {
+                Some(&r) if top > 0 && versions >= 2 => 4.0 * ((r as f64) / (top as f64)).sqrt(),
+                _ => 0.0,
+            }
+        } else {
+            0.0
+        };
+
         let search_score = lex_anchor
+            + version_bonus
             + if intent.is_theme_mix {
                 intent_fit
             } else {
-                era_match * 1.5 + theme_match * 1.5 + curated_prior * 0.6 + pop_bonus * 0.40
+                era_match * 1.5
+                    + theme_match * 1.5
+                    + curated_prior * 0.6
+                    + if is_exact_entity || is_exact_core_title { 0.0 } else { pop_bonus * 0.40 }
             }
             + taste_aff
             + neural_term
@@ -15143,6 +15201,93 @@ fn merge_albums_dedup(primary: Vec<AlbumSummary>, secondary: Vec<AlbumSummary>) 
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn original_recording_leads_covers_with_the_same_title() {
+        let mk = |id: &str, source: &str, artist: &str, album: &str, rank: u64, lossless: bool| Track {
+            id: id.into(),
+            source: source.into(),
+            title: "Paradisus-Paradoxum".into(),
+            artist: artist.into(),
+            album: album.into(),
+            format: if lossless { "flac".into() } else { "m4a".into() },
+            bitrate: if lossless { 1000 } else { 256 },
+            sample_rate: 44100,
+            bit_depth: if lossless { 16 } else { 0 },
+            meta: if rank > 0 { format!(r#"{{"rank":{rank}}}"#) } else { String::new() },
+            ..Default::default()
+        };
+        let candidates = vec![
+            // Covers: singles named after the song, some as lossless rips.
+            mk("soulseek:selphius", "soulseek", "Selphius", "Paradisus-Paradoxum", 0, true),
+            mk("dz:893307772", "deezer", "Selphius", "Paradisus-Paradoxum", 51_270, false),
+            mk("dz:132093434", "deezer", "Jayn", "Paradisus-Paradoxum", 59_373, false),
+            mk("soulseek:sati", "soulseek", "Sati Akura", "Re:Imagined - A Collection of Covers", 0, true),
+            mk("dz:4096807741", "deezer", "Sati Akura", "Re:Imagined - A Collection of Covers", 40_554, false),
+            mk("dz:142022343", "deezer", "dj-Jo", "Paradisus-Paradoxum (Remixes)", 7_926, false),
+            // The original, on the anime's opening single.
+            mk("dz:2157451337", "deezer", "Myth & Roid", "TVアニメ「Re:ゼロから始める異世界生活」後期オープニングテーマ", 469_334, false),
+        ];
+        // A listener with a general taste for this kind of music.
+        let mut prof = TasteProfile::default();
+        prof.genre_affinity.insert("anime".into(), 6.0);
+        let sctx = ScoringContext { prof, stats: HashMap::new() };
+        let intent = parse_search_intent("paradisus paradoxum");
+        let evals = evaluate_search_candidates(&intent, candidates, &HashMap::new(), &HashMap::new(), &sctx, &HashMap::new());
+        let order: Vec<&str> = evals.iter().map(|e| e.track.artist.as_str()).collect();
+        assert_eq!(order[0], "Myth & Roid", "ranked {order:?}");
+    }
+
+    #[test]
+    fn title_plus_partial_artist_search_beats_a_better_liked_song_with_the_same_title() {
+        let mk = |id: &str, title: &str, artist: &str, album: &str, rank: u64| Track {
+            id: id.into(),
+            source: "deezer".into(),
+            title: title.into(),
+            artist: artist.into(),
+            album: album.into(),
+            format: "m4a".into(),
+            bitrate: 256,
+            meta: format!(r#"{{"rank":{rank}}}"#),
+            ..Default::default()
+        };
+        let iori = mk("dz:2116038087", "SAVE THE WORLD", "Iori Nomizu", "SAVE THE WORLD", 90_000);
+        let shm = mk("dz:11234004", "Save The World", "Swedish House Mafia", "Until Now", 900_000);
+
+        // A listener who loves Swedish House Mafia and has played this song a lot.
+        let mut prof = TasteProfile::default();
+        prof.artist_affinity.insert(shm.artist_id(), 25.0);
+        prof.starred.insert(shm.id.clone());
+        let mut stats = HashMap::new();
+        stats.insert(shm.id.clone(), UserTrackStats { play_count: 12, skip_count: 0, last_played: 0 });
+        let sctx = ScoringContext { prof, stats };
+
+        for q in ["save the world iori", "iori save the world", "save the world iori nomizu"] {
+            let intent = parse_search_intent(q);
+            let evals = evaluate_search_candidates(
+                &intent,
+                vec![shm.clone(), iori.clone()],
+                &HashMap::new(),
+                &HashMap::new(),
+                &sctx,
+                &HashMap::new(),
+            );
+            let order: Vec<&str> = evals.iter().map(|e| e.track.artist.as_str()).collect();
+            assert_eq!(order[0], "Iori Nomizu", "query {q:?} ranked {order:?}");
+        }
+
+        // Without the artist, the listener's favourite still leads.
+        let intent = parse_search_intent("save the world");
+        let evals = evaluate_search_candidates(
+            &intent,
+            vec![iori.clone(), shm.clone()],
+            &HashMap::new(),
+            &HashMap::new(),
+            &sctx,
+            &HashMap::new(),
+        );
+        assert_eq!(evals[0].track.artist, "Swedish House Mafia");
+    }
 
     #[test]
     fn cold_start_scoring_favors_popular_rank_over_random_untrained_noise() {

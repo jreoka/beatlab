@@ -703,6 +703,27 @@ impl DeezerSource {
         genres
     }
 
+    /// Every credited artist on a track, as (name, Deezer artist id). Only
+    /// the single-track endpoint lists featured artists ("contributors");
+    /// search, album, chart and top-track listings carry just the main one.
+    pub async fn fetch_track_artists(&self, deezer_track_id: &str) -> Option<Vec<(String, u64)>> {
+        let id = deezer_track_id.trim().trim_start_matches("dz:");
+        if id.is_empty() || !id.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        let url = format!("https://api.deezer.com/track/{}", id);
+        let full = self.get_json::<DzTrackCredits>(&url).await?;
+        let mut out: Vec<(String, u64)> = Vec::new();
+        for a in full.artist.into_iter().chain(full.contributors) {
+            let name = a.name.trim().to_string();
+            if name.is_empty() || out.iter().any(|(n, i)| (a.id > 0 && *i == a.id) || n.eq_ignore_ascii_case(&name)) {
+                continue;
+            }
+            out.push((name, a.id));
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
     pub async fn fetch_artist_radio(&self, deezer_artist_id: &str) -> Vec<Track> {
         let url = format!(
             "https://api.deezer.com/artist/{}/radio",
@@ -1520,6 +1541,15 @@ struct DzGenreRaw {
     picture_big: String,
     #[serde(default)]
     picture_medium: String,
+}
+
+/// The credits part of a single-track response (`/track/{id}`).
+#[derive(Debug, Clone, Default, Deserialize)]
+struct DzTrackCredits {
+    #[serde(default)]
+    artist: Option<DzArtist>,
+    #[serde(default)]
+    contributors: Vec<DzArtist>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

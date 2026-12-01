@@ -408,6 +408,7 @@ async fn async_main() -> models::AppResult<()> {
             get(webapp::get_queue).put(webapp::save_queue),
         )
         .route("/api/web/warm/{id}", post(webapp::warm_track))
+        .route("/api/web/track/{id}/artists", get(webapp::track_artists))
         .route("/api/web/stream/{id}", get(webapp::stream_track))
         .route("/api/web/cover/{id}", get(webapp::cover_art))
         .route("/api/web/sources", get(webapp::sources_info))

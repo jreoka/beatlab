@@ -1902,6 +1902,13 @@ impl Store {
     // Tracks, Albums Metadata & Artists Metadata
     // -------------------------------------------------------------------------
 
+    /// Replaces one track's meta JSON.
+    pub fn set_track_meta(&self, track_id: &str, meta: &str) -> AppResult<()> {
+        let conn = self.lock();
+        conn.execute("UPDATE tracks SET meta = ?1 WHERE id = ?2", params![meta, track_id])?;
+        Ok(())
+    }
+
     pub fn upsert_tracks(&self, tracks: &[Track]) -> AppResult<()> {
         if tracks.is_empty() {
             return Ok(());
@@ -1932,7 +1939,16 @@ impl Store {
                     size = CASE WHEN excluded.size > 0 THEN excluded.size ELSE tracks.size END,
                     stream_url = CASE WHEN excluded.stream_url != '' THEN excluded.stream_url ELSE tracks.stream_url END,
                     cover_url = CASE WHEN excluded.cover_url != '' THEN excluded.cover_url ELSE tracks.cover_url END,
-                    meta = CASE WHEN excluded.meta != '' THEN excluded.meta ELSE tracks.meta END,
+                    meta = CASE
+                        WHEN excluded.meta = '' THEN tracks.meta
+                        -- Keep looked-up artist credits (Track::artists) when a
+                        -- listing that doesn't carry them re-saves the track.
+                        WHEN json_valid(excluded.meta) AND json_valid(tracks.meta)
+                            AND json_type(excluded.meta, '$.artists') IS NULL
+                            AND json_type(tracks.meta, '$.artists') = 'array'
+                            THEN json_set(excluded.meta, '$.artists', json(json_extract(tracks.meta, '$.artists')))
+                        ELSE excluded.meta
+                    END,
                     deezer_id = CASE WHEN excluded.deezer_id != '' THEN excluded.deezer_id ELSE tracks.deezer_id END",
             )?;
             let now = Utc::now().timestamp();
@@ -7014,6 +7030,47 @@ fn query_is_title_plus_partial_artist(
     })
 }
 
+/// Whether the query names this song together with its artist: the title
+/// plus the artist's full name or a distinctive part of it, in either order
+/// ("save the world iori nomizu", "save the world iori", "porter mirror").
+/// Such a query is as specific as a search gets, so ranking pins these
+/// matches above songs that only share the title.
+pub fn query_names_title_and_artist(t: &Track, query: &str) -> bool {
+    let q = query.trim().to_lowercase();
+    if is_explicit_cover_title(&t.title) && !q.contains("cover") {
+        return false;
+    }
+    let q_words = normalize_search_words(&q);
+    let tl_words = normalize_search_words(&t.title);
+    let artist_words = normalize_search_words(&primary_artist(&t.artist));
+    if q_words.len() < 2 || tl_words.is_empty() || artist_words.is_empty() {
+        return false;
+    }
+    let core_tl_words = normalize_search_words(&crate::models::core_song_title(&t.title));
+    let title_aliases = title_alias_word_variants(&t.title);
+    let core_title_variants = core_title_word_variants(&t.title);
+    let is_title = |part: &[String]| {
+        !part.is_empty()
+            && (part == tl_words.as_slice()
+                || (!core_tl_words.is_empty() && part == core_tl_words.as_slice())
+                || title_aliases.iter().any(|a| a.as_slice() == part)
+                || core_title_variants.iter().any(|v| v.as_slice() == part))
+    };
+    let full_artist = (1..q_words.len()).any(|k| {
+        let (a, b) = q_words.split_at(k);
+        (is_title(a) && b == artist_words.as_slice()) || (a == artist_words.as_slice() && is_title(b))
+    });
+    full_artist
+        || query_is_title_plus_partial_artist(
+            &q_words,
+            &artist_words,
+            &tl_words,
+            &core_tl_words,
+            &title_aliases,
+            &core_title_variants,
+        )
+}
+
 pub fn search_match_score(t: &Track, query: &str) -> i32 {
     let q = query.trim().to_lowercase();
     if q.is_empty() {
@@ -7079,6 +7136,16 @@ pub fn search_match_score(t: &Track, query: &str) -> i32 {
                 al_a.extend(primary_al_words.iter().cloned());
                 a_al == q_words || al_a == q_words
             });
+        // The title part of "save the world iori" names the song exactly.
+        let title_plus_partial_artist = !explicit_cover
+            && query_is_title_plus_partial_artist(
+                &q_words,
+                &primary_al_words,
+                &tl_words,
+                &core_tl_words,
+                &title_aliases,
+                &core_title_variants,
+            );
         let matches_core_variant = !explicit_cover
             && !q_words.is_empty()
             && core_title_variants.iter().any(|cv| {
@@ -7108,7 +7175,8 @@ pub fn search_match_score(t: &Track, query: &str) -> i32 {
                 && (core_tl_words == q_words
                     || artist_core_words == q_words
                     || core_artist_words == q_words))
-                || matches_core_variant)
+                || matches_core_variant
+                || title_plus_partial_artist)
         {
             s += 520;
         } else if tl.starts_with(&q)
@@ -8237,6 +8305,42 @@ mod tests {
             deezer_id: id.trim_start_matches("dz:").into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn query_names_title_and_artist_accepts_full_or_partial_artist() {
+        let t = sample_track("dz:2116038087", "SAVE THE WORLD", "Iori Nomizu", "SAVE THE WORLD");
+        assert!(query_names_title_and_artist(&t, "save the world iori"));
+        assert!(query_names_title_and_artist(&t, "iori save the world"));
+        assert!(query_names_title_and_artist(&t, "save the world iori nomizu"));
+        assert!(query_names_title_and_artist(&t, "nomizu save the world"));
+        assert!(!query_names_title_and_artist(&t, "save the world"));
+        assert!(!query_names_title_and_artist(&t, "save the world mafia"));
+        let shm = sample_track("dz:11234004", "Save The World", "Swedish House Mafia", "Until Now");
+        assert!(!query_names_title_and_artist(&shm, "save the world iori"));
+        // The title part of the query now counts like the title itself.
+        assert!(search_match_score(&t, "save the world iori") > search_match_score(&shm, "save the world iori") + 400);
+    }
+
+    #[test]
+    fn upsert_keeps_looked_up_artist_credits() {
+        let store = Store::open_memory().unwrap();
+        let mut t = sample_track("dz:3137601121", "BURN", "yama", "BURN");
+        t.meta = r#"{"deezer_artist_id":98064702,"rank":1}"#.into();
+        store.upsert_tracks(&[t.clone()]).unwrap();
+
+        let mut enriched = store.get_track("dz:3137601121").unwrap().unwrap();
+        enriched.set_meta_artists_dz(&[("yama".into(), 98064702), ("WurtS".into(), 124263812)]);
+        store.set_track_meta(&enriched.id, &enriched.meta).unwrap();
+
+        // A search listing re-saves the track with meta that has no credits.
+        t.meta = r#"{"deezer_artist_id":98064702,"rank":2}"#.into();
+        store.upsert_tracks(&[t]).unwrap();
+        let got = store.get_track("dz:3137601121").unwrap().unwrap();
+        assert_eq!(got.artist_credit(), "yama, WurtS");
+        assert_eq!(got.artists()[1].id, "ar:dz:124263812");
+        assert!(got.meta.contains(r#""rank":2"#));
+        assert!(!got.needs_artist_lookup());
     }
 
     #[test]
@@ -10220,3 +10324,4 @@ mod tests {
         assert!(store.artist_tracks_many(&[]).unwrap().is_empty());
     }
 }
+
