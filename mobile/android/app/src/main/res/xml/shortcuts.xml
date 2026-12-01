@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Long-press the app icon: shares the playback log (see PlaybackLog). -->
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="share_playback_log"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/share_log_short"
+        android:shortcutLongLabel="@string/share_log_long">
+        <intent
+            android:action="com.beatlab.app.SHARE_PLAYBACK_LOG"
+            android:targetPackage="com.beatlab.app"
+            android:targetClass="com.beatlab.app.ui.MainActivity" />
+    </shortcut>
+</shortcuts>
