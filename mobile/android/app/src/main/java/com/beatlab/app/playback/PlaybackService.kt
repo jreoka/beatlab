@@ -2,16 +2,21 @@ package com.beatlab.app.playback
 
 import android.app.PendingIntent
 import android.content.Intent
+import android.os.Bundle
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.session.CommandButton
 import androidx.media3.session.LibraryResult
 import androidx.media3.session.MediaLibraryService
 import androidx.media3.session.MediaSession
+import androidx.media3.session.SessionCommand
+import androidx.media3.session.SessionResult
 import com.beatlab.app.api.Api
 import com.beatlab.app.ui.MainActivity
 import com.beatlab.app.web.WebHost
+import com.beatlab.app.web.WebPlayerState
 import com.google.common.collect.ImmutableList
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
@@ -36,6 +41,20 @@ class PlaybackService : MediaLibraryService() {
     private lateinit var player: WebPlayer
     private var session: MediaLibrarySession? = null
 
+    /** Heart button (notification, lock screen, Android Auto): like / unlike the current song. */
+    private val likeCommand = SessionCommand(ACTION_LIKE, Bundle.EMPTY)
+    private var shownLike: Pair<String, Boolean>? = null
+    /** Optimistic like state for [trackId] until the web player confirms it. */
+    private var pendingLike: Pair<String, Boolean>? = null
+
+    private val stateListener: (WebPlayerState) -> Unit = { s ->
+        if (pendingLike?.let { it.first != s.trackId || it.second == s.liked } == true) pendingLike = null
+        updateButtons(s)
+    }
+
+    /** Last search's results, so Android Auto's count + page calls hit the API once. */
+    @Volatile private var lastSearch: Pair<String, List<MediaItem>>? = null
+
     override fun onCreate() {
         super.onCreate()
         Api.init(this)
@@ -49,6 +68,21 @@ class PlaybackService : MediaLibraryService() {
         session = MediaLibrarySession.Builder(this, player, callback)
             .setSessionActivity(openApp)
             .build()
+        WebHost.addListener(stateListener)
+    }
+
+    private fun updateButtons(s: WebPlayerState) {
+        val liked = pendingLike?.takeIf { it.first == s.trackId }?.second ?: s.liked
+        val key = if (s.hasTrack && s.trackId.isNotEmpty()) s.trackId to liked else null
+        if (key == shownLike) return
+        shownLike = key
+        val buttons = if (key == null) emptyList() else listOf(
+            CommandButton.Builder(if (liked) CommandButton.ICON_HEART_FILLED else CommandButton.ICON_HEART_UNFILLED)
+                .setDisplayName(if (liked) "Remove from Liked Songs" else "Add to Liked Songs")
+                .setSessionCommand(likeCommand)
+                .build()
+        )
+        session?.setMediaButtonPreferences(buttons)
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo) = session
@@ -59,6 +93,7 @@ class PlaybackService : MediaLibraryService() {
     }
 
     override fun onDestroy() {
+        WebHost.removeListener(stateListener)
         scope.cancel()
         session?.release()
         player.release()
@@ -69,6 +104,48 @@ class PlaybackService : MediaLibraryService() {
     // ---- Library callback (phone UI + Android Auto) -------------------------
 
     private val callback = object : MediaLibrarySession.Callback {
+
+        override fun onConnect(session: MediaSession, controller: MediaSession.ControllerInfo): MediaSession.ConnectionResult =
+            MediaSession.ConnectionResult.AcceptedResultBuilder(session)
+                .setAvailableSessionCommands(
+                    MediaSession.ConnectionResult.DEFAULT_SESSION_AND_LIBRARY_COMMANDS.buildUpon().add(likeCommand).build()
+                )
+                .build()
+
+        override fun onCustomCommand(
+            session: MediaSession,
+            controller: MediaSession.ControllerInfo,
+            customCommand: SessionCommand,
+            args: Bundle,
+        ): ListenableFuture<SessionResult> {
+            if (customCommand.customAction != ACTION_LIKE) {
+                return Futures.immediateFuture(SessionResult(SessionResult.RESULT_ERROR_NOT_SUPPORTED))
+            }
+            val s = WebHost.state
+            if (s.trackId.isEmpty()) return Futures.immediateFuture(SessionResult(SessionResult.RESULT_ERROR_INVALID_STATE))
+            val current = pendingLike?.takeIf { it.first == s.trackId }?.second ?: s.liked
+            pendingLike = s.trackId to !current
+            updateButtons(s)
+            WebHost.toggleLike()
+            return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+        }
+
+        /**
+         * Play pressed (car, headset, system media controls) with nothing
+         * loaded: pick up the listener's recently played songs.
+         */
+        override fun onPlaybackResumption(
+            mediaSession: MediaSession,
+            controller: MediaSession.ControllerInfo,
+        ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> = scope.future {
+            check(Api.isSignedIn) { "Not signed in" }
+            val key = listOf("librecent", "quick").firstOrNull {
+                runCatching { Catalog.tracks(it, refresh = true) }.getOrDefault(emptyList()).isNotEmpty()
+            } ?: error("Nothing to resume")
+            MediaSession.MediaItemsWithStartPosition(
+                Catalog.tracks(key).map { Catalog.playable(key, it) }, 0, C.TIME_UNSET,
+            )
+        }
 
         override fun onGetLibraryRoot(
             session: MediaLibrarySession,
@@ -85,7 +162,14 @@ class PlaybackService : MediaLibraryService() {
                         .setMediaType(MediaMetadata.MEDIA_TYPE_FOLDER_MIXED)
                         .build()
                 ).build()
-            return Futures.immediateFuture(LibraryResult.ofItem(root, params))
+            // Android Auto: albums, mixes and playlists as artwork grids, songs as lists.
+            val rootParams = LibraryParams.Builder()
+                .setOffline(params?.isOffline ?: false)
+                .setRecent(params?.isRecent ?: false)
+                .setSuggested(params?.isSuggested ?: false)
+                .setExtras(Catalog.rootStyle())
+                .build()
+            return Futures.immediateFuture(LibraryResult.ofItem(root, rootParams))
         }
 
         override fun onGetChildren(
@@ -126,9 +210,9 @@ class PlaybackService : MediaLibraryService() {
             query: String,
             params: LibraryParams?,
         ): ListenableFuture<LibraryResult<Void>> = scope.future {
-            val key = Catalog.searchKey(query)
-            val count = runCatching { Catalog.tracks(key, refresh = true).size }.getOrDefault(0)
-            session.notifySearchResultChanged(browser, query, count, params)
+            val items = runCatching { Catalog.search(query) }.getOrDefault(emptyList())
+            lastSearch = query to items
+            session.notifySearchResultChanged(browser, query, items.size, params)
             LibraryResult.ofVoid()
         }
 
@@ -140,9 +224,9 @@ class PlaybackService : MediaLibraryService() {
             pageSize: Int,
             params: LibraryParams?,
         ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> = scope.future {
-            val key = Catalog.searchKey(query)
-            val tracks = runCatching { Catalog.tracks(key) }.getOrDefault(emptyList())
-            val items = tracks.drop(page * pageSize).take(pageSize).map { Catalog.playable(key, it) }
+            val all = lastSearch?.takeIf { it.first == query }?.second
+                ?: runCatching { Catalog.search(query) }.getOrDefault(emptyList()).also { lastSearch = query to it }
+            val items = all.drop(page * pageSize).take(pageSize)
             LibraryResult.ofItemList(ImmutableList.copyOf(items), params)
         }
 
@@ -199,6 +283,10 @@ class PlaybackService : MediaLibraryService() {
             val (listKey, trackId) = Catalog.parseTrackId(item.mediaId) ?: return@mapNotNull null
             Catalog.cachedTrack(trackId)?.let { Catalog.playable(listKey, it) }
         }
+    }
+
+    private companion object {
+        const val ACTION_LIKE = "com.beatlab.app.LIKE"
     }
 
     private fun signInPrompt() = MediaItem.Builder()

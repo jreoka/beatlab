@@ -22,6 +22,9 @@ data class WebPlayerState(
     val artist: String = "",
     val album: String = "",
     val artwork: String = "",
+    /** The web player's track id (matches the API's), empty if unknown. */
+    val trackId: String = "",
+    val liked: Boolean = false,
     val playing: Boolean = false,
     val buffering: Boolean = false,
     val positionMs: Long = 0,
@@ -138,6 +141,7 @@ object WebHost {
     fun pause() = run("window.__beatlabNative && __beatlabNative.command('pause')")
     fun next() = run("window.__beatlabNative && __beatlabNative.command('nexttrack')")
     fun previous() = run("window.__beatlabNative && __beatlabNative.command('previoustrack')")
+    fun toggleLike() = run("window.__beatlabNative && __beatlabNative.toggleLike()")
     fun seekTo(ms: Long) = run("window.__beatlabNative && __beatlabNative.command('seekto', ${ms / 1000.0})")
 
     /** Plays raw WebTrack JSON objects (from the API) starting at [index]. */
@@ -180,6 +184,8 @@ object WebHost {
             artist = s.optString("artist"),
             album = s.optString("album"),
             artwork = s.optString("artwork"),
+            trackId = s.optString("id"),
+            liked = s.optBoolean("liked"),
             playing = !s.optBoolean("paused", true),
             buffering = s.optBoolean("buffering"),
             positionMs = (s.optDouble("position", 0.0) * 1000).toLong(),
@@ -235,10 +241,12 @@ object WebHost {
       var md = navigator.mediaSession && navigator.mediaSession.metadata;
       var a = audio();
       if (!md || !md.title || !a) return null;
+      var api = window.BeatlabNative, cur = api && api.current ? api.current() : null;
       var cover = document.getElementById('pb-cover');
       var art = cover && /^https:/.test(cover.src) && !/\/cover\/default/.test(cover.src) ? cover.src : '';
       return {
         title: md.title, artist: md.artist || '', album: md.album || '', artwork: art,
+        id: cur ? String(cur.id || '') : '', liked: !!(cur && cur.liked),
         paused: !!(a.paused || a.ended),
         buffering: !a.paused && a.readyState < 3,
         position: isFinite(a.currentTime) ? a.currentTime : 0,
@@ -282,6 +290,12 @@ object WebHost {
         if (action === 'play') a.play(); else if (action === 'pause') a.pause();
       }
       setTimeout(report, 150);
+    },
+    toggleLike: function () {
+      var api = window.BeatlabNative;
+      var ok = !!(api && api.toggleLike && api.toggleLike());
+      setTimeout(report, 500); setTimeout(report, 1500);
+      return ok;
     },
     playTracks: function (json, index) {
       var api = window.BeatlabNative;

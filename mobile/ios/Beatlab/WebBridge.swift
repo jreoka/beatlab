@@ -9,6 +9,9 @@ struct WebPlayerState: Equatable {
     var artist = ""
     var album = ""
     var artwork = ""
+    /// The web player's track id (matches the API's), empty if unknown.
+    var trackId = ""
+    var liked = false
     var playing = false
     var position: Double = 0
     var duration: Double = 0
@@ -76,6 +79,7 @@ final class WebBridge: NSObject, ObservableObject {
     func toggle() { state.playing ? pause() : play() }
     func next() { run("window.__beatlabNative && __beatlabNative.command('nexttrack')") }
     func previous() { run("window.__beatlabNative && __beatlabNative.command('previoustrack')") }
+    func toggleLike() { run("window.__beatlabNative && __beatlabNative.toggleLike()") }
     func seek(to seconds: Double) { run("window.__beatlabNative && __beatlabNative.command('seekto', \(seconds))") }
 
     /// Plays tracks (raw WebTrack JSON from the API) in the web player.
@@ -125,6 +129,8 @@ final class WebBridge: NSObject, ObservableObject {
             next.artist = s["artist"] as? String ?? ""
             next.album = s["album"] as? String ?? ""
             next.artwork = s["artwork"] as? String ?? ""
+            next.trackId = s["id"] as? String ?? ""
+            next.liked = s["liked"] as? Bool ?? false
             next.playing = !(s["paused"] as? Bool ?? true)
             next.position = (s["position"] as? NSNumber)?.doubleValue ?? 0
             next.duration = (s["duration"] as? NSNumber)?.doubleValue ?? 0
@@ -210,10 +216,12 @@ final class WebBridge: NSObject, ObservableObject {
           var md = navigator.mediaSession && navigator.mediaSession.metadata;
           var a = audio();
           if (!md || !md.title || !a) return null;
+          var api = window.BeatlabNative, cur = api && api.current ? api.current() : null;
           var cover = document.getElementById('pb-cover');
           var art = cover && /^https:/.test(cover.src) && !/\\/cover\\/default/.test(cover.src) ? cover.src : '';
           return {
             title: md.title, artist: md.artist || '', album: md.album || '', artwork: art,
+            id: cur ? String(cur.id || '') : '', liked: !!(cur && cur.liked),
             paused: !!(a.paused || a.ended),
             position: isFinite(a.currentTime) ? a.currentTime : 0,
             duration: isFinite(a.duration) ? a.duration : 0
@@ -236,6 +244,12 @@ final class WebBridge: NSObject, ObservableObject {
             if (action === 'play') a.play(); else if (action === 'pause') a.pause();
           }
           setTimeout(report, 150);
+        },
+        toggleLike: function () {
+          var api = window.BeatlabNative;
+          var ok = !!(api && api.toggleLike && api.toggleLike());
+          setTimeout(report, 500); setTimeout(report, 1500);
+          return ok;
         },
         playTracks: function (json, index) {
           var api = window.BeatlabNative;
