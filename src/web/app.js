@@ -4673,7 +4673,7 @@
             <div class="top-result-title">${esc(topTrack.title)}</div>
             <div class="card-sub">${esc(topTrack.artist)} · ${esc(topTrack.album)}${yearTag(topTrack.year)}</div>
             <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
-              <span class="top-result-type">SONG · ${esc(topTrack.qualityBadge)}</span>
+              <span class="top-result-type">SONG</span>${qualityMarkHtml(topTrack)}
               ${topTrack.isTasteMatch ? `<span class="taste-pill">For You</span>` : ''}
             </div>
             <button class="card-play-fab" style="opacity:1;transform:none;" onclick="event.stopPropagation();App.playSearchTrack(${esc(JSON.stringify(topTrack.id))})">${ICONS.play}</button>
@@ -5180,7 +5180,7 @@
           </div>
         </div>
       </div>
-      <span class="quality-badge ${t.isLossless ? 'lossless' : ''}">${esc(t.qualityBadge)}</span>
+      ${qualityMarkHtml(t)}
       <div class="tr-dur">${fmtTime(t.duration)}</div>
       <div class="tr-actions">
         <button class="icon-btn tr-like-btn ${t.isStarred ? 'active' : ''}" title="Like" onclick="App.toggleTrackLike(${esc(JSON.stringify(t.id))}, this)">
@@ -6647,7 +6647,7 @@
                       </div>
                     </div>
                     <span class="stats-play-pill">${item.streams} play${item.streams === 1 ? '' : 's'} · ${fmtStatsDuration(item.listenedSecs)}</span>
-                    <span class="quality-badge ${t.isLossless ? 'lossless' : ''}">${esc(t.qualityBadge)}</span>
+                    ${qualityMarkHtml(t)}
                     <div class="tr-dur">${fmtTime(t.duration)}</div>
                     <div class="tr-actions">
                       <button class="icon-btn tr-like-btn ${t.isStarred ? 'active' : ''}" title="Like" onclick="App.toggleTrackLike(${esc(JSON.stringify(t.id))}, this)">${ICONS.heart}</button>
@@ -6980,7 +6980,7 @@
               </div>
             </div>
           </div>
-          <span class="quality-badge ${t.isLossless ? 'lossless' : ''}">${esc(t.qualityBadge)}</span>
+          ${qualityMarkHtml(t)}
           <div class="tr-dur">${fmtTime(t.duration)}</div>
           <div class="tr-actions">
             <button class="icon-btn tr-like-btn ${t.isStarred ? 'active' : ''}" title="Like" onclick="App.toggleTrackLike(${esc(JSON.stringify(t.id))}, this)">
@@ -7212,6 +7212,30 @@
     }
   }
 
+  // Quality mark: yellow "H" for hi-res, yellow "L" for lossless, nothing otherwise.
+  function qualityMarkTier(track) {
+    if (!track) return null;
+    const badge = String(track.qualityBadge || '').toUpperCase();
+    if (badge.startsWith('HI-RES')) return 'hires';
+    if (track.isLossless || badge.startsWith('LOSSLESS')) return 'lossless';
+    return null;
+  }
+
+  function qualityMarkHtml(track) {
+    const tier = qualityMarkTier(track);
+    if (!tier) return '<span class="quality-mark empty"></span>';
+    const letter = tier === 'hires' ? 'H' : 'L';
+    return `<span class="quality-mark" title="${esc(track.qualityBadge || '')}">${letter}</span>`;
+  }
+
+  function setQualityMark(el, track) {
+    if (!el) return;
+    const tier = qualityMarkTier(track);
+    el.textContent = tier === 'hires' ? 'H' : tier === 'lossless' ? 'L' : '';
+    el.title = tier ? track.qualityBadge || '' : '';
+    el.classList.toggle('hidden', !tier);
+  }
+
   function trackQualityRank(track) {
     if (!track) return 0;
     const fmt = String(track.format || '').toLowerCase();
@@ -7272,14 +7296,8 @@
     $('fs-cover').src = track.coverUrl;
     if ($('fs-mini-cover')) $('fs-mini-cover').src = track.coverUrl;
     setFsTint(track.coverUrl);
-    $('pb-quality').textContent = track.qualityBadge;
-    $('pb-quality').classList.remove('hidden');
-    $('pb-quality').classList.toggle('lossless', !!track.isLossless);
-    if ($('fs-quality')) {
-      $('fs-quality').textContent = track.qualityBadge;
-      $('fs-quality').classList.remove('hidden');
-      $('fs-quality').classList.toggle('lossless', !!track.isLossless);
-    }
+    setQualityMark($('pb-quality'), track);
+    setQualityMark($('fs-quality'), track);
     syncPlayingTrackRows(track.id);
     renderQueuePanel();
     syncMediaSession(track, true);
@@ -7973,9 +7991,7 @@
     setMarqueeText($('pb-title'), track.title);
     $('pb-artist').innerHTML = playerBarSubHtml(track);
     $('pb-like').classList.toggle('active', !!track.isStarred);
-    $('pb-quality').textContent = track.qualityBadge;
-    $('pb-quality').classList.remove('hidden');
-    $('pb-quality').classList.toggle('lossless', !!track.isLossless);
+    setQualityMark($('pb-quality'), track);
     $('pb-duration').textContent = fmtTime(track.duration);
     $('pb-elapsed').textContent = '0:00';
     $('pb-seek').value = '0';
@@ -7986,11 +8002,7 @@
     if ($('fs-mini-title')) $('fs-mini-title').textContent = track.title;
     if ($('fs-mini-artist')) $('fs-mini-artist').innerHTML = `${esc(track.artist)}${yearTag(track.year)}`;
     if ($('fs-like')) $('fs-like').classList.toggle('active', !!track.isStarred);
-    if ($('fs-quality')) {
-      $('fs-quality').textContent = track.qualityBadge;
-      $('fs-quality').classList.remove('hidden');
-      $('fs-quality').classList.toggle('lossless', !!track.isLossless);
-    }
+    setQualityMark($('fs-quality'), track);
     if ($('fs-duration')) $('fs-duration').textContent = fmtTime(track.duration);
     if ($('fs-elapsed')) $('fs-elapsed').textContent = '0:00';
     if ($('fs-seek')) $('fs-seek').value = '0';
@@ -12162,7 +12174,7 @@
         <div class="lobby-now-meta">
           <div class="lobby-now-title">${esc(t.title)}</div>
           <div class="lobby-now-sub">${esc(t.artist)}${t.album ? ` · ${esc(t.album)}` : ''}</div>
-          ${t.qualityBadge ? `<span class="quality-badge ${t.isLossless ? 'lossless' : ''}">${esc(t.qualityBadge)}</span>` : ''}
+          ${qualityMarkHtml(t)}
         </div>
       </div>
       ${next ? `<div class="lobby-up-next"><span>Up next</span> ${esc(next.title)} — ${esc(next.artist)}</div>` : '<div class="lobby-up-next"><span>Up next</span> Autoplay keeps the music going</div>'}`;

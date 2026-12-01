@@ -1939,20 +1939,6 @@ a {
   grid-template-columns: 36px minmax(0, 1fr) minmax(0, 0.45fr) auto;
 }
 
-.quality-badge {
-  font-size: 10px;
-  font-weight: 700;
-  padding: 2px 7px;
-  border-radius: var(--radius-sm);
-  background: rgba(56, 189, 248, 0.14);
-  color: var(--accent-blue);
-  letter-spacing: 0.04em;
-  white-space: nowrap;
-}
-.quality-badge.lossless {
-  background: rgba(245, 158, 11, 0.16);
-  color: #fbbf24;
-}
 
 .tr-dur {
   font-size: 12.5px;
@@ -4436,7 +4422,7 @@ a {
     grid-template-columns: minmax(0, 1fr) auto;
   }
   .tr-idx,
-  .track-row .quality-badge,
+  .track-row .quality-mark,
   .tr-dur,
   .tr-edit-btn,
   .stats-play-pill {
@@ -5761,27 +5747,24 @@ html, body {
   color: var(--bg);
 }
 
-/* Badges: subtle tinted rectangular fills */
-.quality-badge {
+/* Quality mark: small yellow square with "L" (lossless) or "H" (hi-res) */
+.quality-mark {
   display: inline-flex;
   align-items: center;
-  padding: 2px 7px;
-  border: 0;
-  border-radius: 4px;
-  font-size: 10.5px;
-  font-weight: 600;
-  line-height: 1.3;
-  letter-spacing: 0.03em;
-  white-space: nowrap;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 3px;
+  background: #e2b93b;
+  color: #1a1400;
+  font-size: 11px;
+  font-weight: 800;
+  line-height: 1;
   flex-shrink: 0;
+  cursor: default;
 }
-.quality-badge {
-  background: rgba(56, 189, 248, 0.16);
-  color: var(--accent-blue);
-}
-.quality-badge.lossless {
-  background: rgba(212, 167, 44, 0.18);
-  color: #e2b93b;
+.quality-mark.empty {
+  background: transparent;
 }
 
 /* ---------------- Sidebar & Navigation ---------------- */
@@ -7802,7 +7785,7 @@ body:not(.audio-playing) .fs-player .fs-cover {
     width: 26px;
     height: 26px;
   }
-  .fs-topbar .quality-badge {
+  .fs-topbar .quality-mark {
     display: none !important;
   }
 
