@@ -11258,14 +11258,18 @@ fn evaluate_search_candidates(
         };
         let junk_penalty = if is_junk { 14.0 } else { 0.0 };
 
+        // "For You" is a per-track claim: the listener knows this song or genuinely
+        // listens to this artist. Broad genre affinity alone (often inherited from the
+        // artist's genre when the track has no tags of its own) or a single listen to
+        // one song by the artist would otherwise stamp nearly every result in a search.
         let is_taste_match = !disliked
             && !is_junk
-            && (fctx.artist_affinity >= 1.2
-                || fctx.genre_affinity >= 1.2
+            && (is_personal_track
                 || fctx.followed_artist
-                || is_personal_track
-                || align.rel_a >= 1.2
-                || align.rel_t >= 1.2);
+                || fctx.artist_affinity >= 3.0
+                || fctx.playlist_artist_affinity >= 3.0
+                || align.rel_t >= 1.5
+                || (align.rel_a >= 1.5 && align.has_pos_genre_overlap));
 
         let tl = t.title.to_lowercase();
         let al = primary_artist(&t.artist).to_lowercase();
@@ -16534,6 +16538,57 @@ mod tests {
             "an honest small mix beats padded filler: {:?}",
             ids
         );
+    }
+
+    #[test]
+    fn search_for_you_tag_requires_real_personal_signal_not_shared_genre_or_one_listen() {
+        let store = Store::open_memory().unwrap();
+        let (u, _) = store.authenticate_or_create_user("foryoutagger", "pw").unwrap();
+        let sources = SourceRegistry::new(
+            crate::sources::deezer::DeezerSource::new(),
+            crate::sources::ytm::YtmSource::new(),
+            crate::sources::archive::ArchiveSource::new(),
+            Arc::new(crate::sources::local::LocalSource::new(store.clone(), vec![])),
+            crate::sources::soulseek::SoulseekSource::new(store.clone(), std::env::temp_dir()),
+        );
+        let taste = TasteEngine::new(store.clone(), sources);
+
+        let mk = |id: &str, title: &str, artist: &str, genre: &str| Track {
+            id: id.into(),
+            source: "deezer".into(),
+            title: title.into(),
+            artist: artist.into(),
+            genre: genre.into(),
+            year: 2018,
+            bitrate: 256,
+            ..Default::default()
+        };
+        // Heavy listening to one pop song builds strong Pop genre affinity.
+        let fav = mk("fav", "Golden Hour", "Glass Harbor", "Pop");
+        // A different artist whose song the listener played once.
+        let once = mk("once", "Golden Days", "Paper Lanterns", "Pop");
+        let once_other = mk("once_other", "Golden Gate", "Paper Lanterns", "Pop");
+        let stranger = mk("stranger", "Golden Light", "Unheard Band", "Pop");
+        store
+            .upsert_tracks(&[fav.clone(), once.clone(), once_other.clone(), stranger.clone()])
+            .unwrap();
+        for _ in 0..8 {
+            taste.record_event(u.id, &fav.id, "complete", 1.0);
+        }
+        taste.record_event(u.id, &once.id, "complete", 1.0);
+
+        let ranked = taste.search_and_refine(
+            u.id,
+            "golden",
+            vec![stranger.clone(), once_other.clone(), once.clone(), fav.clone()],
+            vec![],
+        );
+        assert!(ranked.taste_match_ids.contains("fav"), "{:?}", ranked.taste_match_ids);
+        assert!(ranked.taste_match_ids.contains("once"), "{:?}", ranked.taste_match_ids);
+        // Sharing a genre with the listener's music is not enough to be "For You".
+        assert!(!ranked.taste_match_ids.contains("stranger"), "{:?}", ranked.taste_match_ids);
+        // One listen to an artist doesn't make all of their other songs "For You".
+        assert!(!ranked.taste_match_ids.contains("once_other"), "{:?}", ranked.taste_match_ids);
     }
 
     #[test]
