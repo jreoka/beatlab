@@ -556,6 +556,19 @@ impl Track {
         };
         format!("{}|{}", slug(a), slug(title_src))
     }
+
+    /// Key for "the same recording": like `album_track_key`, but also drops edition tags
+    /// (`(2011 Remaster)`, `- Deluxe Edition`, `(Explicit)`, `(feat. X)`) so one take shared
+    /// by an album, its single, a compilation, and AAC/hi-res copies collapses together.
+    /// Live, acoustic, remix, demo, instrumental, edit and other distinct takes stay apart.
+    /// Pair it with [`same_recording`], which also checks artist IDs and duration.
+    pub fn recording_key(&self) -> String {
+        let pa = primary_artist(&self.artist);
+        let a = if pa.is_empty() { &self.artist } else { &pa };
+        let title = recording_title(&self.title);
+        let title_src = if title.is_empty() { self.title.as_str() } else { title.as_str() };
+        format!("{}|{}", slug(a), slug(title_src))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -1362,6 +1375,122 @@ fn parse_meta_object(meta: &str) -> serde_json::Map<String, serde_json::Value> {
     map
 }
 
+/// Seconds two copies of one recording may differ by (fades, silence, encoder padding).
+const SAME_RECORDING_DURATION_SLACK: i32 = 6;
+
+/// True when `a` and `b` are the same recording in different files or releases (AAC vs
+/// hi-res, album vs single vs compilation, remaster), so a heart on one covers the other.
+pub fn same_recording(a: &Track, b: &Track) -> bool {
+    if a.id == b.id {
+        return true;
+    }
+    if a.recording_key() != b.recording_key() || tracks_conflict_artist(a, b) {
+        return false;
+    }
+    a.duration <= 0
+        || b.duration <= 0
+        || (a.duration - b.duration).abs() <= SAME_RECORDING_DURATION_SLACK
+}
+
+/// Title with release/codec tags and edition-only qualifiers removed; see `Track::recording_key`.
+fn recording_title(title: &str) -> String {
+    // Bracketed qualifiers: "(2011 Remaster)", "[FLAC]", "[Deluxe Edition]", "(feat. X)".
+    // Not `strip_release_tags`: it drops any bracket naming a remaster, "(Live / Remastered)" too.
+    let chars: Vec<char> = title.chars().collect();
+    let mut out = String::with_capacity(title.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '(' || ch == '[' {
+            let close = if ch == '[' { ']' } else { ')' };
+            let mut j = i + 1;
+            let mut depth = 1i32;
+            while j < chars.len() && depth > 0 {
+                if chars[j] == ch {
+                    depth += 1;
+                } else if chars[j] == close {
+                    depth -= 1;
+                }
+                j += 1;
+            }
+            if depth == 0 {
+                let inner: String = chars[i + 1..j - 1].iter().collect();
+                if is_edition_qualifier(&inner)
+                    || (is_release_tag(&inner) && !names_distinct_take(&inner))
+                {
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+
+    // Dash suffixes: "Song - 2011 Remaster", "Song - Remastered 2009".
+    let mut parts: Vec<&str> = out.split(" - ").collect();
+    while parts.len() > 1 && is_edition_qualifier(parts[parts.len() - 1]) {
+        parts.pop();
+    }
+    parts
+        .join(" - ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim_matches(|c: char| matches!(c, ' ' | '-' | '_' | '|' | '•'))
+        .to_string()
+}
+
+/// True when a qualifier names a different take (live, remix, acoustic, edit, ...).
+fn names_distinct_take(inner: &str) -> bool {
+    let low = inner.to_lowercase();
+    low.split(|c: char| !c.is_alphanumeric())
+        .any(|w| DISTINCT_TAKE_WORDS.contains(&w))
+}
+
+const DISTINCT_TAKE_WORDS: &[&str] = &[
+    "live", "remix", "remixed", "mix", "acoustic", "demo", "instrumental", "inst", "edit",
+    "karaoke", "cover", "unplugged", "session", "sessions", "orchestral", "piano", "acapella",
+    "cappella", "rerecorded", "recorded", "sped", "slowed", "nightcore", "reverb", "rehearsal",
+    "alternate", "alt", "take", "mono", "stereo", "dub", "extended", "short", "size", "ver",
+    "taylor", "version",
+];
+
+/// True for qualifiers that name an edition of the same take rather than a different take.
+fn is_edition_qualifier(inner: &str) -> bool {
+    let low = inner.trim().to_lowercase();
+    if low.is_empty() {
+        return false;
+    }
+    let words: Vec<&str> = low
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let has = |w: &str| words.contains(&w);
+    let distinct = names_distinct_take(&low);
+    let album_version = low.contains("album version")
+        || low.contains("remastered version")
+        || low.contains("explicit version")
+        || low.contains("clean version");
+    if distinct && !album_version {
+        return false;
+    }
+    if album_version {
+        // "Album Version" is the default take, but "Live Album Version" isn't.
+        return !["live", "acoustic", "remix", "demo", "instrumental", "edit"]
+            .iter()
+            .any(|w| has(w));
+    }
+    if words[0] == "feat" || words[0] == "ft" || words[0] == "featuring" || words[0] == "with" {
+        return true;
+    }
+    const EDITION: &[&str] = &[
+        "remaster", "remastered", "remasters", "deluxe", "anniversary", "expanded", "edition",
+        "explicit", "clean", "bonus", "reissue",
+    ];
+    EDITION.iter().any(|w| has(w))
+}
+
 /// Returns true when `a` and `b` carry explicit external artist IDs that refer to two different artists.
 pub fn tracks_conflict_artist(a: &Track, b: &Track) -> bool {
     if let (Some(da), Some(db)) = (a.deezer_artist_id(), b.deezer_artist_id()) {
@@ -1464,6 +1593,45 @@ mod tests {
         };
         assert_eq!(t1.song_key(), t2.song_key());
         assert_eq!(t1.song_key(), "kansas|carry on wayward son");
+    }
+
+    #[test]
+    fn same_recording_merges_editions_but_not_distinct_takes() {
+        let mk = |id: &str, title: &str, dur: i32| Track {
+            id: id.into(),
+            artist: "Kansas".into(),
+            title: title.into(),
+            duration: dur,
+            ..Default::default()
+        };
+        let studio = mk("dz:1", "Carry On Wayward Son", 323);
+        for title in [
+            "Carry On Wayward Son",
+            "Carry On Wayward Son (2013 Remaster)",
+            "Carry On Wayward Son - Remastered 2001",
+            "Carry On Wayward Son [FLAC]",
+            "Carry On Wayward Son (Deluxe Edition)",
+            "Carry On Wayward Son (Album Version)",
+            "Carry On Wayward Son (feat. Somebody)",
+        ] {
+            assert!(same_recording(&studio, &mk("x", title, 325)), "{title} should merge");
+        }
+        for title in [
+            "Carry On Wayward Son - Live",
+            "Carry On Wayward Son (Live at Wembley / Remastered 2005)",
+            "Carry On Wayward Son (Acoustic)",
+            "Carry On Wayward Son (Radio Edit)",
+            "Carry On Wayward Son (Remix)",
+            "Carry On Wayward Son (Instrumental)",
+            "Carry On Wayward Son (Live Album Version)",
+            "Carry On Wayward Son (Taylor's Version)",
+        ] {
+            assert!(!same_recording(&studio, &mk("x", title, 323)), "{title} should stay apart");
+        }
+        // Same title but a clearly different length (e.g. a single edit) stays apart.
+        assert!(!same_recording(&studio, &mk("x", "Carry On Wayward Son", 240)));
+        // Unknown duration can't rule a copy out.
+        assert!(same_recording(&studio, &mk("x", "Carry On Wayward Son", 0)));
     }
 
     #[test]

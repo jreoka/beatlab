@@ -1,6 +1,7 @@
 use crate::auth::{hash_recovery_code, RESTORE_WINDOW_SECS};
 use crate::models::{
-    allow_case_insensitive_artist_merge, err_msg, primary_artist, slug, validate_credentials,
+    allow_case_insensitive_artist_merge, err_msg, primary_artist, same_recording, slug,
+    validate_credentials,
     AlbumSummary, AppResult, ArtistSummary, CacheEntry, Event, LobbyRecord, Mood, PlayQueueState,
     Playlist, PublicUser, ShareRecord, Track, User, UserEventRow, UserProfile, UserTrackStats,
 };
@@ -4435,13 +4436,26 @@ impl Store {
         Ok(())
     }
 
+    /// Removes the heart from `track_id` and from every other copy of the same recording
+    /// the user hearted (another format, album, or remaster), since they show as one heart.
     pub fn unstar_track(&self, user_id: i64, track_id: &str) -> AppResult<()> {
         let now = Utc::now().timestamp();
+        let mut remove: Vec<String> = vec![track_id.to_string()];
+        if let Some(target) = self.get_track(track_id)? {
+            remove.extend(
+                self.starred_tracks_raw(user_id)?
+                    .into_iter()
+                    .filter(|(t, _)| t.id != track_id && same_recording(&target, t))
+                    .map(|(t, _)| t.id),
+            );
+        }
         let conn = self.lock();
-        conn.execute(
-            "DELETE FROM stars WHERE user_id = ?1 AND track_id = ?2",
-            params![user_id, track_id],
-        )?;
+        for id in &remove {
+            conn.execute(
+                "DELETE FROM stars WHERE user_id = ?1 AND track_id = ?2",
+                params![user_id, id],
+            )?;
+        }
         conn.execute(
             "INSERT INTO events(user_id, track_id, kind, value, at) VALUES (?1, ?2, 'unstar', 0.0, ?3)",
             params![user_id, track_id, now],
@@ -4458,7 +4472,104 @@ impl Store {
         Ok(rows)
     }
 
+    /// Hearted track ids plus every stored copy of the same recording (other formats,
+    /// albums, remasters), for showing a heart on whichever copy is on screen. Use
+    /// `starred_ids` for the hearts as stored, e.g. to weight taste once per heart.
+    pub fn liked_ids(&self, user_id: i64) -> AppResult<HashSet<String>> {
+        let mut ids = self.starred_ids(user_id)?;
+        if ids.is_empty() {
+            return Ok(ids);
+        }
+        let starred: Vec<Track> = self.starred_tracks_raw(user_id)?.into_iter().map(|(t, _)| t).collect();
+        ids.extend(self.recording_copies(&starred)?.into_iter().map(|t| t.id));
+        Ok(ids)
+    }
+
+    /// The user's Liked songs: one entry per recording, newest heart first, each shown as
+    /// the best-quality stored copy (so a heart on an AAC copy plays the hi-res one).
+    pub fn liked_tracks(&self, user_id: i64) -> AppResult<Vec<(Track, i64)>> {
+        let mut liked = self.starred_tracks(user_id)?;
+        if liked.is_empty() {
+            return Ok(liked);
+        }
+        let seeds: Vec<Track> = liked.iter().map(|(t, _)| t.clone()).collect();
+        for copy in self.recording_copies(&seeds)? {
+            if let Some((t, _)) = liked.iter_mut().find(|(t, _)| same_recording(t, &copy)) {
+                if t.id != copy.id {
+                    let cur = std::mem::take(t);
+                    *t = crate::sources::merge_track_pair(cur, copy);
+                }
+            }
+        }
+        Ok(liked)
+    }
+
+    /// Stored tracks (other than `seeds` themselves) that are the same recording as one of
+    /// `seeds`. Looks only under each seed's primary artist, which the tracks index serves.
+    fn recording_copies(&self, seeds: &[Track]) -> AppResult<Vec<Track>> {
+        let mut by_key: HashMap<String, Vec<&Track>> = HashMap::new();
+        let mut artists: HashSet<String> = HashSet::new();
+        for t in seeds {
+            by_key.entry(t.recording_key()).or_default().push(t);
+            let pa = primary_artist(&t.artist);
+            let pa = if pa.is_empty() { t.artist.trim().to_string() } else { pa };
+            if !pa.is_empty() {
+                artists.insert(pa);
+            }
+        }
+        let seed_ids: HashSet<&str> = seeds.iter().map(|t| t.id.as_str()).collect();
+        let candidates: Vec<Track> = {
+            let conn = self.lock();
+            let sql = format!(
+                "SELECT {} FROM tracks WHERE artist = ?1 OR (artist > ?1 AND artist < ?2)",
+                TRACK_COLS
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let mut out = Vec::new();
+            for a in &artists {
+                let upper = format!("{a}\u{10FFFF}");
+                let rows = stmt.query_map(params![a, upper], row_to_track)?;
+                for r in rows {
+                    out.push(r?);
+                }
+            }
+            out
+        };
+        let mut seen: HashSet<String> = HashSet::new();
+        Ok(candidates
+            .into_iter()
+            .filter(|c| {
+                !seed_ids.contains(c.id.as_str())
+                    && by_key
+                        .get(&c.recording_key())
+                        .is_some_and(|ss| ss.iter().any(|s| same_recording(s, c)))
+                    && seen.insert(c.id.clone())
+            })
+            .collect())
+    }
+
+    /// Hearted tracks, one per recording (copies the user hearted separately collapse into
+    /// the best-quality one), newest heart first.
     pub fn starred_tracks(&self, user_id: i64) -> AppResult<Vec<(Track, i64)>> {
+        let mut out: Vec<(Track, i64)> = Vec::new();
+        let mut index_by_key: HashMap<String, Vec<usize>> = HashMap::new();
+        for (t, at) in self.starred_tracks_raw(user_id)? {
+            let key = t.recording_key();
+            if let Some(&i) = index_by_key
+                .get(&key)
+                .and_then(|ix| ix.iter().find(|&&i| same_recording(&out[i].0, &t)))
+            {
+                let cur = std::mem::take(&mut out[i].0);
+                out[i].0 = crate::sources::merge_track_pair(cur, t);
+                continue;
+            }
+            index_by_key.entry(key).or_default().push(out.len());
+            out.push((t, at));
+        }
+        Ok(out)
+    }
+
+    fn starred_tracks_raw(&self, user_id: i64) -> AppResult<Vec<(Track, i64)>> {
         let conn = self.lock();
         let sql = format!(
             "SELECT {}, s.at FROM stars s JOIN tracks t ON t.id = s.track_id WHERE s.user_id = ?1 ORDER BY s.at DESC",
@@ -8498,6 +8609,38 @@ mod tests {
         assert!(!store.mark_totp_step(alice.id, 100).unwrap());
         assert!(!store.mark_totp_step(alice.id, 99).unwrap());
         assert!(store.mark_totp_step(alice.id, 101).unwrap());
+    }
+
+    #[test]
+    fn hearts_cover_every_copy_of_a_recording() {
+        let store = Store::open_memory().unwrap();
+        let (u, _) = store.authenticate_or_create_user("hearts", "pw").unwrap();
+        let aac = sample_track("dz:1", "Song", "Band", "Album");
+        let mut flac = sample_track("slsk:1", "Song (2015 Remaster) [FLAC]", "Band", "Best Of");
+        flac.source = "soulseek".into();
+        flac.format = "flac".into();
+        flac.bitrate = 1411;
+        let live = sample_track("dz:2", "Song (Live)", "Band", "Live Album");
+        let other_artist = sample_track("dz:3", "Song", "Someone Else", "Album");
+        store
+            .upsert_tracks(&[aac.clone(), flac.clone(), live.clone(), other_artist.clone()])
+            .unwrap();
+
+        store.star_track(u.id, &aac.id).unwrap();
+        let liked = store.liked_ids(u.id).unwrap();
+        assert!(liked.contains("dz:1") && liked.contains("slsk:1"));
+        assert!(!liked.contains("dz:2") && !liked.contains("dz:3"));
+
+        // One Liked entry, played from the lossless copy.
+        let list = store.liked_tracks(u.id).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].0.id, "slsk:1");
+
+        // Hearting both copies is still one song; unhearting either clears both.
+        store.star_track(u.id, &flac.id).unwrap();
+        assert_eq!(store.starred_tracks(u.id).unwrap().len(), 1);
+        store.unstar_track(u.id, &flac.id).unwrap();
+        assert!(store.starred_ids(u.id).unwrap().is_empty());
     }
 
     #[test]

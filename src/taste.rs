@@ -1292,7 +1292,9 @@ impl TasteEngine {
 
         prof.related_artist_affinity = related_artists;
         prof.related_track_affinity = related_tracks;
-        prof.starred = starred;
+        // Hearts were weighted once each above; the lookup set also covers other copies of
+        // each hearted recording (formats, albums, remasters) so they read as hearted too.
+        prof.starred = self.store.liked_ids(user_id).unwrap_or(starred);
         prof.ratings = ratings;
         prof.followed_artists = followed_artists;
         prof.saved_albums = saved_albums;

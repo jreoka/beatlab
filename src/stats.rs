@@ -336,14 +336,15 @@ pub fn build_user_stats(
         .unwrap_or_else(|| FixedOffset::east_opt(0).unwrap());
 
     let events = store.user_events_with_tracks(user.id).unwrap_or_default();
-    let starred = store.starred_ids(user.id).unwrap_or_default();
+    let starred = store.liked_ids(user.id).unwrap_or_default();
+    let liked_songs = store.starred_tracks(user.id).map(|v| v.len()).unwrap_or(0);
     let saved_albums = store.saved_album_ids(user.id).unwrap_or_default();
     let followed_artists = store.followed_artist_ids(user.id).unwrap_or_default();
     let ratings = store.user_ratings(user.id).unwrap_or_default();
     let playlists = store.list_playlists(user.id, false).unwrap_or_default();
     let (hidden_ids, _) = store.hidden_track_sets(user.id).unwrap_or_default();
 
-    compute_stats_from_data(
+    let mut computed = compute_stats_from_data(
         user,
         &events,
         &starred,
@@ -356,7 +357,10 @@ pub fn build_user_stats(
         clamped_tz,
         offset,
         now_ts,
-    )
+    );
+    // `starred` also holds other copies of each hearted song; count each song once.
+    computed.library.liked_tracks = liked_songs;
+    computed
 }
 
 /// A curated, privacy-safe subset of listening stats for a user's public
