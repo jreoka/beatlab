@@ -5747,18 +5747,19 @@ html, body {
   color: var(--bg);
 }
 
-/* Quality mark: yellow "L" (lossless) or "H" (hi-res) on a slightly darker yellow square */
+/* Quality mark: "L" (lossless) or "H" (hi-res) in the old lossless badge style:
+   gold letter on a subtle tinted gold fill */
 .quality-mark {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   width: 16px;
   height: 16px;
-  border-radius: 3px;
-  background: #a8841c;
-  color: #ffe270;
-  font-size: 11px;
-  font-weight: 800;
+  border-radius: 4px;
+  background: rgba(212, 167, 44, 0.18);
+  color: #e2b93b;
+  font-size: 10.5px;
+  font-weight: 600;
   line-height: 1;
   flex-shrink: 0;
   cursor: default;
