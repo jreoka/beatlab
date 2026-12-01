@@ -336,7 +336,7 @@ fn personal_match_ids(state: &AppState, user_id: i64) -> HashSet<String> {
     if user_id <= 0 {
         return HashSet::new();
     }
-    let mut ids: HashSet<String> = state.store.starred_ids(user_id).unwrap_or_default();
+    let mut ids: HashSet<String> = state.store.liked_ids(user_id).unwrap_or_default();
     ids.extend(
         state
             .store
@@ -440,7 +440,7 @@ fn to_web_tracks_with_taste(
     taste_match_ids: &HashSet<String>,
 ) -> Vec<WebTrack> {
     let starred = if user_id > 0 {
-        state.store.starred_ids(user_id).unwrap_or_default()
+        state.store.liked_ids(user_id).unwrap_or_default()
     } else {
         HashSet::new()
     };
@@ -5499,7 +5499,7 @@ pub async fn library(State(state): State<AppState>, headers: HeaderMap) -> Respo
     let playlists = state.store.list_playlists(uid, false).unwrap_or_default();
     let starred_tracks: Vec<Track> = state
         .store
-        .starred_tracks(uid)
+        .liked_tracks(uid)
         .unwrap_or_default()
         .into_iter()
         .map(|(t, _)| t)
@@ -5537,7 +5537,7 @@ pub async fn library(State(state): State<AppState>, headers: HeaderMap) -> Respo
         .map(|(t, _)| t)
         .collect();
 
-    let starred = state.store.starred_ids(uid).unwrap_or_default();
+    let starred = state.store.liked_ids(uid).unwrap_or_default();
     let stats = state.store.track_stats_map(uid).unwrap_or_default();
     let ratings = state.store.user_ratings(uid).unwrap_or_default();
 
@@ -5574,7 +5574,7 @@ pub async fn stats(
         tokio::task::spawn_blocking(move || {
             let now_ts = Utc::now().timestamp();
             let c = crate::stats::build_user_stats(&store, &user_clone, range, tz, now_ts);
-            let st = store.starred_ids(uid).unwrap_or_default();
+            let st = store.liked_ids(uid).unwrap_or_default();
             let ts = store.track_stats_map(uid).unwrap_or_default();
             let rt = store.user_ratings(uid).unwrap_or_default();
             (c, st, ts, rt)
@@ -5707,7 +5707,7 @@ pub async fn social_stats(
         tokio::task::spawn_blocking(move || {
             let now_ts = Utc::now().timestamp();
             let c = crate::stats::build_user_stats(&store, &target_user, range, tz, now_ts);
-            let st = store.starred_ids(vid).unwrap_or_default();
+            let st = store.liked_ids(vid).unwrap_or_default();
             let ts = store.track_stats_map(vid).unwrap_or_default();
             let rt = store.user_ratings(vid).unwrap_or_default();
             (c, st, ts, rt)
