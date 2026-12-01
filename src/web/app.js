@@ -129,7 +129,7 @@
       .map(
         (p) => `
           <div class="pl-link-row">
-            <button class="pl-link" data-share-kind="playlist" data-share-id="${esc(p.id)}" data-share-title="${esc(p.name)}" data-share-sub="${esc(`${p.trackCount} tracks · ${p.ownerName}`)}" data-share-cover="${esc(p.coverUrl)}" onclick="App.navigate('playlist/${encodeURIComponent(p.id)}')">
+            <button class="pl-link" data-share-kind="playlist" data-share-id="${esc(p.id)}" data-share-title="${esc(p.name)}" data-share-sub="${esc(`${p.trackCount} tracks · ${p.ownerName}`)}" data-share-cover="${esc(p.coverUrl)}" onclick="App.navigate('playlist/${navSeg(p.id)}')">
               <span class="pl-link-name">${esc(p.name)}</span>
               ${p.isAuto ? '<span class="pl-auto-pill">Mix</span>' : ''}
             </button>
@@ -721,6 +721,16 @@
     } else {
       showToast('Use your browser menu to install Beatlab');
     }
+  }
+
+  // A route segment that is safe inside onclick="App.navigate('…')": unlike
+  // encodeURIComponent alone it also encodes ' ( ) ! *, so ids or genre names
+  // such as "Rock 'n' Roll" can't break out of the JS string.
+  function navSeg(str) {
+    return encodeURIComponent(String(str ?? '')).replace(
+      /['()!*]/g,
+      (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`,
+    );
   }
 
   function esc(str) {
@@ -3145,7 +3155,7 @@
         : `<div class="explore-art-fallback" style="background:${esc(item.c2)};box-shadow:inset 0 -3px 0 ${esc(item.c1)}"><span>${esc(item.title.slice(0, 2).toUpperCase())}</span></div>`;
     const countLabel = item.trackCount > 0 ? `${item.trackCount} curated tracks` : 'Curating on demand';
     const kicker = item.kicker || (item.kind === 'llm' ? 'CURATED MIX' : 'ERA MIX');
-    return `<div class="explore-mix-card" style="border-color:${esc(item.c1)}44" onclick="App.navigate('explore-mix/${encodeURIComponent(item.key)}')">
+    return `<div class="explore-mix-card" style="border-color:${esc(item.c1)}44" onclick="App.navigate('explore-mix/${navSeg(item.key)}')">
       <div class="explore-mix-art" style="background:${esc(item.c2)}">${artHtml}</div>
       <div class="explore-mix-body">
         <div class="explore-mix-kicker" style="color:${esc(item.c1)}">${esc(kicker)}</div>
@@ -3162,7 +3172,7 @@
       ? `<div class="mixfor-collage${covers.length < 4 ? ' sparse' : ''}">${covers.slice(0, 4).map((c) => `<img src="${esc(c)}" loading="lazy" alt="" />`).join('')}</div>`
       : `<div class="mixfor-fallback"></div>`;
     const sub = `${m.trackCount || 0} tracks · ${m.subtitle || ''}`;
-    return `<div class="mixfor-card" data-share-kind="playlist" data-share-id="${esc(m.id)}" data-share-title="${esc(m.title)}" data-share-sub="${esc(sub)}" onclick="App.navigate('playlist/${encodeURIComponent(m.id)}')">
+    return `<div class="mixfor-card" data-share-kind="playlist" data-share-id="${esc(m.id)}" data-share-title="${esc(m.title)}" data-share-sub="${esc(sub)}" onclick="App.navigate('playlist/${navSeg(m.id)}')">
       <div class="mixfor-art" style="--mix-c1:${esc(m.c1)};--mix-c2:${esc(m.c2)}">
         ${artHtml}
         <div class="mixfor-overlay"></div>
@@ -3270,7 +3280,7 @@
         html += `<section class="section">
           <div class="section-head"><h2>Scenes &amp; Genres</h2></div>
           <div class="llm-genre-grid">${featuredGenres.map((g) => `
-            <div class="llm-genre-card" style="background:${esc(g.c2 || '#1e293b')};border-color:${esc(g.c1 || '#38bdf8')}55;border-left:4px solid ${esc(g.c1 || '#38bdf8')}" onclick="App.navigate('genre/${encodeURIComponent(g.name)}')">
+            <div class="llm-genre-card" style="background:${esc(g.c2 || '#1e293b')};border-color:${esc(g.c1 || '#38bdf8')}55;border-left:4px solid ${esc(g.c1 || '#38bdf8')}" onclick="App.navigate('genre/${navSeg(g.name)}')">
               <div class="llm-genre-name">${esc(g.name)}</div>
               ${g.subtitle ? `<div class="llm-genre-sub">${esc(g.subtitle)}</div>` : ''}
             </div>`).join('')}</div>
@@ -3279,7 +3289,7 @@
         html += `<section class="section">
           <div class="section-head"><h2>Genres</h2></div>
           <div class="card-grid">${d.genres.slice(0, 24).map((g) => `
-            <div class="media-card" onclick="App.navigate('genre/${encodeURIComponent(g.name)}')">
+            <div class="media-card" onclick="App.navigate('genre/${navSeg(g.name)}')">
               <div class="card-art-wrap"><img src="${esc(g.coverUrl)}" loading="lazy" alt="${esc(g.name)}" /></div>
               <div class="card-title">${esc(g.name)}</div>
               <div class="card-sub">Genre Mix</div>
@@ -3368,7 +3378,7 @@
             <div class="llm-prompt-row">${prompts
               .map(
                 (p) =>
-                  `<button class="llm-prompt-chip" onclick="App.navigate('mix?q=${encodeURIComponent(p.query)}&mode=auto')">${esc(p.label)}</button>`
+                  `<button class="llm-prompt-chip" onclick="App.navigate('mix?q=${navSeg(p.query)}&mode=auto')">${esc(p.label)}</button>`
               )
               .join('')}</div>
           </div>`
@@ -3526,7 +3536,7 @@
             <button class="btn-secondary" onclick="App.queueInstantMix()">Add to Queue</button>
             ${
               mix.savedPlaylistId
-                ? `<button class="btn-secondary" onclick="App.navigate('playlist/${encodeURIComponent(mix.savedPlaylistId)}')">Saved ✓</button>
+                ? `<button class="btn-secondary" onclick="App.navigate('playlist/${navSeg(mix.savedPlaylistId)}')">Saved ✓</button>
                    <button class="btn-secondary" style="color:#fda4af" onclick="App.deletePlaylist(${esc(JSON.stringify(mix.savedPlaylistId))})">Delete Playlist</button>`
                 : `<button class="btn-secondary" onclick="App.promptSaveInstantMix()">+ Save to Playlists</button>`
             }
@@ -3920,7 +3930,7 @@
     const ago = relativeMixTime(m.changed || m.created);
 
     if (isCreating) {
-      return `<article class="imix-card creating" onclick="App.navigate('mix/${encodeURIComponent(m.id)}')">
+      return `<article class="imix-card creating" onclick="App.navigate('mix/${navSeg(m.id)}')">
         <div class="imix-card-art creating-art">
           <div class="imix-art-shimmer" aria-hidden="true"></div>
           <div class="imix-art-spinner-wrap" aria-hidden="true">
@@ -3940,7 +3950,7 @@
     }
 
     if (isFailed) {
-      return `<article class="imix-card failed" onclick="App.navigate('mix/${encodeURIComponent(m.id)}')">
+      return `<article class="imix-card failed" onclick="App.navigate('mix/${navSeg(m.id)}')">
         <div class="imix-card-art failed-art">
           <div class="imix-failed-icon">${ICONS.alert}</div>
           <span class="imix-status-pill failed">Couldn&apos;t curate</span>
@@ -3962,7 +3972,7 @@
     if (m.totalDuration) metaBits.push(fmtTotalDur(m.totalDuration));
     if (ago) metaBits.push(ago);
 
-    return `<article class="imix-card ready${isUnseen ? ' unseen' : ''}" data-share-kind="mix" data-share-id="${esc(m.id)}" data-share-title="${esc(m.title)}" data-share-sub="${esc(m.subtitle || '')}" data-share-cover="${esc(m.coverUrl || '')}" onclick="App.navigate('mix/${encodeURIComponent(m.id)}')">
+    return `<article class="imix-card ready${isUnseen ? ' unseen' : ''}" data-share-kind="mix" data-share-id="${esc(m.id)}" data-share-title="${esc(m.title)}" data-share-sub="${esc(m.subtitle || '')}" data-share-cover="${esc(m.coverUrl || '')}" onclick="App.navigate('mix/${navSeg(m.id)}')">
       <div class="imix-card-art">
         ${renderMixArtContent(m.covers, m.coverUrl)}
         <div class="imix-card-badges">
@@ -4258,7 +4268,7 @@
             ${tracks.length ? `<button type="button" class="btn-secondary" onclick="App.queueInstantMix()">Add to Queue</button>` : ''}
             ${
               mix.savedPlaylistId
-                ? `<button type="button" class="btn-secondary" onclick="App.navigate('playlist/${encodeURIComponent(mix.savedPlaylistId)}')">${ICONS.check} Saved Playlist</button>`
+                ? `<button type="button" class="btn-secondary" onclick="App.navigate('playlist/${navSeg(mix.savedPlaylistId)}')">${ICONS.check} Saved Playlist</button>`
                 : tracks.length
                   ? `<button type="button" class="btn-secondary" onclick="App.promptSaveInstantMix(${idArg})">+ Save to Playlists</button>`
                   : ''
@@ -4401,13 +4411,13 @@
         </div>
         <button class="icon-btn" title="Close" onclick="App.closeTrackMenu()">${ICONS.close}</button>
       </div>
-      <button class="ctx-item" onclick="App.closeTrackMenu();App.navigate('mix/${encodeURIComponent(mix.id)}')">Open Full Playlist</button>
+      <button class="ctx-item" onclick="App.closeTrackMenu();App.navigate('mix/${navSeg(mix.id)}')">Open Full Playlist</button>
       <button class="ctx-item" onclick="App.closeTrackMenu();App.playInstantMixById(${idArg}, null, false)">Play Mix</button>
       <button class="ctx-item" onclick="App.closeTrackMenu();App.playInstantMixById(${idArg}, null, true)">Shuffle Mix</button>
       <hr class="ctx-sep">
       ${
         mix.savedPlaylistId
-          ? `<button class="ctx-item" onclick="App.closeTrackMenu();App.navigate('playlist/${encodeURIComponent(mix.savedPlaylistId)}')">Open Saved Playlist ✓</button>`
+          ? `<button class="ctx-item" onclick="App.closeTrackMenu();App.navigate('playlist/${navSeg(mix.savedPlaylistId)}')">Open Saved Playlist ✓</button>`
           : `<button class="ctx-item" onclick="App.closeTrackMenu();App.promptSaveInstantMix(${idArg})">Save to Playlists</button>`
       }
       <button class="ctx-item" onclick="App.closeTrackMenu();App.promptRenameInstantMix(${idArg})">Rename Mix</button>
@@ -5007,7 +5017,7 @@
                   <div class="tr-sub">${esc(metaSub)}</div>
                 </div>
               </div>
-              <div class="tr-album clickable" onclick="App.navigate('album/${encodeURIComponent(t.albumId)}')">${esc(t.album)}</div>
+              <div class="tr-album clickable" onclick="App.navigate('album/${navSeg(t.albumId)}')">${esc(t.album)}</div>
               <div class="tr-actions">
                 <span class="tr-dur">${fmtTime(t.duration)}</span>
                 <button class="rec-add-btn" onclick="event.stopPropagation();App.quickAddToPlaylist(${esc(JSON.stringify(pid))}, ${esc(JSON.stringify(t.id))}, this)">+ Add</button>
@@ -5054,7 +5064,7 @@
           <h1 class="hero-title">${esc(m.label)}</h1>
           <div class="hero-sub" style="color:rgba(255,255,255,0.88)">${esc(m.subtitle)} · ${tracks.length} track${tracks.length === 1 ? '' : 's'}</div>
           <div class="hero-actions">
-            ${tracks.length ? `<button class="btn-primary" onclick="App.playListByIds(${idsJson}, 0)">${ICONS.play} Play Mix</button>` : `<button class="btn-primary" onclick="App.navigate('mood/${encodeURIComponent(m.slug)}')">Refresh Mix</button>`}
+            ${tracks.length ? `<button class="btn-primary" onclick="App.playListByIds(${idsJson}, 0)">${ICONS.play} Play Mix</button>` : `<button class="btn-primary" onclick="App.navigate('mood/${navSeg(m.slug)}')">Refresh Mix</button>`}
             ${tracks.length ? `<button class="btn-secondary" onclick="App.playShuffledIds(${idsJson})">Shuffle</button>` : ''}
             ${tracks.length ? `<button class="btn-secondary" onclick="App.shareCurrentMoodMix()">${ICONS.share} Share Mix</button>` : ''}
           </div>
@@ -5174,8 +5184,8 @@
             <div class="tr-title">${esc(t.title)}</div>
           </div>
           <div class="tr-sub">
-            <span class="clickable" onclick="event.stopPropagation();App.navigate('artist/${encodeURIComponent(t.artistId)}')">${esc(t.artist)}</span>
-            ${t.album ? ` · <span class="clickable" onclick="event.stopPropagation();App.navigate('album/${encodeURIComponent(t.albumId)}')">${esc(t.album)}</span>` : ''}
+            <span class="clickable" onclick="event.stopPropagation();App.navigate('artist/${navSeg(t.artistId)}')">${esc(t.artist)}</span>
+            ${t.album ? ` · <span class="clickable" onclick="event.stopPropagation();App.navigate('album/${navSeg(t.albumId)}')">${esc(t.album)}</span>` : ''}
             ${yearTag(t.year)}
           </div>
         </div>
@@ -6135,7 +6145,7 @@
         const tipBody = `${m.streams} stream${m.streams === 1 ? '' : 's'} (${m.pct}%) · ${fmtStatsDuration(m.secs)}`;
         return `
           <circle class="stats-tip-target" cx="${dx.toFixed(1)}" cy="${dy.toFixed(1)}" r="${m.streams > 0 ? 4.2 : 2.5}" fill="${m.streams > 0 ? esc(m.c1) : '#475569'}" stroke="#0c0e13" stroke-width="1.5" data-tip-title="${esc(m.label)}" data-tip-body="${esc(tipBody)}" />
-          <text class="stats-radar-lbl" x="${lx.toFixed(1)}" y="${(ly + 3.5).toFixed(1)}" text-anchor="${anchor}" fill="${m.streams > 0 ? '#f3f5f8' : '#6b7485'}" font-size="10.5" font-weight="600" onclick="App.navigate('mood/${encodeURIComponent(m.slug)}')">${esc(shortLbl)}</text>
+          <text class="stats-radar-lbl" x="${lx.toFixed(1)}" y="${(ly + 3.5).toFixed(1)}" text-anchor="${anchor}" fill="${m.streams > 0 ? '#f3f5f8' : '#6b7485'}" font-size="10.5" font-weight="600" onclick="App.navigate('mood/${navSeg(m.slug)}')">${esc(shortLbl)}</text>
         `;
       })
       .join('');
@@ -6413,7 +6423,7 @@
                       .slice(0, 6)
                       .map(
                         (m) => `
-                    <div class="stats-hbar-row clickable" onclick="App.navigate('mood/${encodeURIComponent(m.slug)}')">
+                    <div class="stats-hbar-row clickable" onclick="App.navigate('mood/${navSeg(m.slug)}')">
                       <div class="stats-hbar-top">
                         <span class="stats-hbar-name">${esc(m.label)}</span>
                         <span class="stats-hbar-val">${m.streams} · ${m.pct}%</span>
@@ -6515,7 +6525,7 @@
                   .map((g, idx) => {
                     const wPct = Math.max(6, (g.streams / maxGenreStreams) * 100);
                     return `
-                      <div class="stats-hbar-row clickable" onclick="App.navigate('genre/${encodeURIComponent(g.name)}')">
+                      <div class="stats-hbar-row clickable" onclick="App.navigate('genre/${navSeg(g.name)}')">
                         <div class="stats-hbar-top">
                           <span class="stats-hbar-name"><span class="stats-rank-num">#${idx + 1}</span> ${esc(g.name)}</span>
                           <span class="stats-hbar-val">${g.streams} · ${fmtStatsDuration(g.secs)} (${g.pct}%)</span>
@@ -6554,7 +6564,7 @@
                     .slice(0, 10)
                     .map(
                       (a, idx) => `
-                    <div class="stats-lb-row" onclick="App.navigate('artist/${encodeURIComponent(a.id)}')">
+                    <div class="stats-lb-row" onclick="App.navigate('artist/${navSeg(a.id)}')">
                       <span class="stats-lb-rank ${idx < 3 ? 'top' : ''}">${idx + 1}</span>
                       <img class="stats-lb-img round" src="${esc(a.coverUrl)}" loading="lazy" alt="" />
                       <div class="stats-lb-info">
@@ -6585,7 +6595,7 @@
                     .slice(0, 10)
                     .map(
                       (al, idx) => `
-                    <div class="stats-lb-row" onclick="App.navigate('album/${encodeURIComponent(al.id)}')">
+                    <div class="stats-lb-row" onclick="App.navigate('album/${navSeg(al.id)}')">
                       <span class="stats-lb-rank ${idx < 3 ? 'top' : ''}">${idx + 1}</span>
                       <img class="stats-lb-img" src="${esc(al.coverUrl)}" loading="lazy" alt="" />
                       <div class="stats-lb-info">
@@ -6641,8 +6651,8 @@
                           <div class="tr-title">${esc(t.title)}</div>
                         </div>
                         <div class="tr-sub">
-                          <span class="clickable" onclick="event.stopPropagation();App.navigate('artist/${encodeURIComponent(t.artistId)}')">${esc(t.artist)}</span>
-                          ${t.album ? ` · <span class="clickable" onclick="event.stopPropagation();App.navigate('album/${encodeURIComponent(t.albumId)}')">${esc(t.album)}</span>` : ''}
+                          <span class="clickable" onclick="event.stopPropagation();App.navigate('artist/${navSeg(t.artistId)}')">${esc(t.artist)}</span>
+                          ${t.album ? ` · <span class="clickable" onclick="event.stopPropagation();App.navigate('album/${navSeg(t.albumId)}')">${esc(t.album)}</span>` : ''}
                         </div>
                       </div>
                     </div>
@@ -6859,7 +6869,7 @@
 
   function renderAlbumCard(a) {
     const sub = `${a.artist}${a.year ? ` · ${a.year}` : ''}`;
-    return `<div class="media-card" data-share-kind="album" data-share-id="${esc(a.id)}" data-share-title="${esc(a.name)}" data-share-sub="${esc(sub)}" data-share-cover="${esc(a.coverUrl)}" onclick="App.navigate('album/${encodeURIComponent(a.id)}')">
+    return `<div class="media-card" data-share-kind="album" data-share-id="${esc(a.id)}" data-share-title="${esc(a.name)}" data-share-sub="${esc(sub)}" data-share-cover="${esc(a.coverUrl)}" onclick="App.navigate('album/${navSeg(a.id)}')">
       <div class="card-art-wrap">
         <img src="${esc(a.coverUrl)}" loading="lazy" alt="" />
         <button class="card-play-fab" onclick="event.stopPropagation();App.playAlbumNow(${esc(JSON.stringify(a.id))}, this)">${ICONS.play}</button>
@@ -6871,7 +6881,7 @@
 
   function renderNewReleaseCard(a) {
     const sub = `${a.artist}${a.year ? ` · ${a.year}` : ''}`;
-    return `<div class="media-card new-release-card" data-share-kind="album" data-share-id="${esc(a.id)}" data-share-title="${esc(a.name)}" data-share-sub="${esc(sub)}" data-share-cover="${esc(a.coverUrl)}" onclick="App.navigate('album/${encodeURIComponent(a.id)}')">
+    return `<div class="media-card new-release-card" data-share-kind="album" data-share-id="${esc(a.id)}" data-share-title="${esc(a.name)}" data-share-sub="${esc(sub)}" data-share-cover="${esc(a.coverUrl)}" onclick="App.navigate('album/${navSeg(a.id)}')">
       <div class="card-art-wrap">
         <img src="${esc(a.coverUrl)}" loading="lazy" alt="" />
         <button class="card-play-fab" onclick="event.stopPropagation();App.playAlbumNow(${esc(JSON.stringify(a.id))}, this)">${ICONS.play}</button>
@@ -6882,7 +6892,7 @@
   }
 
   function renderArtistCard(a) {
-    return `<div class="media-card" data-share-kind="artist" data-share-id="${esc(a.id)}" data-share-title="${esc(a.name)}" data-share-sub="Artist" data-share-cover="${esc(a.coverUrl)}" onclick="App.navigate('artist/${encodeURIComponent(a.id)}')">
+    return `<div class="media-card" data-share-kind="artist" data-share-id="${esc(a.id)}" data-share-title="${esc(a.name)}" data-share-sub="Artist" data-share-cover="${esc(a.coverUrl)}" onclick="App.navigate('artist/${navSeg(a.id)}')">
       <div class="card-art-wrap round">
         <img src="${esc(a.coverUrl)}" loading="lazy" alt="" />
       </div>
@@ -6896,7 +6906,7 @@
       ? p.comment
       : `${p.trackCount} tracks · ${p.ownerName}`;
     const pinned = isPlaylistPinned(p.id);
-    return `<div class="media-card" data-share-kind="playlist" data-share-id="${esc(p.id)}" data-share-title="${esc(p.name)}" data-share-sub="${esc(sub)}" data-share-cover="${esc(p.coverUrl)}" onclick="App.navigate('playlist/${encodeURIComponent(p.id)}')">
+    return `<div class="media-card" data-share-kind="playlist" data-share-id="${esc(p.id)}" data-share-title="${esc(p.name)}" data-share-sub="${esc(sub)}" data-share-cover="${esc(p.coverUrl)}" onclick="App.navigate('playlist/${navSeg(p.id)}')">
       <div class="card-art-wrap">
         <img src="${esc(p.coverUrl)}" loading="lazy" alt="" />
         <button class="card-pin-btn ${pinned ? 'pinned' : ''}" title="${pinned ? 'Unpin from sidebar' : 'Pin to sidebar'}" aria-label="${pinned ? 'Unpin' : 'Pin'} ${esc(p.name)}" onclick="event.stopPropagation();App.togglePinPlaylist(${esc(JSON.stringify(p.id))})">${ICONS.pin}</button>
@@ -6914,7 +6924,7 @@
       ? `<div class="mood-tile-thumbs">${covers.map((c) => `<img src="${esc(c)}" loading="lazy" alt="" />`).join('')}</div>`
       : '';
     const countTag = m.trackCount > 0 ? `<span class="mood-tile-count">${m.trackCount} track${m.trackCount === 1 ? '' : 's'}</span>` : '';
-    return `<div class="mood-tile" style="background:${esc(m.c2)};border-color:${esc(m.c1)}55;border-left:4px solid ${esc(m.c1)}" onclick="App.navigate('mood/${encodeURIComponent(m.slug)}')">
+    return `<div class="mood-tile" style="background:${esc(m.c2)};border-color:${esc(m.c1)}55;border-left:4px solid ${esc(m.c1)}" onclick="App.navigate('mood/${navSeg(m.slug)}')">
       <div class="mood-tile-top">
         <h3>${esc(m.label)}</h3>
         ${countTag}
@@ -6974,8 +6984,8 @@
                 ${searchQuery && t.isTasteMatch ? '<span class="taste-pill">For You</span>' : ''}
               </div>
               <div class="tr-sub">
-                <span class="clickable" onclick="event.stopPropagation();App.navigate('artist/${encodeURIComponent(t.artistId)}')">${esc(t.artist)}</span>
-                ${t.album ? ` · <span class="clickable" onclick="event.stopPropagation();App.navigate('album/${encodeURIComponent(t.albumId)}')">${esc(t.album)}</span>` : ''}
+                <span class="clickable" onclick="event.stopPropagation();App.navigate('artist/${navSeg(t.artistId)}')">${esc(t.artist)}</span>
+                ${t.album ? ` · <span class="clickable" onclick="event.stopPropagation();App.navigate('album/${navSeg(t.albumId)}')">${esc(t.album)}</span>` : ''}
                 ${showYear ? yearTag(t.year) : ''}
               </div>
             </div>
@@ -9766,8 +9776,8 @@
       <button class="ctx-item" onclick="App.closeTrackMenu();App.playNext(${tidArg})">Play Next</button>
       <button class="ctx-item" onclick="App.closeTrackMenu();App.addToQueue(${tidArg})">Add to Queue</button>
       <button class="ctx-item" onclick="App.closeTrackMenu();App.startRadioForId(${tidArg})">Start Song Radio</button>
-      <button class="ctx-item" onclick="App.closeTrackMenu();App.navigate('album/${encodeURIComponent(t.albumId)}')">Go to Album</button>
-      <button class="ctx-item" onclick="App.closeTrackMenu();App.navigate('artist/${encodeURIComponent(t.artistId)}')">Go to Artist</button>
+      <button class="ctx-item" onclick="App.closeTrackMenu();App.navigate('album/${navSeg(t.albumId)}')">Go to Album</button>
+      <button class="ctx-item" onclick="App.closeTrackMenu();App.navigate('artist/${navSeg(t.artistId)}')">Go to Artist</button>
       <hr class="ctx-sep">
       <button class="ctx-item ctx-item-icon danger" onclick="App.closeTrackMenu();App.markNotInterested(${tidArg})">
         ${ICONS.eyeOff}
@@ -9811,12 +9821,12 @@
     let playAction = '';
     if (info.kind === 'playlist') {
       playAction = `<button class="ctx-item" onclick="App.closeTrackMenu();App.playPlaylistNow(${idArg})">Play Playlist</button>`;
-      navAction = `<button class="ctx-item" onclick="App.closeTrackMenu();App.navigate('playlist/${encodeURIComponent(info.id)}')">Open Playlist</button>`;
+      navAction = `<button class="ctx-item" onclick="App.closeTrackMenu();App.navigate('playlist/${navSeg(info.id)}')">Open Playlist</button>`;
     } else if (info.kind === 'album') {
       playAction = `<button class="ctx-item" onclick="App.closeTrackMenu();App.playAlbumNow(${idArg})">Play Album</button>`;
-      navAction = `<button class="ctx-item" onclick="App.closeTrackMenu();App.navigate('album/${encodeURIComponent(info.id)}')">Open Album</button>`;
+      navAction = `<button class="ctx-item" onclick="App.closeTrackMenu();App.navigate('album/${navSeg(info.id)}')">Open Album</button>`;
     } else if (info.kind === 'artist') {
-      navAction = `<button class="ctx-item" onclick="App.closeTrackMenu();App.navigate('artist/${encodeURIComponent(info.id)}')">Open Artist</button>`;
+      navAction = `<button class="ctx-item" onclick="App.closeTrackMenu();App.navigate('artist/${navSeg(info.id)}')">Open Artist</button>`;
     } else if (info.kind === 'mix') {
       playAction = `<button class="ctx-item" onclick="App.closeTrackMenu();App.playInstantMix(false, 0)">Play Mix</button>`;
     }
@@ -11335,8 +11345,8 @@
         ? (() => {
             const nt = nowPlaying.track;
             const npSub = nt.album
-              ? `<span class="clickable" onclick="event.stopPropagation();App.navigate('artist/${encodeURIComponent(nt.artistId)}')">${esc(nt.artist)}</span> · <span class="clickable" onclick="event.stopPropagation();App.navigate('album/${encodeURIComponent(nt.albumId)}')">${esc(nt.album)}</span>`
-              : `<span class="clickable" onclick="event.stopPropagation();App.navigate('artist/${encodeURIComponent(nt.artistId)}')">${esc(nt.artist)}</span>`;
+              ? `<span class="clickable" onclick="event.stopPropagation();App.navigate('artist/${navSeg(nt.artistId)}')">${esc(nt.artist)}</span> · <span class="clickable" onclick="event.stopPropagation();App.navigate('album/${navSeg(nt.albumId)}')">${esc(nt.album)}</span>`
+              : `<span class="clickable" onclick="event.stopPropagation();App.navigate('artist/${navSeg(nt.artistId)}')">${esc(nt.artist)}</span>`;
             return `<div class="profile-now-playing" onclick="App.playSingle(${esc(JSON.stringify(nt.id))})" role="button" tabindex="0" aria-label="Play ${esc(nt.title)}">
               <img class="profile-np-art" src="${esc(nt.coverUrl)}" loading="lazy" alt="" />
               <div class="profile-np-info">

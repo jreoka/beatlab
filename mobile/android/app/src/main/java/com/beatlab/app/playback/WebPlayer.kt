@@ -34,12 +34,15 @@ class WebPlayer : SimpleBasePlayer(Looper.getMainLooper()) {
         invalidateState()
     }
 
+    // Declared before `init`: addListener() calls back immediately and
+    // getState() builds the playlist from these, so they must already exist
+    // (two null uids would make the playlist invalid and crash).
+    private val prevUid = Any()
+    private val nextUid = Any()
+
     init {
         WebHost.addListener(listener)
     }
-
-    private val prevUid = Any()
-    private val nextUid = Any()
 
     override fun getState(): State {
         val s = web
