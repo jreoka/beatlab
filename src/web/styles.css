@@ -2446,7 +2446,8 @@ a {
   letter-spacing: 0.01em;
 }
 
-.pb-title:hover, .pb-artist-name:hover, .pb-album-name:hover {
+/* Each credited artist underlines on its own, not the whole "A, B" group. */
+.pb-title:hover, .pb-artist-link:hover, .pb-album-name:hover {
   text-decoration: underline;
 }
 .pb-artist {

@@ -276,11 +276,16 @@ impl Track {
                 id: primary_id,
             }];
         }
+        // A source artist id (Deezer / YouTube Music) names one artist, but the
+        // split credit doesn't say which: a song credited "yama, WurtS" can carry
+        // WurtS's Deezer id. Giving that id to the first name would send "yama"
+        // to WurtS's page, so each name links by its own name instead.
+        let source_id = primary_id.starts_with("ar:dz:") || primary_id.starts_with("ar:ytm:");
         names
             .into_iter()
             .enumerate()
             .map(|(i, name)| {
-                let id = if i == 0 { primary_id.clone() } else { format!("ar:{}", slug(&name)) };
+                let id = if i == 0 && !source_id { primary_id.clone() } else { format!("ar:{}", slug(&name)) };
                 ArtistRef { name, id }
             })
             .collect()
@@ -1601,6 +1606,23 @@ mod tests {
         assert_eq!(refs[0].id, local.artist_id());
         assert_eq!(refs[1], ArtistRef { name: "B".into(), id: "ar:b".into() });
         assert!(!local.needs_artist_lookup());
+
+        // A combined credit with a source id that belongs to the second artist:
+        // neither name may borrow it.
+        let mixed = Track {
+            id: "it:1".into(),
+            source: "itunes".into(),
+            artist: "yama, WurtS".into(),
+            meta: r#"{"deezer_artist_id":124263812}"#.into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            mixed.artists(),
+            vec![
+                ArtistRef { name: "yama".into(), id: "ar:yama".into() },
+                ArtistRef { name: "WurtS".into(), id: "ar:wurts".into() },
+            ]
+        );
     }
 
     #[test]
