@@ -3814,6 +3814,7 @@ pub async fn search(
 
     let mut combined = [all_tracks, raw_tracks_extra].concat();
     let mut rank_query = query.clone();
+    let mut pinned: Vec<Track> = Vec::new();
     if let Some(rw) = rewrite {
         // The literal results matched the wording, not the request; replace them.
         let subject = if rw.entity.is_empty() {
@@ -3833,11 +3834,20 @@ pub async fn search(
                 sources.search_all_with_ytm_hints(q, 20).await.0
             }
         });
-        let (batches, (alb, art)) = tokio::join!(
+        let (batches, (alb, art), official) = tokio::join!(
             futures::future::join_all(searches),
             state.sources.search_deezer_catalog(&subject, 12),
+            state
+                .taste
+                .resolve_llm_picked_tracks(user.id, &rw.songs, rw.songs.len()),
         );
-        let rewritten: Vec<Track> = batches.into_iter().flatten().collect();
+        let mut rewritten: Vec<Track> = batches.into_iter().flatten().collect();
+        if !official.is_empty() {
+            // Official songs named by the LLM lead the results; include them in the
+            // refine pool too so filters and counts see them.
+            rewritten.splice(0..0, official.iter().cloned());
+            pinned = official;
+        }
         if !rewritten.is_empty() {
             combined = rewritten;
             dz_albums = alb;
@@ -3914,6 +3924,7 @@ pub async fn search(
         dz_albums,
         dz_artists,
         false,
+        pinned,
     )
     .await
 }
@@ -4979,6 +4990,7 @@ async fn build_search_response(
         dz_albums,
         dz_artists,
         true,
+        Vec::new(),
     )
     .await
 }
@@ -4994,6 +5006,7 @@ async fn build_search_response_with_options(
     dz_albums: Vec<AlbumSummary>,
     dz_artists: Vec<ArtistSummary>,
     include_instant_mix: bool,
+    pinned: Vec<Track>,
 ) -> Response {
     let taste = state.taste.clone();
     let q_clone = query.clone();
@@ -5008,6 +5021,16 @@ async fn build_search_response_with_options(
     })
     .await
     .unwrap_or_else(|_| state.taste.search_and_refine(uid, &query, vec![], vec![]));
+    let mut refined = refined;
+    if !pinned.is_empty() {
+        // Keep pinned tracks first, in the given order, ahead of the ranked results.
+        let pinned_keys: HashSet<String> = pinned.iter().map(Track::song_key).collect();
+        let rest: Vec<Track> = std::mem::take(&mut refined.tracks)
+            .into_iter()
+            .filter(|t| !pinned_keys.contains(&t.song_key()))
+            .collect();
+        refined.tracks = pinned.into_iter().chain(rest).collect();
+    }
 
     let saved = state.store.saved_album_ids(uid).unwrap_or_default();
     let followed = state.store.followed_artist_ids(uid).unwrap_or_default();
@@ -9602,6 +9625,7 @@ mod tests {
             vec![],
             vec![],
             false,
+            Vec::new(),
         )
         .await;
         assert_eq!(search_resp.status(), StatusCode::OK);
@@ -9610,6 +9634,36 @@ mod tests {
                 .unwrap();
         assert!(search_body["instantMix"].is_null());
         assert!(!search_body["tracks"].as_array().unwrap().is_empty());
+
+        // Pinned tracks (LLM-named official songs) lead results even when the
+        // ranker would prefer a stronger text match.
+        let pinned_track = store.get_track("loc:80s-b").unwrap().unwrap();
+        let take_on_me = store.get_track("loc:80s-a").unwrap().unwrap();
+        let pinned_resp = build_search_response_with_options(
+            state.clone(),
+            u.id,
+            "take on me".into(),
+            "take on me".into(),
+            vec![take_on_me, pinned_track.clone()],
+            vec![],
+            crate::taste::SearchMixContext::default(),
+            vec![],
+            vec![],
+            false,
+            vec![pinned_track],
+        )
+        .await;
+        let pinned_body: Value =
+            serde_json::from_slice(&to_bytes(pinned_resp.into_body(), 1024 * 128).await.unwrap())
+                .unwrap();
+        let pinned_ids: Vec<&str> = pinned_body["tracks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["id"].as_str())
+            .collect();
+        assert_eq!(pinned_ids.first().copied(), Some("loc:80s-b"));
+        assert_eq!(pinned_ids.iter().filter(|id| **id == "loc:80s-b").count(), 1);
 
         // On-demand instant mix builder returns the mix without persisting any playlist
         let mix_resp = build_instant_mix_response(

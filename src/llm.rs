@@ -434,6 +434,11 @@ pub struct LlmSearchRewrite {
     pub entity: String,
     /// Catalog-style search queries that should surface the requested songs.
     pub queries: Vec<String>,
+    /// Specific official songs the LLM knows answer the request (e.g. a show's
+    /// opening themes), most relevant first. Resolved against the catalogs and
+    /// pinned to the top of results; unresolvable picks are dropped.
+    #[serde(default)]
+    pub songs: Vec<LlmInstantMixTrack>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -445,7 +450,19 @@ struct RawSearchRewrite {
     entity: Option<String>,
     #[serde(default)]
     queries: Vec<String>,
+    #[serde(default)]
+    songs: Vec<RawSongRef>,
 }
+
+#[derive(Debug, Deserialize)]
+struct RawSongRef {
+    #[serde(default)]
+    artist: String,
+    #[serde(default)]
+    title: String,
+}
+
+const SEARCH_REWRITE_MAX_SONGS: usize = 8;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CachedSearchRewrite {
@@ -456,19 +473,24 @@ struct CachedSearchRewrite {
 const SEARCH_REWRITE_CACHE_TTL_SECS: i64 = 7 * 24 * 3600;
 
 fn search_rewrite_kv_key(norm_query: &str) -> String {
-    format!("llm:search_rewrite:v1:{norm_query}")
+    format!("llm:search_rewrite:v2:{norm_query}")
 }
 
 const SEARCH_REWRITE_SYSTEM_PROMPT: &str = "You interpret queries typed into a music app's search box. \
 Decide whether the query is a plain lookup (an artist, song, or album name typed as-is, possibly misspelled) \
 or a natural-language request that a literal text search would get wrong (for example asking for the music \
 of a show, film, anime, game, or person; songs by someone; a soundtrack; openings/themes; a described vibe).\n\
-Respond ONLY with one JSON object: {\"literal\": bool, \"entity\": string, \"queries\": [string]}.\n\
-- literal=true: the query should be searched exactly as typed. entity=\"\" and queries=[].\n\
+Respond ONLY with one JSON object: {\"literal\": bool, \"entity\": string, \"queries\": [string], \"songs\": [{\"artist\": string, \"title\": string}]}.\n\
+- literal=true: the query should be searched exactly as typed. entity=\"\", queries=[] and songs=[].\n\
 - literal=false: `entity` is the core subject written with its canonical, correctly spelled name \
 (e.g. the official title of a show or the artist's real name). `queries` are 1-3 short search strings \
 (2-6 words) that would find the requested songs on Deezer or YouTube Music, such as the canonical work \
-name combined with soundtrack/opening/ending/theme wording, or the artist name alone. Never invent song titles.\n\
+name combined with soundtrack/opening/ending/theme wording, or the artist name alone.\n\
+- `songs`: when you know the specific official songs that answer the request (for example the opening and \
+ending themes of a show and the artists who actually perform them, or a film's theme song), list up to 8 of \
+them, best match to the request first, using the original performing artist and the song's official title. \
+Prefer the official releases over covers, piano versions, or fan uploads. Only list songs you are sure exist; \
+use [] if unsure. Never invent song titles.\n\
 No markdown, no commentary.";
 
 fn sanitize_search_rewrite(raw: RawSearchRewrite, original: &str) -> LlmSearchRewrite {
@@ -483,7 +505,20 @@ fn sanitize_search_rewrite(raw: RawSearchRewrite, original: &str) -> LlmSearchRe
         .filter(|q| seen.insert(q.to_lowercase()))
         .take(3)
         .collect();
-    let literal = raw.literal.unwrap_or(true) || (entity.is_empty() && queries.is_empty());
+    let mut seen_songs = HashSet::new();
+    let songs: Vec<LlmInstantMixTrack> = raw
+        .songs
+        .into_iter()
+        .map(|s| LlmInstantMixTrack {
+            artist: clean_text(&s.artist, 80),
+            title: clean_text(&s.title, 120),
+        })
+        .filter(|s| !s.artist.is_empty() && !s.title.is_empty())
+        .filter(|s| seen_songs.insert((s.artist.to_lowercase(), s.title.to_lowercase())))
+        .take(SEARCH_REWRITE_MAX_SONGS)
+        .collect();
+    let literal = raw.literal.unwrap_or(true)
+        || (entity.is_empty() && queries.is_empty() && songs.is_empty());
     if literal {
         return LlmSearchRewrite {
             literal: true,
@@ -494,6 +529,7 @@ fn sanitize_search_rewrite(raw: RawSearchRewrite, original: &str) -> LlmSearchRe
         literal: false,
         entity,
         queries,
+        songs,
     }
 }
 
@@ -3175,7 +3211,7 @@ mod tests {
     #[test]
     fn search_rewrite_sanitizer_falls_back_to_literal() {
         let lit = sanitize_search_rewrite(
-            RawSearchRewrite { literal: Some(false), entity: Some(" ".into()), queries: vec![] },
+            RawSearchRewrite { literal: Some(false), entity: Some(" ".into()), queries: vec![], songs: vec![] },
             "daft punk",
         );
         assert!(lit.literal);
@@ -3191,6 +3227,12 @@ mod tests {
                     "Re:Zero ending".into(),
                     "Re:Zero insert song".into(),
                 ],
+                songs: vec![
+                    RawSongRef { artist: "Konomi Suzuki".into(), title: "Redo".into() },
+                    RawSongRef { artist: "konomi suzuki".into(), title: "REDO".into() },
+                    RawSongRef { artist: "".into(), title: "Styx Helix".into() },
+                    RawSongRef { artist: "MYTH & ROID".into(), title: "STYX HELIX".into() },
+                ],
             },
             "music from rezero",
         );
@@ -3200,6 +3242,9 @@ mod tests {
             rw.queries,
             vec!["Re:Zero opening", "Re:Zero soundtrack", "Re:Zero ending"]
         );
+        let songs: Vec<(&str, &str)> =
+            rw.songs.iter().map(|s| (s.artist.as_str(), s.title.as_str())).collect();
+        assert_eq!(songs, vec![("Konomi Suzuki", "Redo"), ("MYTH & ROID", "STYX HELIX")]);
     }
 
     #[tokio::test]
@@ -3215,7 +3260,7 @@ mod tests {
                     calls_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let user = payload["messages"][1]["content"].as_str().unwrap_or("").to_string();
                     let content = if user.contains("rezero") {
-                        "{\"literal\":false,\"entity\":\"Re:Zero\",\"queries\":[\"Re:Zero opening\",\"Re:Zero OST\"]}"
+                        "{\"literal\":false,\"entity\":\"Re:Zero\",\"queries\":[\"Re:Zero opening\",\"Re:Zero OST\"],\"songs\":[{\"artist\":\"Konomi Suzuki\",\"title\":\"Redo\"}]}"
                     } else {
                         "{\"literal\":true,\"entity\":\"\",\"queries\":[]}"
                     };
@@ -3248,6 +3293,8 @@ mod tests {
         assert!(!rw.literal);
         assert_eq!(rw.entity, "Re:Zero");
         assert_eq!(rw.queries, vec!["Re:Zero opening", "Re:Zero OST"]);
+        assert_eq!(rw.songs.len(), 1);
+        assert_eq!(rw.songs[0].title, "Redo");
         let again = curator.interpret_search_query(&store, "The Songs in ReZero ").await.unwrap();
         assert_eq!(again, rw);
         assert_eq!(calls.load(Ordering::SeqCst), 1, "second lookup should hit the cache");
