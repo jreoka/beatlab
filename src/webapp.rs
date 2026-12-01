@@ -3858,6 +3858,22 @@ pub async fn search(
     }
     crate::sources::disambiguate_batch_tracks(&mut combined, &dz_artists);
     let _ = state.store.hydrate_track_metadata(&mut combined);
+    // Songs the server hasn't stored before have no genre or year yet. Ranking
+    // leans on both (taste matches, eras, moods), so fill them in now within a
+    // short budget instead of only after responding. Previously that made the
+    // first search of a query rank worse than the same search repeated.
+    if combined.iter().any(|t| t.genre.trim().is_empty() || t.year <= 0) {
+        state
+            .sources
+            .deezer
+            .enrich_track_genres_with_timeout(&mut combined, SEARCH_ENRICH_BUDGET)
+            .await;
+        for t in &mut combined {
+            if !t.genre.trim().is_empty() && t.moods.trim().is_empty() {
+                t.moods = crate::taste::classify_moods_str(&t.title, &t.album, &t.genre, "");
+            }
+        }
+    }
     if !dz_albums.is_empty() {
         for t in &mut combined {
             if !t.genre.trim().is_empty() && t.year > 0 {
@@ -3929,6 +3945,9 @@ pub async fn search(
     .await
 }
 
+/// How long search waits for genre/year lookups of songs it hasn't stored yet.
+const SEARCH_ENRICH_BUDGET: std::time::Duration = std::time::Duration::from_millis(1500);
+
 /// Upper bound on how long search waits for the LLM to interpret a query.
 const SEARCH_REWRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -3941,6 +3960,7 @@ async fn search_rewrite_for(
     intent: &crate::taste::SearchIntent,
     query: &str,
 ) -> Option<crate::llm::LlmSearchRewrite> {
+    use futures::FutureExt;
     let llm = state.llm.as_ref()?;
     if intent.is_theme_mix
         || intent.entity_query.is_some()
@@ -3948,19 +3968,68 @@ async fn search_rewrite_for(
     {
         return None;
     }
-    match tokio::time::timeout(
-        SEARCH_REWRITE_TIMEOUT,
-        llm.interpret_search_query(&state.store, query),
-    )
-    .await
-    {
+    // The interpretation runs on its own task, shared by concurrent searches of
+    // the same query. If it outlasts the timeout, this search goes ahead literally
+    // but the task still finishes and caches its answer, so the next search of
+    // the query gets it right away instead of timing out again.
+    let key = query.trim().to_lowercase();
+    let shared = {
+        let mut inflight = search_rewrite_inflight()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match inflight.get(&key) {
+            Some(running) => running.clone(),
+            None => {
+                let llm = llm.clone();
+                let store = state.store.clone();
+                let q = query.to_string();
+                let task_key = key.clone();
+                let handle = tokio::spawn(async move {
+                    let res = llm
+                        .interpret_search_query(&store, &q)
+                        .await
+                        .map_err(|e| e.to_string());
+                    search_rewrite_inflight()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&task_key);
+                    res
+                });
+                let fut = async move {
+                    handle
+                        .await
+                        .unwrap_or_else(|e| Err(format!("search rewrite task failed: {e}")))
+                }
+                .boxed()
+                .shared();
+                inflight.insert(key, fut.clone());
+                fut
+            }
+        }
+    };
+    match tokio::time::timeout(SEARCH_REWRITE_TIMEOUT, shared).await {
         Ok(Ok(rw)) if !rw.literal => Some(rw),
         Ok(Err(e)) => {
             tracing::warn!("search rewrite failed: {e}");
             None
         }
-        _ => None,
+        Ok(Ok(_)) => None,
+        Err(_) => {
+            tracing::info!(query, "search rewrite still running; searching literally this time");
+            None
+        }
     }
+}
+
+type SharedSearchRewrite = futures::future::Shared<
+    futures::future::BoxFuture<'static, Result<crate::llm::LlmSearchRewrite, String>>,
+>;
+
+/// LLM search interpretations still running, by normalized query.
+fn search_rewrite_inflight() -> &'static std::sync::Mutex<HashMap<String, SharedSearchRewrite>> {
+    static INFLIGHT: OnceLock<std::sync::Mutex<HashMap<String, SharedSearchRewrite>>> =
+        OnceLock::new();
+    INFLIGHT.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
 struct BuiltInstantMix {

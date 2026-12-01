@@ -65,10 +65,33 @@ Without them, the release build is signed with the local debug key. Android
 won't install an update over an app signed with a different key, so pick one
 key and keep it.
 
-**Android Auto with a sideloaded APK:** Android Auto hides apps that weren't
-installed from the Play Store until you allow them. In the Android Auto
-settings, tap *Version* 10 times to turn on developer mode. Then open the ⋮
-menu → *Developer settings* and enable **Unknown sources**.
+**Android Auto with a sideloaded APK:** Android Auto hides media apps that
+weren't installed from the Play Store. Until you allow them, Beatlab shows up
+in the car only as generic "media playing on your phone" (the same as the PWA
+in Chrome). It has no Home/Mixes/Library tabs or search, and tapping it asks
+you to unlock or continue on your phone. To allow it:
+
+1. On the phone, open the Android Auto settings (Settings → Connected devices
+   → Connection preferences → Android Auto) and tap *Version* about 10 times,
+   then confirm, to turn on developer mode.
+2. In the ⋮ menu, open *Developer settings* and turn on **Unknown sources**.
+3. Unplug or disconnect from the car (or force-stop Android Auto) and reconnect.
+   Beatlab should now appear in the car's app launcher with its own tabs.
+   If it doesn't, check the car's launcher customisation (*Customise launcher*
+   in the Android Auto settings) and make sure Beatlab is shown.
+
+Open Beatlab on the phone once after installing it, so the car screens have
+your session.
+
+**Audio focus:** the WebView doesn't request audio focus itself, so
+`playback/AudioFocus.kt` does. That focus is what makes Android Auto switch
+the car over to the phone's audio. It also pauses Beatlab for calls and
+other music apps, ducks it under navigation prompts, and pauses it when
+headphones or the car disconnect.
+
+**Playback log:** long-press the app icon → *Share playback log* to send a
+timeline of what the player, audio focus and Android were doing. It's useful
+when playback misbehaves in the car or with the screen locked.
 
 ## iOS (`ios/`)
 
