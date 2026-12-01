@@ -11290,10 +11290,14 @@ fn evaluate_search_candidates(
         };
         let al_words = crate::store::normalize_search_words(&primary_artist(&t.artist));
 
+        // Song plus artist ("save the world iori") counts as exact too, so a
+        // more popular or better-liked song that only shares the title can't
+        // outrank the one the listener named.
         let is_exact_entity = !is_junk
             && !is_unrequested_cover
             && (tl == lex_query_low
                 || al == lex_query_low
+                || crate::store::query_names_title_and_artist(&t, &lex_query_low)
                 || (!lex_query_words.is_empty()
                     && (tl_words == lex_query_words
                         || al_words == lex_query_words
@@ -15143,6 +15147,57 @@ fn merge_albums_dedup(primary: Vec<AlbumSummary>, secondary: Vec<AlbumSummary>) 
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn title_plus_partial_artist_search_beats_a_better_liked_song_with_the_same_title() {
+        let mk = |id: &str, title: &str, artist: &str, album: &str, rank: u64| Track {
+            id: id.into(),
+            source: "deezer".into(),
+            title: title.into(),
+            artist: artist.into(),
+            album: album.into(),
+            format: "m4a".into(),
+            bitrate: 256,
+            meta: format!(r#"{{"rank":{rank}}}"#),
+            ..Default::default()
+        };
+        let iori = mk("dz:2116038087", "SAVE THE WORLD", "Iori Nomizu", "SAVE THE WORLD", 90_000);
+        let shm = mk("dz:11234004", "Save The World", "Swedish House Mafia", "Until Now", 900_000);
+
+        // A listener who loves Swedish House Mafia and has played this song a lot.
+        let mut prof = TasteProfile::default();
+        prof.artist_affinity.insert(shm.artist_id(), 25.0);
+        prof.starred.insert(shm.id.clone());
+        let mut stats = HashMap::new();
+        stats.insert(shm.id.clone(), UserTrackStats { play_count: 12, skip_count: 0, last_played: 0 });
+        let sctx = ScoringContext { prof, stats };
+
+        for q in ["save the world iori", "iori save the world", "save the world iori nomizu"] {
+            let intent = parse_search_intent(q);
+            let evals = evaluate_search_candidates(
+                &intent,
+                vec![shm.clone(), iori.clone()],
+                &HashMap::new(),
+                &HashMap::new(),
+                &sctx,
+                &HashMap::new(),
+            );
+            let order: Vec<&str> = evals.iter().map(|e| e.track.artist.as_str()).collect();
+            assert_eq!(order[0], "Iori Nomizu", "query {q:?} ranked {order:?}");
+        }
+
+        // Without the artist, the listener's favourite still leads.
+        let intent = parse_search_intent("save the world");
+        let evals = evaluate_search_candidates(
+            &intent,
+            vec![iori.clone(), shm.clone()],
+            &HashMap::new(),
+            &HashMap::new(),
+            &sctx,
+            &HashMap::new(),
+        );
+        assert_eq!(evals[0].track.artist, "Swedish House Mafia");
+    }
 
     #[test]
     fn cold_start_scoring_favors_popular_rank_over_random_untrained_noise() {
