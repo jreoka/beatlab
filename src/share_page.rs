@@ -1150,162 +1150,12 @@ pub fn render_share_html(
     }};
 
     let masterVolume = 0.9;
-    // Loudness normalization: one gain per track towards -14 LUFS, turned up
-    // only as far as the measured true peak stays under -1 dBTP, so the
-    // look-ahead limiter worklet is just a safety net. Same rules as the main
-    // web player.
-    const NORM_TARGET_LUFS = -14.0;
-    const NORM_CEILING_LIN = Math.pow(10, -1.0 / 20);
-    const NORM_LIMITER_DEPTH_LIN = 1.0;
-    // Unmeasured tracks: assume a typical -9 LUFS master (-5 dB) until measured.
-    const NORM_DEFAULT_GAIN = Math.pow(10, -5.0 / 20);
-    const normState = {{
-      ctx: null, source: null, gainNode: null, limiterNode: null, ready: false, failed: false, connecting: false,
-      trackId: '', loudness: null, metaRetryDoneFor: '', reqToken: 0, retryTimer: null, inFlight: false,
-    }};
+    if (navigator.audioSession) {{ try {{ navigator.audioSession.type = 'playback'; }} catch {{}} }}
 
-    function computeNormGain(vol, loudness) {{
-      if (vol <= 0) return 0;
-      if (loudness && Number.isFinite(loudness.lufs) && loudness.lufs > -60 && loudness.lufs <= -1) {{
-        const gainDb = Math.max(-18, Math.min(16, NORM_TARGET_LUFS - loudness.lufs));
-        const trackGain = Math.pow(10, gainDb / 20);
-        const tpDb = Number.isFinite(loudness.truePeakDb) ? loudness.truePeakDb : 0;
-        const tpLin = Math.max(0.01, Math.min(4.0, Math.pow(10, tpDb / 20)));
-        const maxSafe = (NORM_CEILING_LIN * (normState.limiterNode ? NORM_LIMITER_DEPTH_LIN : 1)) / tpLin;
-        return Math.min(vol * trackGain, maxSafe);
-      }}
-      return Math.min(vol * NORM_DEFAULT_GAIN, 1.0);
-    }}
-
-    function attachLimiter(ctx, gainNode) {{
-      if (!ctx.audioWorklet || typeof AudioWorkletNode === 'undefined') return;
-      ctx.audioWorklet.addModule('/web/limiter-worklet.js').then(() => {{
-        if (normState.limiterNode || normState.gainNode !== gainNode) return;
-        const lim = new AudioWorkletNode(ctx, 'beatlab-limiter', {{
-          numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [2],
-          processorOptions: {{ lookaheadMs: 5, releaseMs: 300 }},
-        }});
-        lim.parameters.get('ceiling').value = NORM_CEILING_LIN;
-        lim.connect(ctx.destination);
-        gainNode.disconnect(ctx.destination);
-        gainNode.connect(lim);
-        normState.limiterNode = lim;
-        applyOutputVolume(0.05);
-      }}).catch(() => {{}});
-    }}
-
-    function ensureNormGraph() {{
-      if (normState.ready) {{
-        if (normState.ctx && normState.ctx.state !== 'running') normState.ctx.resume().catch(() => {{}});
-        return;
-      }}
-      if (normState.failed || normState.connecting) return;
-      const AC = window.AudioContext || window.webkitAudioContext;
-      if (!AC) {{ normState.failed = true; return; }}
-      if (navigator.audioSession) {{ try {{ navigator.audioSession.type = 'playback'; }} catch {{}} }}
-      try {{ if (!normState.ctx) {{ try {{ normState.ctx = new AC({{ latencyHint: 'playback' }}); }} catch {{ normState.ctx = new AC(); }} }} }} catch {{ normState.failed = true; return; }}
-      const ctx = normState.ctx;
-      const wire = () => {{
-        if (normState.ready) return;
-        try {{
-          normState.source = ctx.createMediaElementSource(audio);
-          normState.gainNode = ctx.createGain();
-          normState.source.connect(normState.gainNode);
-          normState.gainNode.connect(ctx.destination);
-          normState.ready = true;
-          normState.connecting = false;
-          ctx.addEventListener('statechange', () => {{
-            if (ctx.state !== 'running' && !audio.paused && !audio.ended) ctx.resume().catch(() => {{}});
-          }});
-          applyOutputVolume(0);
-          attachLimiter(ctx, normState.gainNode);
-        }} catch {{
-          normState.failed = true;
-          normState.connecting = false;
-        }}
-      }};
-      if (ctx.state === 'running') {{ wire(); return; }}
-      normState.connecting = true;
-      ctx.resume().then(() => {{
-        if (ctx.state === 'running' && !normState.ready) wire();
-        else normState.connecting = false;
-      }}).catch(() => {{ normState.connecting = false; }});
-    }}
-
-    document.addEventListener('pointerdown', ensureNormGraph, {{ capture: true, once: true }});
-    document.addEventListener('keydown', ensureNormGraph, {{ capture: true, once: true }});
-
-    function applyOutputVolume(rampSec = 0) {{
+    function applyOutputVolume() {{
       const v = Math.max(0, Math.min(1, Number(masterVolume) || 0));
-      const target = computeNormGain(v, normState.loudness);
       audio.muted = v === 0;
-      if (normState.ready && normState.gainNode && normState.ctx) {{
-        audio.volume = 1;
-        const p = normState.gainNode.gain;
-        const now = normState.ctx.currentTime;
-        try {{
-          p.cancelScheduledValues(now);
-          if (rampSec > 0.05) {{
-            p.setValueAtTime(p.value, now);
-            p.linearRampToValueAtTime(target, now + rampSec);
-          }} else if (rampSec > 0) {{
-            p.setTargetAtTime(target, now, 0.012);
-          }} else {{
-            p.setValueAtTime(target, now);
-          }}
-        }} catch {{ p.value = target; }}
-      }} else {{
-        audio.volume = Math.max(0, Math.min(1, target));
-      }}
-    }}
-
-    function canApplyPrePlayShareGain() {{
-      return audio.paused || audio.readyState < 3 || (audio.currentTime || 0) < 0.35;
-    }}
-
-    function fetchShareLoudnessPrePlay(t, attempt = 0) {{
-      if (!t || !t.id || normState.trackId !== t.id || normState.loudness || normState.inFlight) return;
-      const tok = normState.reqToken;
-      normState.inFlight = true;
-      fetch(`/api/public/share/${{encodeURIComponent(DATA.id)}}/loudness/${{encodeURIComponent(t.id)}}`)
-        .then((r) => (r.ok ? r.json() : null))
-        .then((d) => {{
-          if (tok === normState.reqToken) normState.inFlight = false;
-          if (!d || tok !== normState.reqToken || normState.trackId !== t.id) return;
-          if (Number.isFinite(Number(d.lufs)) && Number(d.lufs) > -60 && Number(d.lufs) <= -1) {{
-            t.loudness = {{ lufs: Number(d.lufs), truePeakDb: Number.isFinite(Number(d.truePeakDb)) ? Number(d.truePeakDb) : 0 }};
-            normState.loudness = t.loudness;
-            applyOutputVolume(canApplyPrePlayShareGain() ? 0 : 0.6);
-            return;
-          }}
-          const retryDelays = [1500, 2500, 4000, 6000, 8000, 10000];
-          if (d.pending && attempt < retryDelays.length) {{
-            normState.retryTimer = setTimeout(() => {{
-              normState.retryTimer = null;
-              fetchShareLoudnessPrePlay(t, attempt + 1);
-            }}, retryDelays[attempt]);
-          }}
-        }})
-        .catch(() => {{
-          if (tok === normState.reqToken) normState.inFlight = false;
-        }});
-    }}
-
-    function syncShareLoudness(t) {{
-      if (normState.retryTimer) {{ clearTimeout(normState.retryTimer); normState.retryTimer = null; }}
-      normState.reqToken++;
-      normState.inFlight = false;
-      normState.metaRetryDoneFor = '';
-      if (!t || !t.id) {{ normState.trackId = ''; normState.loudness = null; applyOutputVolume(0); return; }}
-      normState.trackId = t.id;
-      if (t.loudness && Number.isFinite(t.loudness.lufs) && t.loudness.lufs > -60 && t.loudness.lufs <= -1) {{
-        normState.loudness = t.loudness;
-        applyOutputVolume(0);
-        return;
-      }}
-      normState.loudness = null;
-      applyOutputVolume(0);
-      fetchShareLoudnessPrePlay(t);
+      audio.volume = v;
     }}
 
     function esc(s) {{
@@ -1496,8 +1346,6 @@ pub fn render_share_html(
       try {{
         if (!audio.paused) audio.pause();
       }} catch {{}}
-      ensureNormGraph();
-      syncShareLoudness(t);
       audio.src = buildUrl(t, false);
       if (state.lyricsOpen) loadLyrics(t);
       if (autoplay) {{
@@ -1635,14 +1483,7 @@ pub fn render_share_html(
     }}
 
     applyOutputVolume();
-    audio.addEventListener('loadedmetadata', () => {{
-      const t = tracks[state.idx];
-      if (t && t.id === normState.trackId && !normState.loudness && normState.metaRetryDoneFor !== t.id) {{
-        normState.metaRetryDoneFor = t.id;
-        fetchShareLoudnessPrePlay(t);
-      }}
-    }});
-    audio.addEventListener('play', () => {{ ensureNormGraph(); updatePlayBtn(true); }});
+    audio.addEventListener('play', () => {{ updatePlayBtn(true); }});
     audio.addEventListener('playing', () => {{ state.consecutiveFailures = 0; }});
     audio.addEventListener('pause', () => updatePlayBtn(false));
     audio.addEventListener('ended', () => {{
@@ -1703,7 +1544,7 @@ pub fn render_share_html(
     }});
     $('vol-slider').addEventListener('input', (e) => {{
       masterVolume = parseFloat(e.target.value);
-      applyOutputVolume(0.015);
+      applyOutputVolume();
     }});
 
     // Smart Proof-of-Work Captcha & Browser Integrity Check

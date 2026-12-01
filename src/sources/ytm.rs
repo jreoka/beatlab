@@ -244,7 +244,6 @@ pub struct ResolvedStream {
     pub ext: String,
     pub source_webpage_url: String,
     pub has_video: bool,
-    pub loudness: Option<crate::loudness::TrackLoudness>,
     /// Progressive (muxed, `has_video = true`) URL from the same `/player`
     /// response, kept so a mid-song 403 on the adaptive URL can switch to it
     /// without another `/player` call (which may hit LOGIN_REQUIRED on
@@ -353,7 +352,7 @@ impl InnertubePlayerClient {
 
 #[derive(Clone)]
 pub struct YtmSource {
-    /// Direct client for search/next/loudness lookups.
+    /// Direct client for search/next lookups.
     http: reqwest::Client,
     player_endpoint: String,
     visitor_endpoint: String,
@@ -495,67 +494,6 @@ impl YtmSource {
             .and_then(|v| v.as_str())?;
         Self::store_visitor_data(route, vd, now);
         Self::cached_visitor_data(route, now)
-    }
-
-    /// Fetches YouTube's pre-computed ITU-R BS.1770 integrated loudness (LKFS/LUFS)
-    /// for a video ID via Innertube player endpoints (~120ms, zero audio bytes
-    /// downloaded) so cold streams start at exact normalized volume from 0:00.
-    /// Falls back from `ANDROID` to `WEB_REMIX` when a client omits `audioConfig`.
-    pub async fn fetch_video_loudness(
-        &self,
-        video_id: &str,
-    ) -> Option<crate::loudness::TrackLoudness> {
-        let vid = video_id.trim().trim_start_matches("ytm:").trim();
-        if vid.is_empty() || vid.len() > 32 || vid.contains('/') || vid.contains('?') {
-            return None;
-        }
-        let clients: &[(&str, &str, &str)] = &[
-            (INNERTUBE_PLAYER_URL, "ANDROID", "20.10.38"),
-            (
-                "https://music.youtube.com/youtubei/v1/player?prettyPrint=false",
-                "WEB_REMIX",
-                "1.20250115.01.00",
-            ),
-        ];
-        for &(url, client_name, client_version) in clients {
-            let body = serde_json::json!({
-                "context": {
-                    "client": {
-                        "clientName": client_name,
-                        "clientVersion": client_version,
-                        "hl": "en",
-                        "gl": "US"
-                    }
-                },
-                "videoId": vid
-            });
-            let mut req = self
-                .http
-                .post(url)
-                .header("Content-Type", "application/json");
-            if client_name == "WEB_REMIX" {
-                req = req
-                    .header("Origin", "https://music.youtube.com")
-                    .header("Referer", "https://music.youtube.com/");
-            }
-            let Ok(Ok(resp)) =
-                tokio::time::timeout(Duration::from_millis(2500), req.json(&body).send()).await
-            else {
-                continue;
-            };
-            if !resp.status().is_success() {
-                continue;
-            }
-            let Ok(Ok(val)) =
-                tokio::time::timeout(Duration::from_millis(2000), resp.json::<Value>()).await
-            else {
-                continue;
-            };
-            if let Some(m) = parse_innertube_audio_config_loudness(&val) {
-                return Some(m);
-            }
-        }
-        None
     }
 
     async fn innertube_post(&self, url: &str, body: Value) -> Option<Value> {
@@ -907,7 +845,6 @@ impl YtmSource {
             });
         }
 
-        let loudness = parse_innertube_audio_config_loudness(&val);
         let candidates = select_innertube_format_candidates(&val);
         if candidates.is_empty() {
             return Err(AttemptError::Other(format!(
@@ -949,7 +886,6 @@ impl YtmSource {
                         ext: cand.ext,
                         source_webpage_url: watch_url.to_string(),
                         has_video: cand.has_video,
-                        loudness,
                         fallback,
                     });
                 }
@@ -1203,38 +1139,6 @@ impl MusicSource for YtmSource {
             .filter_map(|c| candidate_to_track(c, now))
             .collect()
     }
-}
-
-fn parse_innertube_audio_config_loudness(val: &Value) -> Option<crate::loudness::TrackLoudness> {
-    let audio_cfg = val.pointer("/playerConfig/audioConfig")?;
-    let target_lkfs = audio_cfg
-        .get("loudnessTargetLkfs")
-        .and_then(|v| v.as_f64())
-        .filter(|v| v.is_finite() && *v <= -6.0 && *v >= -30.0)
-        .unwrap_or(-14.0);
-    let lufs = audio_cfg
-        .get("trackAbsoluteLoudnessLkfs")
-        .and_then(|v| v.as_f64())
-        .filter(|v| v.is_finite() && *v < 0.0 && *v > -70.0)
-        .or_else(|| {
-            audio_cfg
-                .get("perceptualLoudnessDb")
-                .and_then(|v| v.as_f64())
-                .filter(|v| v.is_finite() && *v < 0.0 && *v > -70.0)
-        })
-        .or_else(|| {
-            audio_cfg
-                .get("loudnessDb")
-                .and_then(|v| v.as_f64())
-                .filter(|v| v.is_finite())
-                .map(|d| target_lkfs + d)
-        })?;
-    let m = crate::loudness::TrackLoudness {
-        lufs: (lufs * 100.0).round() / 100.0,
-        true_peak_db: 0.0,
-        exact: true,
-    };
-    m.is_valid().then_some(m)
 }
 
 fn candidate_to_track(c: YtmCandidate, created: i64) -> Option<Track> {
@@ -2173,12 +2077,6 @@ mod tests {
                             StatusCode::OK,
                             Json(serde_json::json!({
                                 "playabilityStatus": { "status": "OK" },
-                                "playerConfig": {
-                                    "audioConfig": {
-                                        "loudnessDb": 2.5,
-                                        "loudnessTargetLkfs": -14.0
-                                    }
-                                },
                                 "streamingData": {
                                     "adaptiveFormats": [
                                         {
@@ -2230,8 +2128,6 @@ mod tests {
             "https://www.youtube.com/watch?v=FGBhQbmPwH8"
         );
         assert!(resolved.headers.iter().any(|(k, v)| k == "User-Agent" && v.contains("Android")));
-        let loudness = resolved.loudness.expect("loudness extracted from player payload");
-        assert!((loudness.lufs - (-11.5)).abs() < 0.01);
         assert!(ytm.routes[0].adaptive_blocked_until.load(Ordering::Relaxed) > Utc::now().timestamp());
 
         server.abort();

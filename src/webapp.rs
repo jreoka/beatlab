@@ -31,7 +31,6 @@ use webauthn_rs::prelude::{
 const INDEX_HTML: &str = include_str!("web/index.html");
 const STYLES_CSS: &str = include_str!("web/styles.css");
 const APP_JS: &str = include_str!("web/app.js");
-const LIMITER_WORKLET_JS: &str = include_str!("web/limiter-worklet.js");
 const FAVICON_SVG: &str = include_str!("web/favicon.svg");
 const MANIFEST_JSON: &str = include_str!("web/manifest.webmanifest");
 const SW_JS_TEMPLATE: &str = include_str!("web/sw.js");
@@ -141,11 +140,6 @@ fn css_asset() -> &'static CachedAsset {
 fn js_asset() -> &'static CachedAsset {
     static ASSET: OnceLock<CachedAsset> = OnceLock::new();
     ASSET.get_or_init(|| asset_from_str(APP_JS))
-}
-
-fn limiter_worklet_asset() -> &'static CachedAsset {
-    static ASSET: OnceLock<CachedAsset> = OnceLock::new();
-    ASSET.get_or_init(|| asset_from_str(LIMITER_WORKLET_JS))
 }
 
 fn favicon_asset() -> &'static CachedAsset {
@@ -266,12 +260,6 @@ pub async fn serve_js(headers: HeaderMap) -> Response {
     serve_asset(&headers, "application/javascript; charset=utf-8", js_asset())
 }
 
-/// AudioWorklet module for the output peak limiter, shared by the web player,
-/// share pages and Listen Together pages.
-pub async fn serve_limiter_worklet(headers: HeaderMap) -> Response {
-    serve_asset(&headers, "application/javascript; charset=utf-8", limiter_worklet_asset())
-}
-
 pub async fn serve_favicon(headers: HeaderMap) -> Response {
     serve_asset(&headers, "image/svg+xml; charset=utf-8", favicon_asset())
 }
@@ -335,8 +323,6 @@ pub struct WebTrack {
     pub is_starred: bool,
     pub play_count: i32,
     pub rating: i32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub loudness: Option<crate::loudness::TrackLoudness>,
 }
 
 /// Track ids that are part of the listener's own rotation — used to badge
@@ -395,7 +381,6 @@ fn to_web_track_with_maps(
     starred: &HashSet<String>,
     stats: &HashMap<String, UserTrackStats>,
     ratings: &HashMap<String, i32>,
-    loudness: &HashMap<String, crate::loudness::TrackLoudness>,
     is_taste_match: bool,
 ) -> WebTrack {
     WebTrack {
@@ -422,7 +407,6 @@ fn to_web_track_with_maps(
         is_starred: starred.contains(&t.id),
         play_count: stats.get(&t.id).map(|s| s.play_count).unwrap_or(0),
         rating: ratings.get(&t.id).copied().unwrap_or(0),
-        loudness: loudness.get(&t.id).copied(),
     }
 }
 
@@ -431,11 +415,10 @@ fn to_web_tracks_from_maps(
     starred: &HashSet<String>,
     stats: &HashMap<String, UserTrackStats>,
     ratings: &HashMap<String, i32>,
-    loudness: &HashMap<String, crate::loudness::TrackLoudness>,
 ) -> Vec<WebTrack> {
     tracks
         .iter()
-        .map(|t| to_web_track_with_maps(t, starred, stats, ratings, loudness, false))
+        .map(|t| to_web_track_with_maps(t, starred, stats, ratings, false))
         .collect()
 }
 
@@ -464,8 +447,6 @@ fn to_web_tracks_with_taste(
     } else {
         Default::default()
     };
-    let ids: Vec<String> = tracks.iter().map(|t| t.id.clone()).collect();
-    let loudness = state.store.loudness_map_for_ids(&ids).unwrap_or_default();
 
     tracks
         .iter()
@@ -475,7 +456,6 @@ fn to_web_tracks_with_taste(
                 &starred,
                 &stats,
                 &ratings,
-                &loudness,
                 taste_match_ids.contains(&t.id),
             )
         })
@@ -3203,26 +3183,15 @@ pub async fn home(
         let moods = build_moods_json(&st_block, uid, llm_exp.as_ref(), Some(5));
         let home_categories = build_llm_categories_json(&st_block, uid, llm_exp.as_ref(), 1);
 
-        let mut home_track_ids: Vec<String> = Vec::new();
-        for list in [&recs.quick_picks, &recent, &related_tracks, &trending_tracks] {
-            for t in list {
-                home_track_ids.push(t.id.clone());
-            }
-        }
-        let home_loudness = st_block
-            .store
-            .loudness_map_for_ids(&home_track_ids)
-            .unwrap_or_default();
-
         let payload = json!({
-            "quickPicks": to_web_tracks_from_maps(&recs.quick_picks, &recs.starred, &recs.stats, &recs.ratings, &home_loudness),
-            "recent": to_web_tracks_from_maps(&recent, &recs.starred, &recs.stats, &recs.ratings, &home_loudness),
+            "quickPicks": to_web_tracks_from_maps(&recs.quick_picks, &recs.starred, &recs.stats, &recs.ratings),
+            "recent": to_web_tracks_from_maps(&recent, &recs.starred, &recs.stats, &recs.ratings),
             "mixedForYou": json!(mixed_for_you),
             "madeForYou": auto_mixes,
             "homeCategories": home_categories,
-            "relatedTracks": to_web_tracks_from_maps(&related_tracks, &recs.starred, &recs.stats, &recs.ratings, &home_loudness),
+            "relatedTracks": to_web_tracks_from_maps(&related_tracks, &recs.starred, &recs.stats, &recs.ratings),
             "recommendedArtists": recs.recommended_artists.iter().map(|a| artist_json(a, recs.followed_artists.contains(&a.id))).collect::<Vec<_>>(),
-            "trending": to_web_tracks_from_maps(&trending_tracks, &recs.starred, &recs.stats, &recs.ratings, &home_loudness),
+            "trending": to_web_tracks_from_maps(&trending_tracks, &recs.starred, &recs.stats, &recs.ratings),
             "albums": albums.iter().map(|a| album_json(a, recs.saved_albums.contains(&a.id))).collect::<Vec<_>>(),
             "artists": artists.iter().map(|a| artist_json(a, recs.followed_artists.contains(&a.id))).collect::<Vec<_>>(),
             "moods": moods,
@@ -5454,25 +5423,17 @@ pub async fn library(State(state): State<AppState>, headers: HeaderMap) -> Respo
     let starred = state.store.starred_ids(uid).unwrap_or_default();
     let stats = state.store.track_stats_map(uid).unwrap_or_default();
     let ratings = state.store.user_ratings(uid).unwrap_or_default();
-    let mut all_ids_seen = HashSet::new();
-    let mut all_ids = Vec::new();
-    for t in starred_tracks.iter().chain(recent.iter()).chain(frequent.iter()) {
-        if all_ids_seen.insert(t.id.as_str()) {
-            all_ids.push(t.id.clone());
-        }
-    }
-    let loudness = state.store.loudness_map_for_ids(&all_ids).unwrap_or_default();
 
     json_res(json!({
         "playlists": playlists
             .iter()
             .map(|p| playlist_summary_for_user_json(&state, uid, p))
             .collect::<Vec<_>>(),
-        "likedTracks": to_web_tracks_from_maps(&starred_tracks, &starred, &stats, &ratings, &loudness),
+        "likedTracks": to_web_tracks_from_maps(&starred_tracks, &starred, &stats, &ratings),
         "savedAlbums": saved_albums,
         "followedArtists": followed_artists,
-        "recentTracks": to_web_tracks_from_maps(&recent, &starred, &stats, &ratings, &loudness),
-        "frequentTracks": to_web_tracks_from_maps(&frequent, &starred, &stats, &ratings, &loudness),
+        "recentTracks": to_web_tracks_from_maps(&recent, &starred, &stats, &ratings),
+        "frequentTracks": to_web_tracks_from_maps(&frequent, &starred, &stats, &ratings),
     }))
 }
 
@@ -5662,8 +5623,7 @@ fn stats_payload(
         computed.recent_events.clear();
         computed.library.hidden_tracks = 0;
     }
-    let empty_loudness = HashMap::new();
-    let wrap_track = |t: &Track| to_web_track_with_maps(t, starred, track_stats, ratings, &empty_loudness, false);
+    let wrap_track = |t: &Track| to_web_track_with_maps(t, starred, track_stats, ratings, false);
 
     let top_tracks: Vec<Value> = computed
         .top_tracks
@@ -6477,34 +6437,7 @@ pub async fn warm_track(
             state.engine.spawn_warm_track(t);
         }
     }
-    let loudness = state.store.get_track_loudness(&id).ok().flatten();
-    json_res(json!({ "ok": true, "loudness": loudness }))
-}
-
-pub async fn track_loudness(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-) -> Response {
-    if let Err(r) = require_web_user(&state, &headers) {
-        return r;
-    }
-    let Some(track) = state.store.get_track(&id).ok().flatten() else {
-        return err_res(StatusCode::NOT_FOUND, "Track not found");
-    };
-    let (loudness, pending) = state.engine.ensure_track_loudness(&track).await;
-    match loudness {
-        Some(m) => json_res(json!({
-            "ready": m.exact,
-            "pending": !m.exact && pending,
-            "lufs": m.lufs,
-            "truePeakDb": m.true_peak_db,
-        })),
-        None => json_res(json!({
-            "ready": false,
-            "pending": pending,
-        })),
-    }
+    json_res(json!({ "ok": true }))
 }
 
 pub async fn stream_track(
@@ -7065,35 +6998,6 @@ pub async fn public_share_lyrics(
     };
     let lyrics = state.engine.fetch_lyrics(&track).await;
     json_res(serde_json::to_value(lyrics).unwrap_or_else(|_| json!({ "synced": false, "plain": "", "lines": [] })))
-}
-
-pub async fn public_share_loudness(
-    State(state): State<AppState>,
-    Path((id, track_id)): Path<(String, String)>,
-) -> Response {
-    let Some(share) = state.store.get_share(&id).ok().flatten() else {
-        return err_res(StatusCode::NOT_FOUND, "Share not found");
-    };
-    let decoded = urlencoding::decode(&track_id)
-        .map(|s| s.into_owned())
-        .unwrap_or(track_id);
-    let tracks = resolve_share_tracks_live(&state, &share);
-    let Some(track) = tracks.into_iter().find(|t| t.id == decoded) else {
-        return err_res(StatusCode::NOT_FOUND, "Track not part of this share");
-    };
-    let (loudness, pending) = state.engine.ensure_track_loudness(&track).await;
-    match loudness {
-        Some(m) => json_res(json!({
-            "ready": m.exact,
-            "pending": !m.exact && pending,
-            "lufs": m.lufs,
-            "truePeakDb": m.true_peak_db,
-        })),
-        None => json_res(json!({
-            "ready": false,
-            "pending": pending,
-        })),
-    }
 }
 
 fn album_json(a: &AlbumSummary, is_saved: bool) -> Value {
