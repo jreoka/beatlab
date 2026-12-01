@@ -31,7 +31,7 @@ class WebPlayer : SimpleBasePlayer(Looper.getMainLooper()) {
     private var wantPlaying: Boolean? = null
     private val main = Handler(Looper.getMainLooper())
 
-    /** Called just before playback is asked to start (the service takes audio focus here). */
+    /** Called just before playback is asked to start (the service starts watching for headphone/car disconnects here). */
     var onPlayRequested: (() -> Unit)? = null
 
     private val listener: (WebPlayerState) -> Unit = { s ->

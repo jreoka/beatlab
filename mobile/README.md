@@ -83,11 +83,11 @@ you to unlock or continue on your phone. To allow it:
 Open Beatlab on the phone once after installing it, so the car screens have
 your session.
 
-**Audio focus:** the WebView doesn't request audio focus itself, so
-`playback/AudioFocus.kt` does. That focus is what makes Android Auto switch
-the car over to the phone's audio. It also pauses Beatlab for calls and
-other music apps, ducks it under navigation prompts, and pauses it when
-headphones or the car disconnect.
+**Audio focus:** the WebView's media session takes audio focus when the page
+starts playing, and handles calls, other music apps and navigation prompts.
+The app must not request focus as well: the two would take it from each other
+and pause every song as soon as it starts. `playback/BecomingNoisy.kt` only
+pauses playback when headphones or the car disconnect.
 
 **Playback log:** long-press the app icon → *Share playback log* to send a
 timeline of what the player, audio focus and Android were doing. It's useful

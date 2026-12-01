@@ -56,8 +56,6 @@ dependencies {
     val media3 = "1.6.1"
     implementation("androidx.media3:media3-session:$media3")
     implementation("androidx.media3:media3-common:$media3")
-    // AudioFocusRequestCompat / AudioManagerCompat (audio focus on API 24+).
-    implementation("androidx.media:media:1.7.0")
 
     implementation("androidx.activity:activity-ktx:1.10.1")
     implementation("androidx.core:core-ktx:1.16.0")
