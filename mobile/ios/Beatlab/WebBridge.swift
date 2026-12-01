@@ -37,6 +37,9 @@ final class WebBridge: NSObject, ObservableObject {
         // CarPlay and headphone buttons start playback without a tap.
         config.mediaTypesRequiringUserActionForPlayback = []
         config.websiteDataStore = .default()
+        // Keep WebKit's default "Mobile/15E148" and tag the app, so the
+        // sessions list shows "Beatlab app on iOS" rather than a browser.
+        config.applicationNameForUserAgent = "Mobile/15E148 BeatlabiOS/1"
         let script = WKUserScript(source: WebBridge.bridgeJS, injectionTime: .atDocumentStart, forMainFrameOnly: true)
         config.userContentController.addUserScript(script)
 

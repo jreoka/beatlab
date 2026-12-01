@@ -235,6 +235,7 @@ dependencies = [
  "tauri-plugin-single-instance",
  "tauri-plugin-window-state",
  "url",
+ "webkit2gtk",
 ]
 
 [[package]]

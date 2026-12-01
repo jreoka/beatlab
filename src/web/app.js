@@ -1948,7 +1948,8 @@
       }
       const titleEl = e.target.closest('#pb-title');
       const artistEl = e.target.closest('#pb-artist .pb-artist-name');
-      if (window.innerWidth > 780 && titleEl) {
+      const albumEl = e.target.closest('#pb-artist .pb-album-name');
+      if (window.innerWidth > 780 && (titleEl || albumEl)) {
         App.goCurrentAlbum();
         return;
       }
@@ -6821,6 +6822,16 @@
     return `<span class="year-tag">&nbsp;&middot;&nbsp;${y}</span>`;
   }
 
+  // Player bar line under the title: "Artist · Album · 1999". The album is
+  // left out when unknown or when it just repeats the song title (singles).
+  function playerBarSubHtml(t) {
+    const album = String(t.album || '').trim();
+    const showAlbum = album && album.toLowerCase() !== String(t.title || '').trim().toLowerCase();
+    return `<span class="pb-artist-name">${esc(t.artist)}</span>`
+      + (showAlbum ? `&nbsp;&middot;&nbsp;<span class="pb-album-name">${esc(album)}</span>` : '')
+      + yearTag(t.year);
+  }
+
   function renderQuickTile(t) {
     const cur = currentTrack();
     const playing = cur && cur.id === t.id ? ' playing' : '';
@@ -7960,7 +7971,7 @@
       setFsTint(track.coverUrl);
     }
     setMarqueeText($('pb-title'), track.title);
-    $('pb-artist').innerHTML = `<span class="pb-artist-name">${esc(track.artist)}</span>${yearTag(track.year)}`;
+    $('pb-artist').innerHTML = playerBarSubHtml(track);
     $('pb-like').classList.toggle('active', !!track.isStarred);
     $('pb-quality').textContent = track.qualityBadge;
     $('pb-quality').classList.remove('hidden');
@@ -8045,7 +8056,7 @@
 
     const cur = currentTrack();
     if (cur && cur.id === trackId) {
-      $('pb-artist').innerHTML = `<span class="pb-artist-name">${esc(cur.artist)}</span>${yearTag(cur.year)}`;
+      $('pb-artist').innerHTML = playerBarSubHtml(cur);
       $('fs-artist').innerHTML = `<span class="clickable" onclick="App.goCurrentArtist()">${esc(cur.artist)}</span>${cur.album ? ` · <span class="clickable" onclick="App.goCurrentAlbum()">${esc(cur.album)}</span>` : ''}${yearTag(cur.year)}`;
       if ($('fs-mini-artist')) $('fs-mini-artist').innerHTML = `${esc(cur.artist)}${yearTag(cur.year)}`;
     }
@@ -10333,8 +10344,22 @@
     return formatSessionDate(ts);
   }
 
+  // Beatlab's own apps tag their webview User-Agent with these tokens.
+  function nativeAppPlatform(ua) {
+    if (/BeatlabDesktop\//i.test(ua)) {
+      if (/Windows/i.test(ua)) return 'Windows';
+      if (/Mac OS X|Macintosh/i.test(ua)) return 'macOS';
+      return 'Linux';
+    }
+    if (/BeatlabAndroid\//i.test(ua)) return 'Android';
+    if (/BeatlabiOS\//i.test(ua)) return /iPad|Macintosh/i.test(ua) ? 'iPadOS' : 'iOS';
+    return '';
+  }
+
   function parseUserAgent(ua) {
     if (!ua) return 'Unknown device';
+    const appPlatform = nativeAppPlatform(ua);
+    if (appPlatform) return `Beatlab app on ${appPlatform}`;
     let browser = '';
     if (/Edg\//i.test(ua)) browser = 'Edge';
     else if (/OPR\/|Opera/i.test(ua)) browser = 'Opera';
@@ -10362,9 +10387,12 @@
   function sessionInfo(s) {
     const ua = s.userAgent || '';
     const mobile = /iPhone|iPad|Android|Mobile/i.test(ua);
+    const appPlatform = nativeAppPlatform(ua);
     return {
       title: parseUserAgent(ua),
-      kindLabel: 'Web browser session',
+      kindLabel: appPlatform
+        ? (/Windows|macOS|Linux/.test(appPlatform) ? 'Desktop app session' : 'Mobile app session')
+        : 'Web browser session',
       icon: mobile ? SESSION_ICON_APP : SESSION_ICON_WEB,
     };
   }
