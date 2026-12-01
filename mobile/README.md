@@ -17,6 +17,10 @@ The native layer adds what a browser tab can't do:
 - **Car support.** **Android Auto** and **CarPlay** have Home, Mixes and
   Library screens, with search on Android Auto. Choosing a song there plays it
   in the web player, and the car's Now Playing screen mirrors it.
+- **Haptics.** The web player's tap and swipe haptics work in both apps. On
+  Android the web view's `navigator.vibrate` needs the `VIBRATE` permission;
+  on iOS, which has no `navigator.vibrate`, the bridge plays them with UIKit's
+  feedback generators.
 
 ### How the bridge works
 

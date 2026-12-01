@@ -123,6 +123,10 @@ final class WebBridge: NSObject, ObservableObject {
             pending.forEach { webView.evaluateJavaScript($0, completionHandler: nil) }
             pending.removeAll()
         }
+        if let kind = body["haptic"] as? String {
+            playHaptic(kind)
+            return
+        }
         if let light = body["light"] as? Bool, light != pageIsLight { pageIsLight = light }
         let token = body["token"] as? String ?? ""
         if token != (API.shared.token ?? "") { API.shared.setToken(token.isEmpty ? nil : token) }
@@ -141,6 +145,28 @@ final class WebBridge: NSObject, ObservableObject {
         }
         state = next
         updateNowPlaying()
+    }
+
+    // MARK: Haptics
+
+    // iOS has no navigator.vibrate, so the web player's haptic() asks for these
+    // by name through the bridge. It already checks the Haptic Feedback setting
+    // and rate-limits, so each request is played as is.
+    private let lightImpact = UIImpactFeedbackGenerator(style: .light)
+    private let mediumImpact = UIImpactFeedbackGenerator(style: .medium)
+    private let selection = UISelectionFeedbackGenerator()
+    private let notification = UINotificationFeedbackGenerator()
+
+    private func playHaptic(_ kind: String) {
+        guard UIApplication.shared.applicationState == .active else { return }
+        switch kind {
+        case "tick": lightImpact.impactOccurred(intensity: 0.6)
+        case "select": selection.selectionChanged()
+        case "medium": mediumImpact.impactOccurred()
+        case "success": notification.notificationOccurred(.success)
+        case "warning": notification.notificationOccurred(.warning)
+        default: lightImpact.impactOccurred()
+        }
     }
 
     // MARK: Lock screen / Control Center / CarPlay Now Playing
@@ -291,6 +317,9 @@ final class WebBridge: NSObject, ObservableObject {
         playTracks: function (json, index) {
           var api = window.BeatlabNative;
           return !!(api && api.playTracks && api.playTracks(JSON.parse(json), index));
+        },
+        haptic: function (kind) {
+          try { window.webkit.messageHandlers.beatlab.postMessage({ haptic: String(kind || 'tap') }); } catch (e) {}
         }
       };
       ['play', 'pause', 'ended', 'seeked', 'loadedmetadata', 'waiting', 'playing'].forEach(function (ev) {

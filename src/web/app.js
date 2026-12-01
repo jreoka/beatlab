@@ -409,7 +409,10 @@
 
   function haptic(kind = 'tap') {
     if (!state.hapticsEnabled) return;
-    if (typeof navigator === 'undefined' || typeof navigator.vibrate !== 'function') return;
+    // The iOS app's bridge plays haptics natively (iOS has no navigator.vibrate).
+    const native = typeof window !== 'undefined' && window.__beatlabNative;
+    const nativeHaptic = native && typeof native.haptic === 'function' ? native.haptic : null;
+    if (!nativeHaptic && (typeof navigator === 'undefined' || typeof navigator.vibrate !== 'function')) return;
     const now = Date.now();
     if (kind === 'tick') {
       if (now - lastTickHapticAt < 55) return;
@@ -420,7 +423,8 @@
       lastHapticAt = now;
     }
     try {
-      navigator.vibrate(HAPTIC_PATTERNS[kind] || HAPTIC_PATTERNS.tap);
+      if (nativeHaptic) nativeHaptic(HAPTIC_PATTERNS[kind] ? kind : 'tap');
+      else navigator.vibrate(HAPTIC_PATTERNS[kind] || HAPTIC_PATTERNS.tap);
     } catch {}
   }
 
