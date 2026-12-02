@@ -725,6 +725,7 @@ impl Store {
         migrate_artist_disambiguation_v4(&mut conn)?;
         migrate_homonym_taste_links_v1(&mut conn)?;
         migrate_artist_disambiguation_v5(&mut conn)?;
+        migrate_artist_disambiguation_v6(&mut conn)?;
 
         Ok(())
     }
@@ -7692,6 +7693,14 @@ struct ArtistResolver {
     dz_slug: HashMap<String, Option<String>>,
     ytm_exact: HashMap<String, Option<String>>,
     ytm_slug: HashMap<String, Option<String>>,
+    /// Album slug -> the Deezer artist that album belongs to, learned only
+    /// from Deezer-linked tracks (carrying a Deezer track or album ID, so a
+    /// name-only stamp can never corroborate itself). Poisoned to `None`
+    /// when two Deezer artists claim the same album slug.
+    album_owner: HashMap<String, Option<String>>,
+    /// Deezer artist ID (`ar:dz:...`) -> display name, for checking whether
+    /// an album owner's name is a long/short form of a track's credit.
+    id_name: HashMap<String, String>,
 }
 
 impl ArtistResolver {
@@ -7736,13 +7745,23 @@ impl ArtistResolver {
             dz_slug: HashMap::new(),
             ytm_exact: HashMap::new(),
             ytm_slug: HashMap::new(),
+            album_owner: HashMap::new(),
+            id_name: HashMap::new(),
         };
 
         for m in metas.values() {
             res.record_artist(&m.id, &m.name);
+            if m.id.starts_with("ar:dz:") {
+                res.id_name
+                    .entry(m.id.clone())
+                    .or_insert_with(|| m.name.clone());
+            }
             let dz_clean = m.deezer_id.trim();
             if !dz_clean.is_empty() && !m.id.starts_with("ar:dz:") {
                 let dz_ar_id = format!("ar:dz:{}", dz_clean);
+                res.id_name
+                    .entry(dz_ar_id.clone())
+                    .or_insert_with(|| m.name.clone());
                 res.record_artist(&dz_ar_id, &m.name);
                 if m.id.starts_with("ar:ytm:") {
                     Self::record_unique(&mut res.ytm_to_dz, m.id.clone(), &dz_ar_id);
@@ -7758,6 +7777,20 @@ impl ArtistResolver {
         if let Some(dz_id) = t.deezer_artist_id() {
             let dz_ar_id = format!("ar:dz:{}", dz_id);
             self.record_artist(&dz_ar_id, name);
+            self.id_name
+                .entry(dz_ar_id.clone())
+                .or_insert_with(|| name.to_string());
+            // Album ownership is only learned from Deezer-linked tracks: a
+            // track carrying a Deezer track or album ID was matched to this
+            // artist by Deezer data, not by a name-only stamp (which sets
+            // the artist ID alone and must not corroborate itself).
+            if t.deezer_track_id().is_some() || t.deezer_album_id().is_some() {
+                let alb = crate::models::strip_release_tags(&t.album);
+                let key = slug(alb.trim());
+                if !key.is_empty() {
+                    Self::record_unique(&mut self.album_owner, key, &dz_ar_id);
+                }
+            }
             if let Some(ytm_id) = t.ytm_artist_id() {
                 let ytm_ar_id = format!("ar:ytm:{}", ytm_id);
                 Self::record_unique(&mut self.ytm_to_dz, ytm_ar_id, &dz_ar_id);
@@ -7799,14 +7832,15 @@ impl ArtistResolver {
     fn build_from_conn(conn: &Connection, metas: &HashMap<String, ArtistSummary>) -> Self {
         let mut res = Self::from_metas(metas);
         if let Ok(mut stmt) = conn.prepare(
-            "SELECT artist, meta FROM tracks \
+            "SELECT artist, album, meta FROM tracks \
              WHERE instr(meta, 'deezer_artist_id') > 0 OR instr(meta, 'ytm_artist_id') > 0",
         ) {
             if let Ok(mut rows) = stmt.query([]) {
                 while let Ok(Some(r)) = rows.next() {
                     let tmp = Track {
                         artist: r.get(0).unwrap_or_default(),
-                        meta: r.get(1).unwrap_or_default(),
+                        album: r.get(1).unwrap_or_default(),
+                        meta: r.get(2).unwrap_or_default(),
                         ..Default::default()
                     };
                     res.record_track(&tmp);
@@ -7878,7 +7912,31 @@ impl ArtistResolver {
         {
             return raw_id;
         }
-        self.resolve(&raw_id, &t.artist)
+        let resolved = self.resolve(&raw_id, &t.artist);
+        // Album corroboration: a track that does not carry its own Deezer
+        // identity was placed by name alone, and a bare name can belong to
+        // several Deezer artists ("Lilas" the French singer vs the "Lilas"
+        // credit on Lilas Ikuta's downloads). When the track's album is
+        // firmly owned by one Deezer artist whose name is a long/short form
+        // of the track's credit, the album wins over the name match.
+        if !raw_id.starts_with("ar:dz:") {
+            let alb = crate::models::strip_release_tags(&t.album);
+            let key = slug(alb.trim());
+            if !key.is_empty() {
+                if let Some(Some(owner)) = self.album_owner.get(&key) {
+                    if *owner != resolved {
+                        let pa = primary_artist(&t.artist);
+                        let tname = if pa.is_empty() { t.artist.trim() } else { pa.as_str() };
+                        if let Some(oname) = self.id_name.get(owner) {
+                            if crate::models::artist_names_related(tname, oname) {
+                                return owner.clone();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        resolved
     }
 
     fn resolve_meta(&self, id: &str, meta: &ArtistSummary) -> String {
@@ -8440,6 +8498,146 @@ fn migrate_artist_disambiguation_v5(conn: &mut Connection) -> AppResult<()> {
         tracing::info!(
             cleaned_tracks = updates.len(),
             "v5: scrubbed deezer_artist_id on homonym self-titled album mismatches"
+        );
+    }
+    Ok(())
+}
+
+/// Re-files tracks that were stamped with the wrong Deezer artist by a
+/// name-only match when their album proves they belong to a namesake
+/// artist (e.g. Lilas Ikuta downloads credited just "Lilas", stamped onto
+/// the unrelated French artist named Lilas). Album ownership is learned
+/// only from Deezer-linked tracks (carrying a Deezer track or album ID);
+/// a candidate is re-filed only when its album has exactly one such
+/// owner, the owner's name is a long/short form of the track's credit,
+/// and the stamped ID disagrees.
+fn migrate_artist_disambiguation_v6(conn: &mut Connection) -> AppResult<()> {
+    let done: Option<String> = conn
+        .query_row(
+            "SELECT value FROM kv WHERE key = 'artist_disambig_v6'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if done.is_some() {
+        return Ok(());
+    }
+
+    // (id, artist, album, meta) for every track carrying a Deezer artist ID.
+    let rows: Vec<(String, String, String, String)> = {
+        let mut stmt = conn.prepare(
+            "SELECT id, artist, album, meta FROM tracks WHERE meta LIKE '%deezer_artist_id%'",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        rows.flatten().collect()
+    };
+
+    // Album slug -> unique Deezer artist ID among Deezer-linked tracks,
+    // plus each artist ID's display name from those same tracks.
+    let mut album_owner: std::collections::HashMap<String, Option<String>> =
+        std::collections::HashMap::new();
+    let mut id_name: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for (_id, artist, album, meta_raw) in &rows {
+        let tmp = Track {
+            artist: artist.clone(),
+            album: album.clone(),
+            meta: meta_raw.clone(),
+            ..Default::default()
+        };
+        let Some(dz_id) = tmp.deezer_artist_id() else {
+            continue;
+        };
+        if tmp.deezer_track_id().is_none() && tmp.deezer_album_id().is_none() {
+            continue;
+        }
+        let pa = primary_artist(artist);
+        let name = if pa.is_empty() { artist.trim() } else { pa.as_str() };
+        id_name.entry(dz_id.clone()).or_insert_with(|| name.to_string());
+        let alb = crate::models::strip_release_tags(album);
+        let key = slug(alb.trim());
+        if key.is_empty() {
+            continue;
+        }
+        album_owner
+            .entry(key)
+            .and_modify(|cur| {
+                if cur.as_deref() != Some(dz_id.as_str()) {
+                    *cur = None;
+                }
+            })
+            .or_insert_with(|| Some(dz_id.clone()));
+    }
+
+    let mut updates: Vec<(String, String)> = Vec::new();
+    for (tid, artist, album, meta_raw) in &rows {
+        let tmp = Track {
+            artist: artist.clone(),
+            album: album.clone(),
+            meta: meta_raw.clone(),
+            ..Default::default()
+        };
+        // Only name-stamped tracks are candidates: a Deezer-linked track's
+        // artist ID came from Deezer data and is left alone.
+        if tmp.deezer_track_id().is_some() || tmp.deezer_album_id().is_some() {
+            continue;
+        }
+        let Some(stamped) = tmp.deezer_artist_id() else {
+            continue;
+        };
+        let alb = crate::models::strip_release_tags(album);
+        let key = slug(alb.trim());
+        let Some(Some(owner)) = album_owner.get(&key) else {
+            continue;
+        };
+        if *owner == stamped {
+            continue;
+        }
+        let pa = primary_artist(artist);
+        let tname = if pa.is_empty() { artist.trim() } else { pa.as_str() };
+        let Some(oname) = id_name.get(owner) else {
+            continue;
+        };
+        if !crate::models::artist_names_related(tname, oname) {
+            continue;
+        }
+        let Ok(mut val) = serde_json::from_str::<serde_json::Value>(meta_raw) else {
+            continue;
+        };
+        let Some(obj) = val.as_object_mut() else {
+            continue;
+        };
+        obj.insert(
+            "deezer_artist_id".to_string(),
+            serde_json::Value::String(owner.clone()),
+        );
+        if let Ok(new_meta) = serde_json::to_string(&val) {
+            updates.push((tid.clone(), new_meta));
+        }
+    }
+
+    let tx = conn.transaction()?;
+    for (tid, new_meta) in &updates {
+        tx.execute(
+            "UPDATE tracks SET meta = ?1 WHERE id = ?2",
+            params![new_meta, tid],
+        )?;
+    }
+    tx.execute(
+        "INSERT OR REPLACE INTO kv(key, value) VALUES ('artist_disambig_v6', '1')",
+        [],
+    )?;
+    tx.commit()?;
+    if !updates.is_empty() {
+        tracing::info!(
+            refiled_tracks = updates.len(),
+            "v6: re-filed name-stamped tracks under their album's Deezer artist"
         );
     }
     Ok(())
@@ -9652,6 +9850,114 @@ mod tests {
         for junk in ["!ARTIST", "03 2025", "07", "08 To Sort", "'80s Pop Hits", "Unknown Artist"] {
             assert!(!names.contains(&junk), "junk leaked into featured: {:?}", names);
         }
+    }
+
+    #[test]
+    fn short_credit_tracks_follow_their_album_to_the_right_homonym() {
+        // Lilas Ikuta's downloads are often credited just "Lilas", which is
+        // also the full name of an unrelated Deezer artist. The short-credit
+        // copies on Ikuta's albums must land on her page, not on the other
+        // Lilas's, while the other Lilas's own tracks stay put.
+        let store = Store::open_memory().unwrap();
+        let conn = store.lock();
+        // Pretend the v6 cleanup already ran on this fresh store so the
+        // stamped track below keeps its (wrong) stamp for the second half.
+        conn.execute(
+            "INSERT OR REPLACE INTO kv(key, value) VALUES ('artist_disambig_v6', '1')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let ikuta_meta = ArtistSummary {
+            id: "ar:dz:106606492".into(),
+            name: "Lilas Ikuta".into(),
+            deezer_id: "106606492".into(),
+            ..Default::default()
+        };
+        let other_meta = ArtistSummary {
+            id: "ar:dz:4319916".into(),
+            name: "Lilas".into(),
+            deezer_id: "4319916".into(),
+            ..Default::default()
+        };
+        store.upsert_artist_meta(&ikuta_meta).unwrap();
+        store.upsert_artist_meta(&other_meta).unwrap();
+
+        // Ikuta's own Deezer-linked track establishes "Laugh" as her album.
+        let mut voyage_dz = sample_track("dz:voyage", "Voyage", "Lilas Ikuta", "Laugh");
+        voyage_dz.meta =
+            r#"{"deezer_track_id":111,"deezer_artist_id":106606492,"deezer_album_id":777}"#.into();
+        // The other Lilas's own Deezer-linked track.
+        let mut im_gone = sample_track("dz:imgone", "Im gone", "Lilas", "Im gone");
+        im_gone.meta =
+            r#"{"deezer_track_id":222,"deezer_artist_id":4319916,"deezer_album_id":888}"#.into();
+        // A download of Ikuta's "Laugh" credited with the short name only:
+        // no external IDs at all.
+        let actor_dl = sample_track("slsk:actor", "Actor", "Lilas", "Laugh");
+        // A download already stamped with the wrong artist by name, on an
+        // album ("Sketch") that Deezer-linked Ikuta tracks own.
+        let mut sparkle_dz = sample_track("dz:sparkle", "Sparkle", "Lilas Ikuta", "Sketch");
+        sparkle_dz.meta =
+            r#"{"deezer_track_id":333,"deezer_artist_id":106606492,"deezer_album_id":999}"#.into();
+        let mut hamming_dl = sample_track("slsk:hamming", "Hamming", "Lilas", "Sketch");
+        hamming_dl.source = "slsk".into();
+        hamming_dl.meta = r#"{"deezer_artist_id":4319916}"#.into();
+
+        let mut batch = vec![
+            voyage_dz.clone(),
+            im_gone.clone(),
+            actor_dl,
+            sparkle_dz.clone(),
+            hamming_dl,
+        ];
+        crate::sources::disambiguate_batch_tracks(
+            &mut batch,
+            &[ikuta_meta.clone(), other_meta.clone()],
+        );
+        // Batch stamping must already refuse the bare-name match for the
+        // "Laugh" download and file it under the album's owner instead.
+        let actor = batch.iter().find(|t| t.id == "slsk:actor").unwrap();
+        assert_eq!(actor.deezer_artist_id().as_deref(), Some("106606492"));
+        store.upsert_tracks(&batch).unwrap();
+
+        // A short-credit "Laugh" download that never went through batch
+        // disambiguation: the query-time resolver must still file it under
+        // the album's owner, not under the bare-name artist.
+        let latata_dl = sample_track("local:latata", "Latata", "Lilas", "Laugh");
+        store.upsert_tracks(&[latata_dl]).unwrap();
+
+        let ikuta_tracks = store.artist_tracks("ar:dz:106606492").unwrap();
+        let ikuta_titles: Vec<&str> = ikuta_tracks.iter().map(|t| t.title.as_str()).collect();
+        assert!(ikuta_titles.contains(&"Voyage"), "ikuta={ikuta_titles:?}");
+        assert!(ikuta_titles.contains(&"Actor"), "ikuta={ikuta_titles:?}");
+        assert!(ikuta_titles.contains(&"Latata"), "ikuta={ikuta_titles:?}");
+        assert!(ikuta_titles.contains(&"Sparkle"), "ikuta={ikuta_titles:?}");
+        assert!(!ikuta_titles.contains(&"Im gone"), "ikuta={ikuta_titles:?}");
+        // The wrongly-stamped Sketch download still sits with the other
+        // Lilas at query time (its stored stamp wins); the v6 migration
+        // below is what re-files it.
+        let other_tracks = store.artist_tracks("ar:dz:4319916").unwrap();
+        let other_titles: Vec<&str> = other_tracks.iter().map(|t| t.title.as_str()).collect();
+        assert!(other_titles.contains(&"Im gone"), "other={other_titles:?}");
+        assert!(!other_titles.contains(&"Actor"), "other={other_titles:?}");
+        assert!(!other_titles.contains(&"Latata"), "other={other_titles:?}");
+
+        // Run the v6 cleanup directly: the stamped Sketch download moves
+        // to Ikuta; the other Lilas's own Deezer track is untouched.
+        {
+            let mut conn = store.lock();
+            conn.execute("DELETE FROM kv WHERE key = 'artist_disambig_v6'", [])
+                .unwrap();
+            migrate_artist_disambiguation_v6(&mut conn).unwrap();
+        }
+        let ikuta_tracks = store.artist_tracks("ar:dz:106606492").unwrap();
+        let ikuta_titles: Vec<&str> = ikuta_tracks.iter().map(|t| t.title.as_str()).collect();
+        assert!(ikuta_titles.contains(&"Hamming"), "ikuta={ikuta_titles:?}");
+        let other_tracks = store.artist_tracks("ar:dz:4319916").unwrap();
+        let other_titles: Vec<&str> = other_tracks.iter().map(|t| t.title.as_str()).collect();
+        assert!(other_titles.contains(&"Im gone"), "other={other_titles:?}");
+        assert!(!other_titles.contains(&"Hamming"), "other={other_titles:?}");
     }
 
     #[test]
