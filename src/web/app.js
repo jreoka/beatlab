@@ -2971,6 +2971,23 @@
       if (raf) return;
       raf = requestAnimationFrame(() => { raf = 0; sync(); });
     }, { passive: true });
+    // Scroll-snapping settles in physical pixels while page positions here
+    // are CSS-pixel multiples of clientWidth; on screens whose width does
+    // not divide evenly the two can disagree by a pixel or two, leaving a
+    // sliver of the neighbouring page visible at the edge. When scrolling
+    // comes to rest just off a page boundary, close the gap instantly.
+    const settle = () => {
+      const w = Math.max(1, pager.clientWidth);
+      const target = current() * w;
+      const off = Math.abs(pager.scrollLeft - target);
+      if (off > 0.5 && off <= 8) pager.scrollTo({ left: target, behavior: 'auto' });
+    };
+    let settleTimer = 0;
+    pager.addEventListener('scroll', () => {
+      clearTimeout(settleTimer);
+      settleTimer = setTimeout(settle, 140);
+    }, { passive: true });
+    if ('onscrollend' in window) pager.addEventListener('scrollend', settle);
     sync();
   }
 
