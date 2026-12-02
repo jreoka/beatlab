@@ -11030,7 +11030,11 @@ html[data-theme="light"] .mood-tile-count { background: rgb(255 255 255 / 0.45);
     left: calc(var(--sidebar-w));
     right: 12px;
     bottom: var(--player-h);
-    border-radius: 40px;
+    /* Match .main-column's 34px radius exactly: the player is sized to
+       sit precisely on top of the column, and a larger radius bows its
+       corners inward past the column's curve, leaving crescents of the
+       page behind showing at all four corners. */
+    border-radius: 34px;
   }
 }
 
@@ -11575,7 +11579,7 @@ a:focus-visible,
   .lib-row,
   .pl-link { width: 40px; height: 40px; }
   .sidebar-pin-empty { display: none; }
-  .fs-player { top: 6px; left: var(--sidebar-w); right: 8px; border-radius: 28px; }
+  .fs-player { top: 6px; left: var(--sidebar-w); right: 12px; border-radius: 34px; }
   .right-panel { border-radius: 26px; }
 }
 
