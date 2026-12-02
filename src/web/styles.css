@@ -11145,6 +11145,14 @@ html[data-theme="light"] .stats-persona-pill { background: var(--accent); color:
   html[data-theme="light"] .topbar {
     background: var(--bg);
     border-bottom: 0;
+    /* The app shells run edge-to-edge, so the bar must pad past the
+       status bar / notch. The grove base .topbar rule above pins a fixed
+       height and desktop padding at every width and silently dropped the
+       safe-area inset the older mobile layer had, leaving the search bar
+       up under the clock. Grow the bar by the inset instead. */
+    height: auto;
+    min-height: var(--topbar-h);
+    padding-top: calc(12px + var(--safe-top, env(safe-area-inset-top, 0px)));
   }
   .main-view { padding-left: 18px; padding-right: 18px; }
   .user-pill { background: transparent; padding: 0; }
