@@ -254,10 +254,13 @@ pub fn render_share_html(
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta name="theme-color" content="#1ed760" />
+  <meta name="theme-color" content="#1c1f19" />
   <title>{esc_page_title} — Beatlab</title>
   <link rel="icon" type="image/svg+xml" href="/web/favicon.svg" />
   <link rel="apple-touch-icon" sizes="180x180" href="/web/apple-touch-icon.png" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght,SOFT@9..144,400..800,50..100&family=Figtree:wght@400;500;600;700;800&display=swap" />
 
   <meta property="og:site_name" content="Beatlab" />
   <meta property="og:type" content="{og_type}" />
@@ -275,25 +278,70 @@ pub fn render_share_html(
   <link rel="alternate" type="application/json+oembed" href="{esc_oembed}" title="{esc_og_title}" />
 {media_meta_tags}
   <style>
+    /* Same design tokens as the app's grove layer in styles.css: Night
+       Garden by default, Paper when the visitor's system is in light mode
+       (a share page has no signed-in theme to read). Flat fills only. */
     :root {{
-      --bg: #0c0e13;
-      --surface: #12151c;
-      --surface-2: #191d26;
-      --surface-3: #222733;
-      --border: #232834;
-      --border-bright: #343b4c;
-      --text: #f3f5f8;
-      --text-muted: #98a2b3;
-      --text-dim: #6b7485;
-      --accent: #1ed760;
-      --accent-hover: #2be66f;
-      --accent-blue: #38bdf8;
-      --font: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --canvas: #141612;
+      --bg: #1c1f19;
+      --surface: #252920;
+      --surface-2: #2e3329;
+      --surface-3: #3a4034;
+      --surface-hover: #2a2e25;
+      --elevated: #262a22;
+      --border: #2c3127;
+      --border-bright: #434a3c;
+      --text: #f1eadb;
+      --text-muted: #b5ae9a;
+      --text-dim: #847f6d;
+      --accent: #e8845c;
+      --accent-hover: #f29b77;
+      --accent-rgb: 232 132 92;
+      --accent-soft: rgb(232 132 92 / 0.14);
+      --on-accent: #2a1a12;
+      --accent-blue: #8db6cf;
+      --sage: #93b087;
+      --mustard: #e6b450;
+      --danger: #ef7f73;
+      --radius: 18px;
+      --radius-lg: 28px;
+      --leaf: 26px 8px 26px 8px;
+      --leaf-sm: 14px 5px 14px 5px;
+      --pebble: 46% 54% 52% 48% / 52% 46% 54% 48%;
+      --font: "Figtree", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --font-display: "Fraunces", "Iowan Old Style", Georgia, serif;
+      color-scheme: dark;
+    }}
+    @media (prefers-color-scheme: light) {{
+      :root {{
+        --canvas: #e9e1d1;
+        --bg: #f6f0e4;
+        --surface: #eee6d6;
+        --surface-2: #e5dcc9;
+        --surface-3: #d8ccb3;
+        --surface-hover: #ede4d3;
+        --elevated: #fbf7ef;
+        --border: #e3d9c6;
+        --border-bright: #cfc2a7;
+        --text: #2a2b22;
+        --text-muted: #686453;
+        --text-dim: #99927c;
+        --accent: #d35f3a;
+        --accent-hover: #ba4e2b;
+        --accent-rgb: 211 95 58;
+        --accent-soft: rgb(211 95 58 / 0.12);
+        --on-accent: #fff8ee;
+        --accent-blue: #4f7fa0;
+        --sage: #7f9e72;
+        --mustard: #e0a93a;
+        --danger: #c0443b;
+        color-scheme: light;
+      }}
     }}
     * {{ box-sizing: border-box; margin: 0; padding: 0; }}
     html, body {{
       min-height: 100%;
-      background: var(--bg);
+      background: var(--canvas);
       color: var(--text);
       font-family: var(--font);
       font-size: 14px;
@@ -323,17 +371,19 @@ pub fn render_share_html(
       gap: 12px;
       flex-wrap: wrap;
       padding: 10px 14px;
-      background: var(--surface);
+      background: var(--bg);
       border: 1px solid var(--border);
-      border-radius: 6px;
+      border-radius: var(--radius-lg);
     }}
     .brand {{
       display: inline-flex;
       align-items: center;
       gap: 10px;
-      font-weight: 800;
-      font-size: 17px;
-      letter-spacing: -0.02em;
+      font-family: var(--font-display);
+      font-variation-settings: "SOFT" 100;
+      font-weight: 600;
+      font-size: 19px;
+      letter-spacing: -0.01em;
     }}
     .brand svg {{ width: 28px; height: 28px; display: block; }}
     .topbar-right {{
@@ -344,10 +394,10 @@ pub fn render_share_html(
     }}
     .btn-primary {{
       background: var(--accent);
-      color: #06120b;
+      color: var(--on-accent);
       font-weight: 700;
       padding: 8px 16px;
-      border-radius: 6px;
+      border-radius: 999px;
       display: inline-flex;
       align-items: center;
       justify-content: center;
@@ -364,7 +414,7 @@ pub fn render_share_html(
       color: var(--text);
       font-weight: 600;
       padding: 8px 14px;
-      border-radius: 6px;
+      border-radius: 999px;
       display: inline-flex;
       align-items: center;
       justify-content: center;
@@ -379,7 +429,7 @@ pub fn render_share_html(
       align-items: center;
       gap: 7px;
       padding: 4px 11px 4px 5px;
-      border-radius: 6px;
+      border-radius: 999px;
       background: var(--surface-2);
       border: 1px solid var(--border);
       font-size: 13px;
@@ -388,9 +438,9 @@ pub fn render_share_html(
     .avatar-dot {{
       width: 24px;
       height: 24px;
-      border-radius: 4px;
+      border-radius: var(--pebble);
       background: var(--accent);
-      color: #06120b;
+      color: var(--on-accent);
       font-weight: 800;
       font-size: 12px;
       display: grid;
@@ -405,9 +455,9 @@ pub fn render_share_html(
     }}
 
     .player-card {{
-      background: var(--surface);
+      background: var(--bg);
       border: 1px solid var(--border);
-      border-radius: 6px;
+      border-radius: 36px 36px 36px 14px;
       padding: 22px;
       display: grid;
       grid-template-columns: 248px minmax(0, 1fr);
@@ -418,7 +468,7 @@ pub fn render_share_html(
       position: relative;
       width: 100%;
       aspect-ratio: 1 / 1;
-      border-radius: 6px;
+      border-radius: var(--leaf);
       overflow: hidden;
       border: 1px solid var(--border);
       background: var(--surface-2);
@@ -440,7 +490,7 @@ pub fn render_share_html(
       font-weight: 700;
       letter-spacing: 0.04em;
       padding: 3px 8px;
-      border-radius: 4px;
+      border-radius: 999px;
     }}
 
     .meta-col {{
@@ -467,9 +517,11 @@ pub fn render_share_html(
       color: var(--text-muted);
     }}
     .track-title {{
-      font-size: clamp(22px, 3.6vw, 32px);
-      font-weight: 800;
-      letter-spacing: -0.03em;
+      font-family: var(--font-display);
+      font-variation-settings: "SOFT" 100;
+      font-size: clamp(24px, 3.6vw, 34px);
+      font-weight: 600;
+      letter-spacing: -0.015em;
       line-height: 1.12;
       overflow-wrap: anywhere;
     }}
@@ -488,20 +540,20 @@ pub fn render_share_html(
       font-size: 11px;
       font-weight: 700;
       padding: 3px 9px;
-      border-radius: 6px;
+      border-radius: 999px;
       background: var(--surface-2);
       border: 1px solid var(--border);
       color: var(--text-muted);
     }}
     .badge.quality {{
-      background: rgba(56, 189, 248, 0.14);
-      border-color: rgba(56, 189, 248, 0.3);
+      background: rgb(141 182 207 / 0.18);
+      border-color: rgb(141 182 207 / 0.35);
       color: var(--accent-blue);
     }}
     .badge.quality.lossless {{
-      background: rgba(245, 158, 11, 0.16);
-      border-color: rgba(245, 158, 11, 0.35);
-      color: #fbbf24;
+      background: rgb(230 180 80 / 0.16);
+      border-color: rgb(230 180 80 / 0.38);
+      color: var(--mustard);
     }}
 
     .transport-block {{
@@ -510,9 +562,9 @@ pub fn render_share_html(
       gap: 10px;
       margin-top: 4px;
       padding: 14px 16px;
-      background: var(--surface-2);
+      background: var(--surface);
       border: 1px solid var(--border);
-      border-radius: 6px;
+      border-radius: 24px;
     }}
     .progress-row {{
       display: flex;
@@ -550,9 +602,9 @@ pub fn render_share_html(
     .play-main {{
       width: 48px;
       height: 48px;
-      border-radius: 50%;
+      border-radius: var(--pebble);
       background: var(--accent);
-      color: #06120b;
+      color: var(--on-accent);
       display: inline-flex;
       align-items: center;
       justify-content: center;
@@ -564,7 +616,7 @@ pub fn render_share_html(
     .icon-btn {{
       width: 36px;
       height: 36px;
-      border-radius: 8px;
+      border-radius: 50%;
       display: inline-flex;
       align-items: center;
       justify-content: center;
@@ -589,9 +641,9 @@ pub fn render_share_html(
     }}
 
     .card-panel {{
-      background: var(--surface);
+      background: var(--bg);
       border: 1px solid var(--border);
-      border-radius: 6px;
+      border-radius: var(--radius-lg);
       padding: 18px 20px;
     }}
     .panel-head {{
@@ -602,7 +654,7 @@ pub fn render_share_html(
       flex-wrap: wrap;
       margin-bottom: 12px;
     }}
-    .panel-head h2 {{ font-size: 17px; font-weight: 700; }}
+    .panel-head h2 {{ font-family: var(--font-display); font-variation-settings: "SOFT" 100; font-size: 19px; font-weight: 600; }}
     .panel-sub {{ font-size: 12.5px; color: var(--text-muted); }}
 
     .track-list {{
@@ -616,15 +668,15 @@ pub fn render_share_html(
       align-items: center;
       gap: 12px;
       padding: 8px 10px;
-      border-radius: 8px;
+      border-radius: 14px;
       border: 1px solid transparent;
       cursor: pointer;
       transition: background 0.13s, border-color 0.13s;
     }}
-    .t-row:hover {{ background: rgba(255,255,255,0.04); }}
+    .t-row:hover {{ background: var(--surface-hover); }}
     .t-row.playing {{
-      background: rgba(30, 215, 96, 0.1);
-      border-color: rgba(30, 215, 96, 0.28);
+      background: var(--accent-soft);
+      border-color: rgb(var(--accent-rgb) / 0.28);
     }}
     .t-row.playing .t-title {{ color: var(--accent); }}
     .t-idx {{
@@ -642,7 +694,7 @@ pub fn render_share_html(
     .t-main img {{
       width: 40px;
       height: 40px;
-      border-radius: 6px;
+      border-radius: var(--leaf-sm);
       object-fit: cover;
       flex-shrink: 0;
       background: var(--surface-2);
@@ -680,15 +732,15 @@ pub fn render_share_html(
       font-size: 14.5px;
       color: var(--text-dim);
       padding: 4px 8px;
-      border-radius: 6px;
+      border-radius: 12px;
     }}
     .lyric-line.synced {{ cursor: pointer; }}
     .lyric-line.synced:hover {{ background: var(--surface-2); color: var(--text-muted); }}
     .lyric-line.active {{
-      color: #fff;
+      color: var(--text);
       font-weight: 700;
       font-size: 15.5px;
-      background: rgba(30, 215, 96, 0.14);
+      background: var(--accent-soft);
     }}
 
     .cta-banner {{
@@ -698,12 +750,12 @@ pub fn render_share_html(
       gap: 16px;
       flex-wrap: wrap;
       padding: 18px 22px;
-      background: var(--surface);
+      background: var(--bg);
       border: 1px solid var(--border-bright);
-      border-left: 3px solid var(--accent);
-      border-radius: 6px;
+      border-left: 4px solid var(--accent);
+      border-radius: 36px 36px 36px 14px;
     }}
-    .cta-banner h3 {{ font-size: 17px; font-weight: 800; margin-bottom: 3px; }}
+    .cta-banner h3 {{ font-family: var(--font-display); font-variation-settings: "SOFT" 100; font-size: 19px; font-weight: 600; margin-bottom: 3px; }}
     .cta-banner p {{ font-size: 13px; color: var(--text-muted); }}
     .cta-actions {{ display: flex; gap: 10px; flex-wrap: wrap; }}
 
@@ -711,7 +763,7 @@ pub fn render_share_html(
       position: fixed;
       inset: 0;
       z-index: 200;
-      background: rgba(0, 0, 0, 0.72);
+      background: rgb(20 22 18 / 0.62);
       display: grid;
       place-items: center;
       padding: 16px;
@@ -719,9 +771,9 @@ pub fn render_share_html(
     .modal-box {{
       width: 100%;
       max-width: 400px;
-      background: var(--surface);
-      border: 1px solid var(--border-bright);
-      border-radius: 6px;
+      background: var(--elevated);
+      border: 1.5px solid var(--border-bright);
+      border-radius: 36px 36px 36px 14px;
       padding: 24px;
       display: flex;
       flex-direction: column;
@@ -732,7 +784,7 @@ pub fn render_share_html(
       align-items: center;
       justify-content: space-between;
     }}
-    .modal-head h3 {{ font-size: 18px; font-weight: 800; }}
+    .modal-head h3 {{ font-family: var(--font-display); font-variation-settings: "SOFT" 100; font-size: 20px; font-weight: 600; }}
     .auth-form {{ display: flex; flex-direction: column; gap: 12px; }}
     .auth-form label {{
       display: flex;
@@ -744,20 +796,20 @@ pub fn render_share_html(
     }}
     .auth-form input {{
       width: 100%;
-      background: var(--bg);
-      border: 1px solid var(--border);
-      border-radius: 6px;
+      background: var(--surface);
+      border: 2px solid transparent;
+      border-radius: 16px;
       padding: 10px 12px;
       font-size: 14px;
       outline: none;
     }}
     .auth-form input:focus {{ border-color: var(--accent); }}
     .auth-err {{
-      background: rgba(244, 63, 94, 0.14);
-      border: 1px solid rgba(244, 63, 94, 0.35);
-      color: #fda4af;
+      background: rgb(239 127 115 / 0.14);
+      border: 1px solid rgb(239 127 115 / 0.35);
+      color: var(--danger);
       padding: 8px 10px;
-      border-radius: 6px;
+      border-radius: 12px;
       font-size: 12.5px;
     }}
     .auth-form input.auth-hp {{
@@ -775,19 +827,19 @@ pub fn render_share_html(
     }}
     .auth-captcha {{
       position: relative;
-      background: var(--bg);
+      background: var(--surface);
       border: 1px solid var(--border);
-      border-radius: 6px;
+      border-radius: 18px;
       overflow: hidden;
       transition: border-color 0.16s ease, background 0.16s ease;
     }}
     .auth-captcha:hover {{ border-color: var(--border-bright); }}
     .auth-captcha[data-state="interactive"] {{
-      border-color: rgba(30, 215, 96, 0.5);
+      border-color: rgb(var(--accent-rgb) / 0.55);
       background: var(--surface-2);
     }}
-    .auth-captcha[data-state="verified"] {{ border-color: rgba(30, 215, 96, 0.42); }}
-    .auth-captcha[data-state="error"] {{ border-color: rgba(244, 63, 94, 0.45); }}
+    .auth-captcha[data-state="verified"] {{ border-color: rgb(var(--accent-rgb) / 0.45); }}
+    .auth-captcha[data-state="error"] {{ border-color: rgb(239 127 115 / 0.45); }}
     .auth-captcha-btn {{
       width: 100%;
       display: flex;
@@ -802,7 +854,7 @@ pub fn render_share_html(
     .auth-captcha-btn:focus-visible {{
       outline: 2px solid var(--accent);
       outline-offset: -2px;
-      border-radius: 6px;
+      border-radius: 18px;
     }}
     .auth-captcha-indicator {{
       position: relative;
@@ -849,7 +901,7 @@ pub fn render_share_html(
     .auth-captcha[data-state="verified"] .auth-captcha-indicator {{
       border-radius: 50%;
       background: var(--accent);
-      color: #04120a;
+      color: var(--on-accent);
     }}
     .auth-captcha[data-state="verified"] .auth-captcha-check {{
       display: block;
@@ -860,7 +912,7 @@ pub fn render_share_html(
       display: block;
       width: 20px;
       height: 20px;
-      color: #f43f5e;
+      color: var(--danger);
     }}
     .auth-captcha-copy {{
       display: flex;
@@ -883,7 +935,7 @@ pub fn render_share_html(
       overflow: hidden;
       text-overflow: ellipsis;
     }}
-    .auth-captcha[data-state="error"] .auth-captcha-sub {{ color: #fda4af; }}
+    .auth-captcha[data-state="error"] .auth-captcha-sub {{ color: var(--danger); }}
     .auth-captcha-brand {{
       display: flex;
       flex-direction: column;
@@ -942,7 +994,7 @@ pub fn render_share_html(
       border: 1px solid var(--border-bright);
       color: var(--bg);
       padding: 9px 18px;
-      border-radius: 6px;
+      border-radius: 999px;
       font-size: 13px;
       font-weight: 700;
     }}
@@ -971,7 +1023,7 @@ pub fn render_share_html(
   <div class="shell">
     <header class="topbar">
       <a class="brand" href="/">
-        <svg viewBox="0 0 32 32" fill="none"><circle cx="16" cy="16" r="15" fill="#1ed760"/><path d="M12 10.5v11l9-5.5-9-5.5z" fill="#08120c"/></svg>
+        <svg viewBox="0 0 32 32" fill="none"><path d="M16.6 2.4c6.9.1 12.6 5 12.9 11.8.4 7.6-5.1 15-13.1 15.4C8.7 30 2.5 24.6 2.5 16.9 2.5 8.7 8.9 2.3 16.6 2.4z" fill="#d35f3a"/><path d="M10.6 14.2v4.4M15.8 10.4v12.2M21 12.6v7.4" stroke="#fbf4e8" stroke-width="2.9" stroke-linecap="round"/></svg>
         <span>Beatlab</span>
       </a>
       <div id="topbar-auth" class="topbar-right">
@@ -1668,7 +1720,7 @@ pub fn render_share_html(
         c.height = 16;
         const ctx = c.getContext && c.getContext('2d');
         if (!ctx) return false;
-        ctx.fillStyle = '#1ed760';
+        ctx.fillStyle = '#e8845c';
         ctx.fillRect(2, 2, 12, 12);
         const data = ctx.getImageData(4, 4, 1, 1).data;
         return data && data.length === 4 && data[3] > 0;
@@ -2256,21 +2308,45 @@ pub fn render_embed_html(origin: &str, share: &ShareRecord, tracks: &[Track]) ->
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>{esc_title} — Beatlab</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght,SOFT@9..144,400..800,50..100&family=Figtree:wght@400;500;600;700;800&display=swap" />
   <style>
+    /* Grove tokens, same as the share landing page: Night Garden, with
+       Paper when the embedding system is in light mode. */
+    :root {{
+      --bg: #1c1f19; --surface: #252920; --surface-2: #2e3329;
+      --border: #2c3127; --border-bright: #434a3c;
+      --text: #f1eadb; --text-muted: #b5ae9a;
+      --accent: #e8845c; --accent-hover: #f29b77; --on-accent: #2a1a12;
+      --leaf: 26px 8px 26px 8px;
+      --pebble: 46% 54% 52% 48% / 52% 46% 54% 48%;
+      color-scheme: dark;
+    }}
+    @media (prefers-color-scheme: light) {{
+      :root {{
+        --bg: #f6f0e4; --surface: #eee6d6; --surface-2: #e5dcc9;
+        --border: #e3d9c6; --border-bright: #cfc2a7;
+        --text: #2a2b22; --text-muted: #686453;
+        --accent: #d35f3a; --accent-hover: #ba4e2b; --on-accent: #fff8ee;
+        color-scheme: light;
+      }}
+    }}
     * {{ box-sizing: border-box; margin: 0; padding: 0; }}
-    html, body {{ height: 100%; background: #0c0e13; color: #f3f5f8; font-family: system-ui, -apple-system, sans-serif; overflow: hidden; }}
-    .wrap {{ height: 100%; display: flex; align-items: center; gap: 14px; padding: 12px 14px; background: #12151c; border: 1px solid #232834; }}
-    .art {{ width: 104px; height: 104px; border-radius: 6px; object-fit: cover; flex-shrink: 0; background: #191d26; border: 1px solid #232834; }}
+    html, body {{ height: 100%; background: var(--bg); color: var(--text); font-family: "Figtree", system-ui, -apple-system, sans-serif; overflow: hidden; }}
+    .wrap {{ height: 100%; display: flex; align-items: center; gap: 14px; padding: 12px 14px; background: var(--bg); border: 1px solid var(--border); }}
+    .art {{ width: 104px; height: 104px; border-radius: var(--leaf); object-fit: cover; flex-shrink: 0; background: var(--surface-2); border: 1px solid var(--border); }}
     .body {{ flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 8px; }}
     .head {{ display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }}
-    .title {{ font-size: 15px; font-weight: 800; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
-    .sub {{ font-size: 12.5px; color: #98a2b3; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
-    .open {{ font-size: 11px; font-weight: 700; color: #1ed760; text-decoration: none; flex-shrink: 0; padding: 3px 8px; border-radius: 4px; background: #191d26; border: 1px solid #343b4c; }}
+    .title {{ font-family: "Fraunces", "Iowan Old Style", Georgia, serif; font-variation-settings: "SOFT" 100; font-size: 16px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
+    .sub {{ font-size: 12.5px; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
+    .open {{ font-size: 11px; font-weight: 700; color: var(--accent); text-decoration: none; flex-shrink: 0; padding: 3px 9px; border-radius: 999px; background: var(--surface-2); border: 1px solid var(--border-bright); }}
     .ctrl {{ display: flex; align-items: center; gap: 10px; }}
-    .play {{ width: 38px; height: 38px; border-radius: 50%; border: none; background: #1ed760; color: #06120b; display: grid; place-items: center; cursor: pointer; flex-shrink: 0; }}
+    .play {{ width: 38px; height: 38px; border-radius: var(--pebble); border: none; background: var(--accent); color: var(--on-accent); display: grid; place-items: center; cursor: pointer; flex-shrink: 0; }}
+    .play:hover {{ background: var(--accent-hover); }}
     .play svg {{ width: 18px; height: 18px; display: block; }}
-    .seek {{ flex: 1; accent-color: #1ed760; cursor: pointer; min-width: 0; }}
-    .time {{ font-size: 11px; color: #98a2b3; font-variant-numeric: tabular-nums; flex-shrink: 0; }}
+    .seek {{ flex: 1; accent-color: var(--accent); cursor: pointer; min-width: 0; }}
+    .time {{ font-size: 11px; color: var(--text-muted); font-variant-numeric: tabular-nums; flex-shrink: 0; }}
   </style>
 </head>
 <body>
@@ -2328,14 +2404,20 @@ pub fn render_share_not_found_html() -> String {
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta name="theme-color" content="#0c0e13" />
+  <meta name="theme-color" content="#1c1f19" />
   <title>Share Not Found — Beatlab</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght,SOFT@9..144,400..800,50..100&family=Figtree:wght@400;500;600;700;800&display=swap" />
   <style>
-    body { margin:0; min-height:100vh; background:#0c0e13; color:#f3f5f8; font-family:system-ui,-apple-system,sans-serif; display:grid; place-items:center; padding:20px; }
-    .box { max-width:420px; text-align:center; background:#12151c; border:1px solid #232834; border-radius:14px; padding:32px 24px; }
-    h1 { font-size:22px; margin-bottom:8px; }
-    p { color:#98a2b3; font-size:14px; margin-bottom:20px; }
-    a { display:inline-block; background:#1ed760; color:#06120b; font-weight:700; padding:10px 20px; border-radius:8px; text-decoration:none; }
+    :root { --canvas:#141612; --bg:#1c1f19; --border-bright:#434a3c; --text:#f1eadb; --text-muted:#b5ae9a; --accent:#e8845c; --accent-hover:#f29b77; --on-accent:#2a1a12; color-scheme:dark; }
+    @media (prefers-color-scheme: light) { :root { --canvas:#e9e1d1; --bg:#f6f0e4; --border-bright:#cfc2a7; --text:#2a2b22; --text-muted:#686453; --accent:#d35f3a; --accent-hover:#ba4e2b; --on-accent:#fff8ee; color-scheme:light; } }
+    body { margin:0; min-height:100vh; background:var(--canvas); color:var(--text); font-family:"Figtree",system-ui,-apple-system,sans-serif; display:grid; place-items:center; padding:20px; }
+    .box { max-width:420px; text-align:center; background:var(--bg); border:1.5px solid var(--border-bright); border-radius:36px 36px 36px 14px; padding:32px 24px; }
+    h1 { font-family:"Fraunces","Iowan Old Style",Georgia,serif; font-variation-settings:"SOFT" 100; font-size:24px; font-weight:600; margin-bottom:8px; }
+    p { color:var(--text-muted); font-size:14px; margin-bottom:20px; }
+    a { display:inline-block; background:var(--accent); color:var(--on-accent); font-weight:700; padding:10px 20px; border-radius:999px; text-decoration:none; }
+    a:hover { background:var(--accent-hover); }
   </style>
 </head>
 <body>
