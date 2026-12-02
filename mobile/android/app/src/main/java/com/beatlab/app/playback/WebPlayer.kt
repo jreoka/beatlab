@@ -34,6 +34,12 @@ class WebPlayer : SimpleBasePlayer(Looper.getMainLooper()) {
     /** Called just before playback is asked to start (the service starts watching for headphone/car disconnects here). */
     var onPlayRequested: (() -> Unit)? = null
 
+    /** When the current play request was made, for [giveUpPlay]. */
+    private var playRequestedAt = 0L
+
+    /** Play was asked for and the page hasn't confirmed it yet. */
+    val isStarting: Boolean get() = wantPlaying == true && !web.playing
+
     private val listener: (WebPlayerState) -> Unit = { s ->
         web = s
         if (wantPlaying == s.playing) {
@@ -59,7 +65,14 @@ class WebPlayer : SimpleBasePlayer(Looper.getMainLooper()) {
      * Stop claiming to play if the page never confirmed. Otherwise the car and
      * lock screen keep moving the progress bar over silence.
      */
-    private val giveUpPlay = Runnable {
+    private val giveUpPlay: Runnable = Runnable {
+        // The page itself may still be loading (the app was started in the
+        // background by the car): give that longer before giving up.
+        val waited = System.currentTimeMillis() - playRequestedAt
+        if (wantPlaying == true && !web.hasTrack && waited < LOAD_TIMEOUT_MS) {
+            main.postDelayed(giveUpPlay, LOAD_TIMEOUT_MS - waited)
+            return@Runnable
+        }
         if (wantPlaying == true && !web.playing) {
             PlaybackLog.log("player", "page never started playing; showing paused")
             wantPlaying = null
@@ -68,6 +81,7 @@ class WebPlayer : SimpleBasePlayer(Looper.getMainLooper()) {
     }
 
     private fun expectPlaying() {
+        playRequestedAt = System.currentTimeMillis()
         main.removeCallbacks(retryPlay)
         main.removeCallbacks(giveUpPlay)
         main.postDelayed(retryPlay, RETRY_PLAY_MS)
@@ -80,8 +94,31 @@ class WebPlayer : SimpleBasePlayer(Looper.getMainLooper()) {
     private val prevUid = Any()
     private val nextUid = Any()
 
+    private val startingUid = Any()
+
     init {
         WebHost.addListener(listener)
+    }
+
+    /**
+     * A controller (Android Auto, headset, lock screen) asked to play and the
+     * service is about to work out what (which may need the network). Show
+     * "playing / loading" right away instead of idle.
+     *
+     * This matters with the phone locked: Media3 only promotes the service to
+     * a foreground service once the player says it is playing or buffering.
+     * Until then a locked phone in Doze gives the app no network, so the page
+     * could never load the song that would have reported "playing". Android
+     * only allows that promotion for a short while after the button press, so
+     * it has to happen now, not when the stream finally arrives.
+     */
+    fun prepareToPlay() {
+        if (web.playing) return
+        PlaybackLog.log("player", "play requested (page ${if (web.hasTrack) "has a track" else "not ready yet"})")
+        wantPlaying = true
+        onPlayRequested?.invoke()
+        expectPlaying()
+        invalidateState()
     }
 
     override fun getState(): State {
@@ -110,6 +147,27 @@ class WebPlayer : SimpleBasePlayer(Looper.getMainLooper()) {
             .build()
 
         val builder = State.Builder().setAvailableCommands(commands)
+        if (!s.hasTrack && wantPlaying == true) {
+            // Asked to play before the page has a track (still loading in the
+            // background): a placeholder in "buffering", see [prepareToPlay].
+            val metadata = MediaMetadata.Builder()
+                .setTitle("Beatlab")
+                .setArtist("Starting…")
+                .setIsPlayable(true)
+                .setIsBrowsable(false)
+                .setMediaType(MediaMetadata.MEDIA_TYPE_MUSIC)
+                .build()
+            val starting = MediaItemData.Builder(startingUid)
+                .setMediaItem(MediaItem.Builder().setMediaId("starting").setMediaMetadata(metadata).build())
+                .setMediaMetadata(metadata)
+                .build()
+            return builder
+                .setPlaylist(listOf(starting))
+                .setCurrentMediaItemIndex(0)
+                .setPlaybackState(STATE_BUFFERING)
+                .setPlayWhenReady(true, PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST)
+                .build()
+        }
         if (!s.hasTrack) {
             return builder
                 .setPlaybackState(STATE_IDLE)
@@ -162,6 +220,7 @@ class WebPlayer : SimpleBasePlayer(Looper.getMainLooper()) {
             WebHost.play()
             expectPlaying()
         } else {
+            playRequestedAt = 0
             main.removeCallbacks(retryPlay)
             main.removeCallbacks(giveUpPlay)
             WebHost.pause()
@@ -188,6 +247,7 @@ class WebPlayer : SimpleBasePlayer(Looper.getMainLooper()) {
             onPlayRequested?.invoke()
             WebHost.playTracks(tracks.map { it.json }, idx)
             wantPlaying = true
+            playRequestedAt = System.currentTimeMillis()
             main.removeCallbacks(retryPlay)
             main.removeCallbacks(giveUpPlay)
             // Starting a new list takes longer (the stream has to resolve); no early retry.
@@ -225,5 +285,7 @@ class WebPlayer : SimpleBasePlayer(Looper.getMainLooper()) {
     private companion object {
         const val RETRY_PLAY_MS = 4_000L
         const val GIVE_UP_PLAY_MS = 12_000L
+        /** How long play may wait for the page itself to load before showing paused. */
+        const val LOAD_TIMEOUT_MS = 60_000L
     }
 }

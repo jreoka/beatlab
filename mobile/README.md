@@ -89,6 +89,15 @@ The app must not request focus as well: the two would take it from each other
 and pause every song as soon as it starts. `playback/BecomingNoisy.kt` only
 pauses playback when headphones or the car disconnect.
 
+**Playing with the phone locked:** a locked phone in Doze gives apps no
+network unless they run a foreground service, and Media3 only starts one when
+the player says it's playing or buffering. So when play is pressed in the car
+before the web player has a track, `WebPlayer` reports a "Starting…"
+placeholder in the buffering state straight away, before any network call.
+That promotes the service to the foreground while Android still allows it
+(just after the button press), and the page and stream can then load without
+unlocking the phone.
+
 **Playback log:** long-press the app icon → *Share playback log* to send a
 timeline of what the player, audio focus and Android were doing. It's useful
 when playback misbehaves in the car or with the screen locked.

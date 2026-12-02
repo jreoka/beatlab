@@ -51,6 +51,8 @@ object WebHost {
     private var context: MutableContextWrapper? = null
     private var webView: WebView? = null
     private var pageReady = false
+    /** The last page load failed (e.g. no network while the phone was dozing). */
+    private var loadFailed = false
     private val pending = ArrayList<String>()
 
     var state = WebPlayerState()
@@ -165,7 +167,18 @@ object WebHost {
     private fun run(js: String) {
         main.post {
             val wv = webView
-            if (wv == null || !pageReady) pending += js else wv.evaluateJavascript(js, null)
+            if (wv == null || !pageReady) {
+                pending += js
+                // The car started the app while the phone had no network and
+                // the page never loaded: try again now that it's wanted.
+                if (wv != null && loadFailed) {
+                    PlaybackLog.log("web", "page load had failed; reloading")
+                    loadFailed = false
+                    wv.loadUrl("$ORIGIN/")
+                }
+            } else {
+                wv.evaluateJavascript(js, null)
+            }
         }
     }
 
@@ -180,6 +193,7 @@ object WebHost {
         }
         if (!pageReady) {
             pageReady = true
+            loadFailed = false
             pending.forEach { webView?.evaluateJavascript(it, null) }
             pending.clear()
         }
@@ -234,6 +248,12 @@ object WebHost {
 
         override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
             pageReady = false
+        }
+
+        override fun onReceivedError(view: WebView, request: WebResourceRequest, error: android.webkit.WebResourceError) {
+            if (!request.isForMainFrame) return
+            loadFailed = true
+            PlaybackLog.log("web", "page load failed: ${error.errorCode} ${error.description}")
         }
 
         override fun onPageCommitVisible(view: WebView, url: String?) {

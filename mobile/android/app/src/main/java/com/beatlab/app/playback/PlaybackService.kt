@@ -64,7 +64,7 @@ class PlaybackService : MediaLibraryService() {
     private val stateListener: (WebPlayerState) -> Unit = { s ->
         if (pendingLike?.let { it.first != s.trackId || it.second == s.liked } == true) pendingLike = null
         updateButtons(s)
-        updateLocks(s.playing || s.buffering)
+        updateLocks(s.playing || s.buffering || player.isStarting)
         noisy.onWebState(s.playing || s.buffering)
     }
 
@@ -80,7 +80,11 @@ class PlaybackService : MediaLibraryService() {
         WebHost.ensure(this)
         noisy = BecomingNoisy(this)
         player = WebPlayer()
-        player.onPlayRequested = { noisy.onPlaying() }
+        player.onPlayRequested = {
+            noisy.onPlaying()
+            // Keep the CPU and Wi-Fi up while the page loads and the stream starts.
+            updateLocks(true)
+        }
 
         val openApp = PendingIntent.getActivity(
             this, 0, Intent(this, MainActivity::class.java),
@@ -254,6 +258,8 @@ class PlaybackService : MediaLibraryService() {
             mediaSession: MediaSession,
             controller: MediaSession.ControllerInfo,
         ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> = scope.future {
+            // Before any network call: see WebPlayer.prepareToPlay.
+            player.prepareToPlay()
             check(Api.isSignedIn) { "Not signed in" }
             val key = listOf("librecent", "quick").firstOrNull {
                 runCatching { Catalog.tracks(it, refresh = true) }.getOrDefault(emptyList()).isNotEmpty()
@@ -358,6 +364,8 @@ class PlaybackService : MediaLibraryService() {
             startIndex: Int,
             startPositionMs: Long,
         ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> = scope.future {
+            // Before any network call: see WebPlayer.prepareToPlay.
+            player.prepareToPlay()
             val single = mediaItems.singleOrNull()
             val parsed = single?.let { Catalog.parseTrackId(it.mediaId) }
             val voiceQuery = single?.requestMetadata?.searchQuery
