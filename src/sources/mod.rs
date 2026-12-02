@@ -583,6 +583,47 @@ pub fn disambiguate_batch_tracks(
         }
     }
 
+    // Album ownership, learned only from Deezer-linked tracks in the batch
+    // (carrying a Deezer track or album ID): a name-only stamp must not be
+    // able to corroborate itself, and an album with two Deezer owners is
+    // poisoned so it corroborates nothing.
+    let mut album_owner: std::collections::HashMap<String, Option<String>> =
+        std::collections::HashMap::new();
+    let mut id_name: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for ar in known_artists {
+        if !ar.deezer_id.is_empty() {
+            let pa = crate::models::primary_artist(&ar.name);
+            let name = if pa.is_empty() { ar.name.trim() } else { &pa };
+            id_name
+                .entry(ar.deezer_id.clone())
+                .or_insert_with(|| name.to_string());
+        }
+    }
+    for t in tracks.iter() {
+        let Some(dz_id) = t.deezer_artist_id() else {
+            continue;
+        };
+        let pa = crate::models::primary_artist(&t.artist);
+        let name = if pa.is_empty() { t.artist.trim() } else { &pa };
+        id_name.entry(dz_id.clone()).or_insert_with(|| name.to_string());
+        if t.deezer_track_id().is_none() && t.deezer_album_id().is_none() {
+            continue;
+        }
+        let alb = crate::models::strip_release_tags(&t.album);
+        let key = crate::models::slug(alb.trim());
+        if key.is_empty() {
+            continue;
+        }
+        album_owner
+            .entry(key)
+            .and_modify(|cur| {
+                if cur.as_deref() != Some(dz_id.as_str()) {
+                    *cur = None;
+                }
+            })
+            .or_insert_with(|| Some(dz_id.clone()));
+    }
+
     for t in tracks.iter_mut() {
         if t.deezer_artist_id().is_some() {
             continue;
@@ -596,6 +637,26 @@ pub fn disambiguate_batch_tracks(
         let pa = crate::models::primary_artist(&t.artist);
         if pa.is_empty() {
             continue;
+        }
+        // Album corroboration beats the bare-name match below: when this
+        // track's album is firmly owned by a Deezer artist whose name is a
+        // long/short form of the credit ("Lilas" on Lilas Ikuta's "Laugh"),
+        // the track belongs to the album's artist, not to whichever artist
+        // happens to own the short name alone.
+        {
+            let alb = crate::models::strip_release_tags(&t.album);
+            let key = crate::models::slug(alb.trim());
+            if !key.is_empty() {
+                if let Some(Some(owner)) = album_owner.get(&key) {
+                    if let Some(oname) = id_name.get(owner) {
+                        if crate::models::artist_names_related(&pa, oname) {
+                            let owner = owner.clone();
+                            t.set_deezer_artist_id(&owner);
+                            continue;
+                        }
+                    }
+                }
+            }
         }
         if let Some(Some(dz_id)) = exact_to_dz.get(&pa) {
             t.set_deezer_artist_id(dz_id);
