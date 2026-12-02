@@ -46,6 +46,8 @@ jobs:
   ios:
     name: iOS IPA
     runs-on: macos-15
+    # A stuck macOS build shouldn't hang around for GitHub's 6-hour default.
+    timeout-minutes: 60
     env:
       HAS_SIGNING: ${{ secrets.IOS_P12_BASE64 != '' && secrets.IOS_PROFILE_BASE64 != '' }}
     steps:
@@ -124,32 +126,55 @@ jobs:
           name: beatlab-ios
           path: mobile/ios/build/*.ipa
 
-  # On main, publish the latest builds to a rolling "mobile-latest" GitHub Release
-  # so the APK and IPA can be downloaded from the repository's Releases page.
-  release:
-    name: Publish release
-    needs: [android, ios]
+  # On main, publish each platform to the rolling "mobile-latest" GitHub Release
+  # on its own: Android goes out as soon as its build passes, even if the iOS
+  # build fails or is still waiting for a macOS runner. Each job replaces only
+  # its own file, so the last good build of the other platform stays up.
+  publish-android:
+    name: Publish Android release
+    needs: android
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    # Both publish jobs edit the same release: take turns.
+    concurrency:
+      group: mobile-latest-release
+      cancel-in-progress: false
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
+          name: beatlab-android
           path: dist
-      - name: Replace mobile-latest release
+      - name: Publish APK
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
         run: |
-          mkdir -p upload
-          cp dist/beatlab-android/app-release.apk upload/Beatlab.apk
-          cp dist/beatlab-ios/*.ipa upload/
-          gh release delete mobile-latest --cleanup-tag --yes || true
-          gh release create mobile-latest upload/* \
-            --target "$GITHUB_SHA" \
-            --title "Beatlab mobile (build ${{ github.run_number }})" \
-            --notes "Latest Android and iOS builds from \`${GITHUB_SHA::7}\`.
+          cp dist/app-release.apk Beatlab.apk
+          .github/scripts/publish-mobile-release.sh android Beatlab.apk
 
-          - **Beatlab.apk**: Android (Android Auto supported). Sideload it; see mobile/README.md for enabling Android Auto with unknown sources.
-          - **Beatlab*.ipa**: iOS (CarPlay). Unsigned unless signing secrets are configured; re-sign with AltStore or Sideloadly to install."
+  publish-ios:
+    name: Publish iOS release
+    needs: ios
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: mobile-latest-release
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: beatlab-ios
+          path: dist
+      - name: Publish IPA
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          ipa="$(ls dist/*.ipa | head -n1)"
+          .github/scripts/publish-mobile-release.sh ios "$ipa"

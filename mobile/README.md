@@ -134,9 +134,12 @@ without the entitlement, remove that key from `Beatlab/Beatlab.entitlements`.
 ## CI (`.github/workflows/mobile.yml`)
 
 The workflow runs on every push that touches `mobile/` and can also be
-started by hand. When it runs on `main`, it also publishes both files to the
-**mobile-latest** release on the repository's Releases page, replacing the
-previous builds. Every run also uploads two artifacts:
+started by hand. When it runs on `main`, it also publishes the builds to the
+**mobile-latest** release on the repository's Releases page. Each platform
+publishes on its own as soon as its build passes: if the iOS build fails or
+can't get a macOS runner, the new APK still goes out and the previous IPA
+stays up (and the other way round). The release notes show which build and
+commit each file came from. Every run also uploads two artifacts:
 
 - `beatlab-android`: the release APK. It's signed with your key when the
   `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`
