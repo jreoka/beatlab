@@ -14,6 +14,8 @@ on:
       - "src/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "Dockerfile"
+      - "fly.toml"
       - ".github/workflows/server.yml"
 
 jobs:
@@ -42,3 +44,35 @@ jobs:
 
       - name: Test
         run: cargo test --locked
+
+  # Deploy main to Fly.io once the build and tests pass. Needs a FLY_API_TOKEN
+  # repository secret (`fly tokens create deploy -a dill-beatlab`); without it
+  # the job reports that and skips instead of failing.
+  deploy:
+    name: Deploy to Fly.io
+    needs: test
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    # One deploy at a time; a newer push waits for the running one.
+    concurrency:
+      group: fly-deploy
+      cancel-in-progress: false
+    env:
+      FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+    steps:
+      - name: Check for Fly token
+        id: token
+        run: |
+          if [ -z "$FLY_API_TOKEN" ]; then
+            echo "::warning::FLY_API_TOKEN secret is not set; skipping the Fly.io deploy."
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+        if: steps.token.outputs.present == 'true'
+      - uses: superfly/flyctl-actions/setup-flyctl@master
+        if: steps.token.outputs.present == 'true'
+      - name: Deploy
+        if: steps.token.outputs.present == 'true'
+        run: flyctl deploy --remote-only
