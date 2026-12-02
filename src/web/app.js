@@ -129,7 +129,8 @@
       .map(
         (p) => `
           <div class="pl-link-row">
-            <button class="pl-link" data-share-kind="playlist" data-share-id="${esc(p.id)}" data-share-title="${esc(p.name)}" data-share-sub="${esc(`${p.trackCount} tracks · ${p.ownerName}`)}" data-share-cover="${esc(p.coverUrl)}" onclick="App.navigate('playlist/${navSeg(p.id)}')">
+            <button class="pl-link" title="${esc(p.name)}" data-share-kind="playlist" data-share-id="${esc(p.id)}" data-share-title="${esc(p.name)}" data-share-sub="${esc(`${p.trackCount} tracks · ${p.ownerName}`)}" data-share-cover="${esc(p.coverUrl)}" onclick="App.navigate('playlist/${navSeg(p.id)}')">
+              <img class="pl-link-cover" src="${esc(p.coverUrl)}" loading="lazy" alt="" />
               <span class="pl-link-name">${esc(p.name)}</span>
               ${p.isAuto ? '<span class="pl-auto-pill">Mix</span>' : ''}
             </button>
@@ -175,7 +176,7 @@
     repeat: 'off', // off | all | one
     autoplay: localStorage.getItem('beatlab_autoplay') !== 'false',
     hapticsEnabled: localStorage.getItem('beatlab_haptics') !== 'false',
-    theme: localStorage.getItem('beatlab_theme') === 'light' ? 'light' : 'dark',
+    theme: localStorage.getItem('beatlab_theme') === 'dark' ? 'dark' : 'light',
     desktopRightPanelClosed: loadDesktopRightPanelClosed(),
     radioReqToken: 0,
     radioLoading: false,
@@ -320,7 +321,7 @@
       meta.setAttribute('content', tint || '#111114');
       return;
     }
-    meta.setAttribute('content', state.theme === 'light' ? '#ffffff' : '#0b0b0d');
+    meta.setAttribute('content', state.theme === 'light' ? '#f6f0e4' : '#1c1f19');
   }
 
   function applyTheme(theme) {
@@ -691,7 +692,7 @@
             updatePlayButton(true);
             setMediaPlaybackState('playing');
             updateMediaPositionState(true);
-            syncActiveLyricLine((audio.currentTime || 0) * 1000);
+            syncActiveLyricLine(songPositionSec() * 1000);
           } else {
             // Android SystemUI can drop Chrome's idle media notification while backgrounded;
             // force the next play() to republish full metadata & handlers.
@@ -947,10 +948,10 @@
     const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
     if (!force && nowMs - state.lastPositionStateAt < 4000) return;
     const cur = currentTrack();
-    const duration = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : cur ? cur.duration : 0;
+    const duration = songDurationSec(cur);
     const rawPos =
       Number.isFinite(audio.currentTime) && audio.currentTime > 0
-        ? audio.currentTime
+        ? songPositionSec()
         : state.pendingSeekSec > 0
           ? state.pendingSeekSec
           : 0;
@@ -1212,7 +1213,7 @@
       c.height = 16;
       const ctx = c.getContext && c.getContext('2d');
       if (!ctx) return false;
-      ctx.fillStyle = '#1ed760';
+      ctx.fillStyle = '#d9663f';
       ctx.fillRect(2, 2, 12, 12);
       const data = ctx.getImageData(4, 4, 1, 1).data;
       return data && data.length === 4 && data[3] > 0;
@@ -2650,7 +2651,7 @@
       body: JSON.stringify({
         currentId: cur ? cur.id : '',
         currentIndex: Math.max(0, state.queueIndex),
-        positionMs: Math.floor((audio.currentTime || 0) * 1000),
+        positionMs: Math.floor(songPositionSec() * 1000),
         trackIds: state.queue.map((t) => t.id),
       }),
     }).catch(() => {});
@@ -3302,7 +3303,7 @@
         html += `<section class="section">
           <div class="section-head"><h2>Scenes &amp; Genres</h2></div>
           <div class="llm-genre-grid">${featuredGenres.map((g) => `
-            <div class="llm-genre-card" style="background:${esc(g.c2 || '#1e293b')};border-color:${esc(g.c1 || '#38bdf8')}55;border-left:4px solid ${esc(g.c1 || '#38bdf8')}" onclick="App.navigate('genre/${navSeg(g.name)}')">
+            <div class="llm-genre-card" style="background:${esc(g.c2 || '#1e293b')};border-color:${esc(g.c1 || 'var(--sage)')}55;border-left:4px solid ${esc(g.c1 || 'var(--sage)')}" onclick="App.navigate('genre/${navSeg(g.name)}')">
               <div class="llm-genre-name">${esc(g.name)}</div>
               ${g.subtitle ? `<div class="llm-genre-sub">${esc(g.subtitle)}</div>` : ''}
             </div>`).join('')}</div>
@@ -3559,7 +3560,7 @@
             ${
               mix.savedPlaylistId
                 ? `<button class="btn-secondary" onclick="App.navigate('playlist/${navSeg(mix.savedPlaylistId)}')">Saved ✓</button>
-                   <button class="btn-secondary" style="color:#fda4af" onclick="App.deletePlaylist(${esc(JSON.stringify(mix.savedPlaylistId))})">Delete Playlist</button>`
+                   <button class="btn-secondary danger-text" onclick="App.deletePlaylist(${esc(JSON.stringify(mix.savedPlaylistId))})">Delete Playlist</button>`
                 : `<button class="btn-secondary" onclick="App.promptSaveInstantMix()">+ Save to Playlists</button>`
             }
             <button class="btn-secondary" onclick="App.shareCurrentInstantMix()">${ICONS.share} Share Mix</button>
@@ -4979,7 +4980,7 @@
             ${tracks.length && pl.public ? `<button class="btn-secondary" onclick="App.sharePlaylist(${esc(JSON.stringify(pl.id))}, ${esc(JSON.stringify(pl.name))}, ${esc(JSON.stringify(pl.ownerName))}, ${esc(JSON.stringify(pl.coverUrl))})">${ICONS.share} Share</button>` : ''}
             ${d.isOwner && !pl.isAuto ? `<button class="btn-secondary" onclick="App.promptEditPlaylist(${esc(JSON.stringify(pl.id))}, ${esc(JSON.stringify(pl.name))}, ${esc(JSON.stringify(pl.comment || ''))}, ${!!pl.public})">Edit</button>` : ''}
             <button class="btn-secondary" id="pl-hero-pin-btn" onclick="App.togglePinPlaylist(${esc(JSON.stringify(pl.id))})">${ICONS.pin} ${isPlaylistPinned(pl.id) ? 'Pinned' : 'Pin to Sidebar'}</button>
-            ${d.isOwner && !pl.isAuto ? `<button class="btn-secondary" style="color:#fda4af" onclick="App.deletePlaylist(${esc(JSON.stringify(pl.id))})">Delete</button>` : ''}
+            ${d.isOwner && !pl.isAuto ? `<button class="btn-secondary danger-text" onclick="App.deletePlaylist(${esc(JSON.stringify(pl.id))})">Delete</button>` : ''}
           </div>
         </div>
       </div>`;
@@ -5755,6 +5756,8 @@
       if (el === document.body || el === document.documentElement) break;
       if (el.id === 'text-tooltip') return null;
       if (el.hasAttribute('data-no-overflow-tip')) return null;
+      // Page headers clip their decorative shapes, not text.
+      if (el.classList.contains('hero-header')) return null;
       if (typeof el.closest === 'function' && el.closest('.stats-tip-target')) return null;
       const tag = el.tagName;
       if (
@@ -5904,7 +5907,7 @@
       .map((t) => {
         const y = baseY - t * plotH;
         const val = Math.round(t * maxVal);
-        return `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="#232834" stroke-dasharray="${t === 0 ? '0' : '3 4'}" stroke-width="1" />
+        return `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="var(--chart-grid)" stroke-dasharray="${t === 0 ? '0' : '3 4'}" stroke-width="1" />
           <text x="${padL - 8}" y="${(y + 4).toFixed(1)}" text-anchor="end" fill="#6b7485" font-size="10.5">${val}${metric === 'mins' ? 'm' : ''}</text>`;
       })
       .join('');
@@ -5941,10 +5944,10 @@
             ? `<text x="${c.x.toFixed(1)}" y="${H - 8}" text-anchor="middle" fill="#6b7485" font-size="10.5">${esc(c.p.shortLabel)}</text>`
             : '';
         const peakDot = isPeak
-          ? `<circle cx="${c.x.toFixed(1)}" cy="${c.y.toFixed(1)}" r="4.2" fill="#1ed760" stroke="#0c0e13" stroke-width="2" />`
+          ? `<circle cx="${c.x.toFixed(1)}" cy="${c.y.toFixed(1)}" r="4.2" fill="var(--accent)" stroke="var(--chart-hole)" stroke-width="2" />`
           : '';
         return `
-          <rect x="${bx.toFixed(1)}" y="${c.y.toFixed(1)}" width="${barW.toFixed(1)}" height="${barH.toFixed(1)}" rx="2" fill="${isPeak ? '#1ed760' : 'rgba(56, 189, 248, 0.38)'}" />
+          <rect x="${bx.toFixed(1)}" y="${c.y.toFixed(1)}" width="${barW.toFixed(1)}" height="${barH.toFixed(1)}" rx="2" fill="${isPeak ? 'var(--accent)' : 'rgb(var(--sage-rgb) / 0.5)'}" />
           ${peakDot}
           ${xLabel}
           <rect class="stats-hit-col stats-tip-target" x="${(padL + i * slotW).toFixed(1)}" y="${padT}" width="${slotW.toFixed(1)}" height="${plotH}" fill="transparent" data-tip-title="${esc(tipTitle)}" data-tip-body="${esc(tipBody)}" />
@@ -5955,13 +5958,13 @@
     return `<svg class="stats-svg-chart" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">
       <defs>
         <linearGradient id="statsTimelineGrad" x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stop-color="#1ed760" stop-opacity="0.28" />
-          <stop offset="100%" stop-color="#1ed760" stop-opacity="0.01" />
+          <stop offset="0%" stop-color="var(--accent)" stop-opacity="0.28" />
+          <stop offset="100%" stop-color="var(--accent)" stop-opacity="0.01" />
         </linearGradient>
       </defs>
       ${gridSvg}
       ${areaPath ? `<path d="${areaPath}" fill="url(#statsTimelineGrad)" />` : ''}
-      ${linePath ? `<path d="${linePath}" fill="none" stroke="#1ed760" stroke-width="2.2" stroke-linecap="round" />` : ''}
+      ${linePath ? `<path d="${linePath}" fill="none" stroke="var(--accent)" stroke-width="2.2" stroke-linecap="round" />` : ''}
       ${barsAndHits}
     </svg>`;
   }
@@ -5984,20 +5987,20 @@
         const v = vals[i] || 0;
         const ratio = v / maxVal;
         const rOuter = v > 0 ? rInner + 10 + ratio * (rMax - rInner - 10) : rInner + 4;
-        let fill = '#232834';
+        let fill = 'var(--chart-grid)';
         let opacity = 0.85;
         if (v > 0) {
           if (i === peakHour) {
-            fill = '#1ed760';
+            fill = 'var(--accent)';
             opacity = 1;
           } else if (i >= 22 || i <= 4) {
-            fill = '#38bdf8';
+            fill = 'var(--sage)';
             opacity = 0.35 + 0.65 * ratio;
           } else if (i >= 17 && i <= 21) {
-            fill = '#a855f7';
+            fill = 'var(--mustard)';
             opacity = 0.35 + 0.65 * ratio;
           } else {
-            fill = '#1ed760';
+            fill = 'var(--accent)';
             opacity = 0.3 + 0.6 * ratio;
           }
         }
@@ -6014,16 +6017,16 @@
     const peakPct = peakHour != null && hrs[peakHour] ? `${hrs[peakHour].pct}% of plays` : 'No streams';
 
     return `<svg class="stats-clock-svg" viewBox="0 0 ${W} ${H}">
-      <circle cx="${cx}" cy="${cy}" r="${rMax}" fill="none" stroke="#232834" stroke-dasharray="3 4" />
-      <circle cx="${cx}" cy="${cy}" r="${((rInner + rMax) / 2).toFixed(1)}" fill="none" stroke="#1e2330" stroke-dasharray="2 4" />
-      <text x="${cx}" y="16" text-anchor="middle" fill="#98a2b3" font-size="11" font-weight="700">12 AM</text>
-      <text x="${W - 8}" y="${cy + 4}" text-anchor="end" fill="#98a2b3" font-size="11" font-weight="700">6 AM</text>
-      <text x="${cx}" y="${H - 8}" text-anchor="middle" fill="#98a2b3" font-size="11" font-weight="700">12 PM</text>
-      <text x="8" y="${cy + 4}" text-anchor="start" fill="#98a2b3" font-size="11" font-weight="700">6 PM</text>
+      <circle cx="${cx}" cy="${cy}" r="${rMax}" fill="none" stroke="var(--chart-grid)" stroke-dasharray="3 4" />
+      <circle cx="${cx}" cy="${cy}" r="${((rInner + rMax) / 2).toFixed(1)}" fill="none" stroke="var(--chart-grid-2)" stroke-dasharray="2 4" />
+      <text x="${cx}" y="16" text-anchor="middle" fill="var(--chart-label)" font-size="11" font-weight="700">12 AM</text>
+      <text x="${W - 8}" y="${cy + 4}" text-anchor="end" fill="var(--chart-label)" font-size="11" font-weight="700">6 AM</text>
+      <text x="${cx}" y="${H - 8}" text-anchor="middle" fill="var(--chart-label)" font-size="11" font-weight="700">12 PM</text>
+      <text x="8" y="${cy + 4}" text-anchor="start" fill="var(--chart-label)" font-size="11" font-weight="700">6 PM</text>
       ${wedges}
-      <circle cx="${cx}" cy="${cy}" r="${rInner - 4}" fill="#12151c" stroke="#232834" />
+      <circle cx="${cx}" cy="${cy}" r="${rInner - 4}" fill="var(--chart-hole)" stroke="var(--chart-grid)" />
       <text x="${cx}" y="${cy - 3}" text-anchor="middle" fill="#f3f5f8" font-size="15" font-weight="800">${esc(peakLabel)}</text>
-      <text x="${cx}" y="${cy + 14}" text-anchor="middle" fill="#98a2b3" font-size="10">${esc(peakPct)}</text>
+      <text x="${cx}" y="${cy + 14}" text-anchor="middle" fill="var(--chart-label)" font-size="10">${esc(peakPct)}</text>
     </svg>`;
   }
 
@@ -6150,14 +6153,14 @@
     const rings = [0.25, 0.5, 0.75, 1]
       .map((frac) => {
         const pts = list.map((_, i) => pointAt(i, rMax * frac).slice(0, 2).map((v) => v.toFixed(1)).join(',')).join(' ');
-        return `<polygon points="${pts}" fill="none" stroke="#232834" stroke-width="1" />`;
+        return `<polygon points="${pts}" fill="none" stroke="var(--chart-grid)" stroke-width="1" />`;
       })
       .join('');
 
     const spokes = list
       .map((_, i) => {
         const [x, y] = pointAt(i, rMax);
-        return `<line x1="${cx}" y1="${cy}" x2="${x.toFixed(1)}" y2="${y.toFixed(1)}" stroke="#1e2330" stroke-width="1" />`;
+        return `<line x1="${cx}" y1="${cy}" x2="${x.toFixed(1)}" y2="${y.toFixed(1)}" stroke="var(--chart-grid-2)" stroke-width="1" />`;
       })
       .join('');
 
@@ -6176,7 +6179,7 @@
         const shortLbl = m.label.replace(' & Lo-Fi', '').replace(' & Dance', '').replace(' & Indie', '');
         const tipBody = `${m.streams} stream${m.streams === 1 ? '' : 's'} (${m.pct}%) · ${fmtStatsDuration(m.secs)}`;
         return `
-          <circle class="stats-tip-target" cx="${dx.toFixed(1)}" cy="${dy.toFixed(1)}" r="${m.streams > 0 ? 4.2 : 2.5}" fill="${m.streams > 0 ? esc(m.c1) : '#475569'}" stroke="#0c0e13" stroke-width="1.5" data-tip-title="${esc(m.label)}" data-tip-body="${esc(tipBody)}" />
+          <circle class="stats-tip-target" cx="${dx.toFixed(1)}" cy="${dy.toFixed(1)}" r="${m.streams > 0 ? 4.2 : 2.5}" fill="${m.streams > 0 ? esc(m.c1) : 'var(--chart-grid)'}" stroke="var(--chart-hole)" stroke-width="1.5" data-tip-title="${esc(m.label)}" data-tip-body="${esc(tipBody)}" />
           <text class="stats-radar-lbl" x="${lx.toFixed(1)}" y="${(ly + 3.5).toFixed(1)}" text-anchor="${anchor}" fill="${m.streams > 0 ? '#f3f5f8' : '#6b7485'}" font-size="10.5" font-weight="600" onclick="App.navigate('mood/${navSeg(m.slug)}')">${esc(shortLbl)}</text>
         `;
       })
@@ -6185,7 +6188,7 @@
     return `<svg class="stats-radar-svg" viewBox="0 0 ${W} ${H}">
       ${rings}
       ${spokes}
-      ${hasAny ? `<polygon points="${polyStr}" fill="rgba(30, 215, 96, 0.22)" stroke="#1ed760" stroke-width="2.1" stroke-linejoin="round" />` : ''}
+      ${hasAny ? `<polygon points="${polyStr}" fill="rgb(var(--accent-rgb) / 0.22)" stroke="var(--accent)" stroke-width="2.1" stroke-linejoin="round" />` : ''}
       ${labelsAndDots}
     </svg>`;
   }
@@ -6563,7 +6566,7 @@
                           <span class="stats-hbar-val">${g.streams} · ${fmtStatsDuration(g.secs)} (${g.pct}%)</span>
                         </div>
                         <div class="stats-hbar-track">
-                          <div class="stats-hbar-fill" style="width:${wPct.toFixed(1)}%;background:${idx === 0 ? '#1ed760' : idx < 3 ? '#38bdf8' : '#a855f7'}"></div>
+                          <div class="stats-hbar-fill" style="width:${wPct.toFixed(1)}%;background:${idx === 0 ? 'var(--accent)' : idx < 3 ? 'var(--sage)' : 'var(--mustard)'}"></div>
                         </div>
                       </div>`;
                   })
@@ -7202,6 +7205,91 @@
     return url;
   }
 
+  // ---------------------------------------------------------------------------
+  // Song position vs. stream position
+  //
+  // Most streams are the file itself: the <audio> clock is the song's clock and
+  // seeking is a byte-range request. Streams the browser can't decode
+  // (`compat=1`) and streams reopened mid-song (`t=`) are live ffmpeg
+  // transcodes instead: their clock restarts at `t`, and they can't be seeked
+  // in place (a range request on a transcode stalls into silence). Everything
+  // that reads or moves the position goes through these helpers.
+  // ---------------------------------------------------------------------------
+  function streamOffsetSec() {
+    const m = /[?&]t=([\d.]+)/.exec(audio.getAttribute('src') || '');
+    return m ? parseFloat(m[1]) || 0 : 0;
+  }
+
+  function isTranscodedStream() {
+    return /[?&](compat=1|t=)/.test(audio.getAttribute('src') || '');
+  }
+
+  function songPositionSec() {
+    const t = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
+    return streamOffsetSec() + t;
+  }
+
+  function songDurationSec(track = currentTrack()) {
+    const offset = streamOffsetSec();
+    const known = track && track.duration > 0 ? track.duration : 0;
+    if (Number.isFinite(audio.duration) && audio.duration > 0) {
+      // A reopened transcode only knows the part that's left.
+      return offset > 0 ? Math.max(known, offset + audio.duration) : audio.duration;
+    }
+    return known;
+  }
+
+  // Diagnostics: the Android app forwards console.warn lines into its
+  // "Share playback log", so note why playback jumped or reopened there.
+  const IS_ANDROID_APP = typeof navigator !== 'undefined' && /BeatlabAndroid\//i.test(navigator.userAgent || '');
+  function playbackNote(msg) {
+    if (IS_ANDROID_APP) {
+      try {
+        console.warn(`[playback] ${msg}`);
+      } catch {}
+    }
+  }
+
+  // Move to `sec` within the current song.
+  function seekSongTo(sec, { reason = 'seek' } = {}) {
+    const cur = currentTrack();
+    if (!cur || !Number.isFinite(sec)) return;
+    const total = songDurationSec(cur);
+    const target = Math.max(0, total > 1 ? Math.min(sec, total - 0.5) : sec);
+    if (!isTranscodedStream()) {
+      audio.currentTime = target;
+      return;
+    }
+    const offset = streamOffsetSec();
+    const within = target - offset;
+    // Inside what this transcode has already buffered: an in-place seek is safe.
+    try {
+      for (let i = 0; i < audio.buffered.length; i++) {
+        if (within >= audio.buffered.start(i) && within <= audio.buffered.end(i) - 0.25) {
+          audio.currentTime = within;
+          return;
+        }
+      }
+    } catch {}
+    // Otherwise ask the server to start a fresh transcode at the target.
+    const wasPlaying = !audio.paused && !state.intentionalPause;
+    playbackNote(`${reason}: reopening transcoded stream at ${target.toFixed(1)}s (was ${songPositionSec().toFixed(1)}s)`);
+    state.pendingSeekSec = 0;
+    state.isSwitchingTrack = true;
+    state.switchGuardUntil = Date.now() + 800;
+    try {
+      audio.src = buildStreamUrl(cur, true, target);
+    } finally {
+      state.isSwitchingTrack = false;
+    }
+    if (wasPlaying) {
+      audio.play().catch((e) => {
+        if (e && e.name === 'AbortError') return;
+        updatePlayButton(false);
+      });
+    }
+  }
+
   function clearPlaybackRecovery() {
     if (state.networkRetryTimer) {
       clearTimeout(state.networkRetryTimer);
@@ -7562,7 +7650,17 @@
       }
     };
 
-    const currentPos = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
+    const currentPos = songPositionSec();
+
+    // A copy whose length differs is a different master or version: the same
+    // timestamp lands on different audio, so swapping mid-song sounds like a
+    // jump. Keep the current stream once the song is under way.
+    const oldDur = oldTrack.duration > 0 ? oldTrack.duration : 0;
+    const newDur = newTrack.duration > 0 ? newTrack.duration : 0;
+    if (currentPos >= 0.5 && oldDur && newDur && Math.abs(oldDur - newDur) > 2) {
+      playbackNote(`quality upgrade for "${oldTrack.title}" skipped mid-song: length ${oldDur}s vs ${newDur}s`);
+      return;
+    }
 
     // If audio was intentionally paused, swap immediately in place without starting playback.
     if (state.intentionalPause && audio.paused) {
@@ -7629,11 +7727,12 @@
       const latest = currentTrack();
       if (!latest || latest.id !== oldTrack.id) return;
 
-      const livePos = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
+      const livePos = songPositionSec();
       const wasPlaying = !audio.paused && !state.intentionalPause;
 
       swapQueueSlot();
       state.compatAttemptedId = '';
+      playbackNote(`quality upgrade for "${oldTrack.title}": swapping stream at ${livePos.toFixed(1)}s`);
       state.pendingSeekSec = livePos > 0.35 ? livePos : 0;
       refreshActiveTrackUpgradeUI(newTrack);
 
@@ -7984,8 +8083,8 @@
       [
         'seekto',
         (details) => {
-          if (details.seekTime != null && Number.isFinite(audio.duration)) {
-            audio.currentTime = details.seekTime;
+          if (details.seekTime != null && Number.isFinite(details.seekTime)) {
+            seekSongTo(details.seekTime, { reason: 'media-session seek' });
             updateMediaPositionState(true);
           }
         },
@@ -8109,6 +8208,79 @@
   // average out to grey, then lightness is pinned to a readable range.
   // --fs-tint paints the expanded player; --np-tint / --np-tint-light (on the
   // root) paint the mobile mini player in the dark / light theme.
+  // Living palette: the accent, player capsule and rail follow the colour of
+  // the cover that's playing. Hue comes from the cover; saturation and
+  // lightness are pinned to an earthy range, and lightness is nudged until
+  // the text drawn on the accent stays readable in each theme. Near-grey
+  // covers fall back to the default terracotta / moss palette.
+  const DYN_PALETTE_VARS = [
+    '--dyn-accent-l', '--dyn-accent-l-hover', '--dyn-accent-l-rgb', '--dyn-moss-l', '--dyn-second-l', '--dyn-second-l-rgb',
+    '--dyn-accent-d', '--dyn-accent-d-hover', '--dyn-accent-d-rgb', '--dyn-moss-d', '--dyn-second-d', '--dyn-second-d-rgb',
+  ];
+  function hslToRgb(h, s, l) {
+    const k = (n) => (n + h / 30) % 12;
+    const a = s * Math.min(l, 1 - l);
+    const f = (n) => l - a * Math.max(-1, Math.min(k(n) - 3, Math.min(9 - k(n), 1)));
+    return [f(0), f(8), f(4)].map((v) => Math.round(v * 255));
+  }
+  function relLum([r, g, b]) {
+    const c = (v) => {
+      const x = v / 255;
+      return x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4;
+    };
+    return 0.2126 * c(r) + 0.7152 * c(g) + 0.0722 * c(b);
+  }
+  function contrastRatio(a, b) {
+    const la = relLum(a);
+    const lb = relLum(b);
+    return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+  }
+  function clearDynamicPalette() {
+    const root = document.documentElement.style;
+    for (const v of DYN_PALETTE_VARS) root.removeProperty(v);
+  }
+  function applyDynamicPalette(hue, sat) {
+    if (!Number.isFinite(hue) || sat < 0.07) {
+      clearDynamicPalette();
+      return;
+    }
+    const s = Math.min(0.68, Math.max(0.42, sat * 1.1));
+    const rgbStr = (c) => `rgb(${c[0]}, ${c[1]}, ${c[2]})`;
+    const triple = (c) => `${c[0]} ${c[1]} ${c[2]}`;
+    // Light theme: accent carries cream text, so darken until it reads.
+    const cream = [255, 248, 238];
+    let ll = 0.52;
+    let accL = hslToRgb(hue, s, ll);
+    while (contrastRatio(accL, cream) < 4.4 && ll > 0.22) {
+      ll -= 0.02;
+      accL = hslToRgb(hue, s, ll);
+    }
+    // Dark theme: accent carries dark text, so lighten until it reads.
+    const ink = [42, 26, 18];
+    let ld = 0.64;
+    let accD = hslToRgb(hue, s, ld);
+    while (contrastRatio(accD, ink) < 5.2 && ld < 0.84) {
+      ld += 0.02;
+      accD = hslToRgb(hue, s, ld);
+    }
+    const second = (hue + 38) % 360;
+    const secL = hslToRgb(second, 0.26, 0.56);
+    const secD = hslToRgb(second, 0.28, 0.62);
+    const root = document.documentElement.style;
+    root.setProperty('--dyn-accent-l', rgbStr(accL));
+    root.setProperty('--dyn-accent-l-hover', rgbStr(hslToRgb(hue, s, Math.max(0.2, ll - 0.07))));
+    root.setProperty('--dyn-accent-l-rgb', triple(accL));
+    root.setProperty('--dyn-moss-l', `hsl(${Math.round(hue)} ${Math.round(Math.min(sat, 0.32) * 100)}% 21%)`);
+    root.setProperty('--dyn-second-l', rgbStr(secL));
+    root.setProperty('--dyn-second-l-rgb', triple(secL));
+    root.setProperty('--dyn-accent-d', rgbStr(accD));
+    root.setProperty('--dyn-accent-d-hover', rgbStr(hslToRgb(hue, s, Math.min(0.9, ld + 0.07))));
+    root.setProperty('--dyn-accent-d-rgb', triple(accD));
+    root.setProperty('--dyn-moss-d', `hsl(${Math.round(hue)} ${Math.round(Math.min(sat, 0.28) * 100)}% 17%)`);
+    root.setProperty('--dyn-second-d', rgbStr(secD));
+    root.setProperty('--dyn-second-d-rgb', triple(secD));
+  }
+
   let fsTintUrl = null;
   let fsTintToken = 0;
   function clearNowPlayingTint() {
@@ -8121,6 +8293,7 @@
     root.removeProperty('--np-tint');
     root.removeProperty('--np-tint-light');
     root.removeProperty('--np-tint-glow');
+    clearDynamicPalette();
     syncThemeColorMeta();
   }
   function setFsTint(url) {
@@ -8183,6 +8356,7 @@
         root.setProperty('--np-tint', `hsl(${hue} ${outS}% 21%)`);
         root.setProperty('--np-tint-light', `hsl(${hue} ${Math.min(outS, 45)}% 92%)`);
         root.setProperty('--np-tint-glow', glow);
+        applyDynamicPalette(h, sat);
         syncThemeColorMeta();
       } catch {
         clearNowPlayingTint();
@@ -8717,6 +8891,60 @@
     return appendRadioTracks(cur.id);
   }
 
+  // "Same song" keys, mirroring Track::song_alias_keys on the server: primary
+  // artist + core title, plus each half of a two-script title
+  // (`絆ノ奇跡 - Kizuna No Kiseki` also matches `Kizuna No Kiseki`).
+  const SONG_VERSION_WORDS = new Set([
+    'remaster', 'remastered', 'live', 'acoustic', 'unplugged', 'demo', 'instrumental', 'karaoke', 'version',
+    'edit', 'radio', 'single', 'album', 'explicit', 'clean', 'mono', 'stereo', 'deluxe', 'mix', 'remix', 'cover',
+    'official', 'audio', 'video', 'lyric', 'lyrics', 'hd', '4k', 'hq', 'mv', 'pv', 'ver', 'tv', 'size', 'short',
+  ]);
+  const songWords = (s) => String(s || '').toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+  const isVersionWord = (w) => SONG_VERSION_WORDS.has(w) || /^(19|20)\d\d$/.test(w);
+  function coreSongTitle(title) {
+    const words = songWords(String(title || '').replace(/[([【][^)\]】]*[)\]】]/g, ' '));
+    while (words.length > 1 && isVersionWord(words[words.length - 1])) words.pop();
+    return words.join(' ');
+  }
+  function bilingualTitleParts(title) {
+    const t = String(title || '').trim();
+    let halves = null;
+    const sep = t.match(/^(.+?)\s(?:-|–|—|\/|\|)\s(.+)$/) || t.match(/^(.+?)／(.+)$/);
+    if (sep) halves = [sep[1], sep[2]];
+    else {
+      const br = t.match(/^(.+?)\s*[(（[【「](.+)[)）\]】」]\s*$/);
+      if (br) halves = [br[1], br[2]];
+    }
+    if (!halves) return [];
+    const [a, b] = halves.map((h) => h.trim());
+    const versionOnly = (s) => {
+      const w = songWords(s);
+      return w.length > 0 && w.every(isVersionWord);
+    };
+    if (!a || !b || versionOnly(a) || versionOnly(b)) return [];
+    const latinish = (s) => {
+      const letters = [...s].filter((c) => /\p{L}/u.test(c));
+      if (!letters.length) return null;
+      const latin = letters.filter((c) => c <= 'ɏ').length;
+      return latin > letters.length - latin;
+    };
+    const la = latinish(a);
+    const lb = latinish(b);
+    if (la === null || lb === null || la === lb) return [];
+    return [a, b];
+  }
+  function songAliasKeys(t) {
+    if (!t) return [];
+    const primary = String(t.artist || '').split(/\s*(?:,|&|\/|;|\bfeat\.|\bft\.|\bfeat\b)\s*/i)[0];
+    const artist = songWords(primary).join('-') || 'unknown';
+    const keys = new Set([`${artist}|${coreSongTitle(t.title)}`]);
+    for (const part of bilingualTitleParts(t.title)) {
+      const core = coreSongTitle(part);
+      if (core) keys.add(`${artist}|${core}`);
+    }
+    return [...keys];
+  }
+
   function appendRadioTracks(seedId, { retries = 2 } = {}) {
     if (state.radioInFlight) return state.radioInFlight;
     const reqToken = ++state.radioReqToken;
@@ -8750,16 +8978,22 @@
       const mergeTracks = (tracks) => {
         const recs = cacheTracks(tracks || []);
         const existing = new Set(state.queue.map((t) => t.id));
+        const songs = new Set(state.queue.flatMap(songAliasKeys));
         let added = 0;
         for (const r of recs) {
-          if (r && r.id && !existing.has(r.id)) {
-            state.queue.push(r);
-            if (Array.isArray(state.unshuffledQueue)) {
-              state.unshuffledQueue.push(r);
-            }
-            existing.add(r.id);
-            added++;
+          if (!r || !r.id || existing.has(r.id)) continue;
+          const keys = songAliasKeys(r);
+          if (keys.some((k) => songs.has(k))) {
+            playbackNote(`radio: skipped "${r.title}", already queued under another spelling`);
+            continue;
           }
+          state.queue.push(r);
+          if (Array.isArray(state.unshuffledQueue)) {
+            state.unshuffledQueue.push(r);
+          }
+          existing.add(r.id);
+          for (const k of keys) songs.add(k);
+          added++;
         }
         return added;
       };
@@ -9037,16 +9271,18 @@
     const playToken = state.activeAudioToken;
     const resumePos =
       Number.isFinite(audio.currentTime) && audio.currentTime > 0.5
-        ? audio.currentTime
+        ? songPositionSec()
         : state.pendingSeekSec > 0.5
           ? state.pendingSeekSec
           : 0;
     if (needsReload) {
-      state.pendingSeekSec = resumePos;
+      // Transcodes start server-side at the position; direct files seek after load.
+      const compat = state.compatAttemptedId === cur.id;
+      state.pendingSeekSec = compat ? 0 : resumePos;
       state.isSwitchingTrack = true;
       state.switchGuardUntil = Date.now() + 800;
       try {
-        audio.src = buildStreamUrl(cur, state.compatAttemptedId === cur.id, 0, Date.now() % 10000);
+        audio.src = buildStreamUrl(cur, compat, compat ? resumePos : 0, Date.now() % 10000);
       } finally {
         state.isSwitchingTrack = false;
       }
@@ -9088,9 +9324,10 @@
   function prevTrack() {
     if (!state.queue.length) return;
     haptic('medium');
-    if (audio.currentTime > 4 || (state.queueIndex === 0 && state.repeat !== 'all')) {
+    if (songPositionSec() > 4 || (state.queueIndex === 0 && state.repeat !== 'all')) {
       state.intentionalPause = false;
-      audio.currentTime = 0;
+      playbackNote(`previous: restarting "${currentTrack()?.title || ''}" from ${songPositionSec().toFixed(1)}s`);
+      seekSongTo(0, { reason: 'previous' });
       if (audio.paused) audio.play().catch(() => {});
       return;
     }
@@ -9105,7 +9342,7 @@
       manual &&
       cur &&
       cur.id === state.lastCommittedTrackId &&
-      audio.currentTime < 25 &&
+      songPositionSec() < 25 &&
       state.lastScrobbleCompleteId !== cur.id
     ) {
       state.lastCommittedTrackId = '';
@@ -9290,7 +9527,7 @@
       if (!cur || !audio.error || !audio.getAttribute('src')) return;
       const errToken = state.activeAudioToken;
       const code = audio.error.code;
-      const pos = audio.currentTime || 0;
+      const pos = songPositionSec();
       const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
       if (
         !isOffline &&
@@ -9300,6 +9537,7 @@
       ) {
         state.compatAttemptedId = cur.id;
         state.intentionalPause = false;
+        playbackNote(`decode error ${code} on "${cur.title}": reopening as a transcode at ${pos.toFixed(1)}s`);
         state.isSwitchingTrack = true;
         state.switchGuardUntil = Date.now() + 800;
         try {
@@ -9344,7 +9582,7 @@
         state.intentionalPause = false;
         // Each loop is a fresh listen: let the next pass past 75% count as complete.
         state.lastScrobbleCompleteId = '';
-        audio.currentTime = 0;
+        seekSongTo(0, { reason: 'repeat one' });
         audio.play().catch(() => {});
         return;
       }
@@ -9370,8 +9608,8 @@
         setAudioLoading(false);
       }
       const cur = currentTrack();
-      const total = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : cur ? cur.duration : 0;
-      const pos = audio.currentTime || 0;
+      const total = songDurationSec(cur);
+      const pos = songPositionSec();
       updateMediaPositionState(false);
       maybeSendNowPlayingHeartbeat();
       if (cur && total > 20 && pos / total >= 0.75 && state.lastScrobbleCompleteId !== cur.id) {
@@ -9400,8 +9638,7 @@
       el.addEventListener('input', (e) => {
         state.seeking = true;
         const val = parseFloat(e.target.value) || 0;
-        const cur = currentTrack();
-        const total = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : cur ? cur.duration : 0;
+        const total = songDurationSec();
         if ($('pb-seek') && e.target !== $('pb-seek')) $('pb-seek').value = String(val);
         if ($('fs-seek') && e.target !== $('fs-seek')) $('fs-seek').value = String(val);
         paintSeekFill();
@@ -9413,10 +9650,9 @@
       });
       el.addEventListener('change', (e) => {
         state.seeking = false;
-        const cur = currentTrack();
-        const total = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : cur ? cur.duration : 0;
+        const total = songDurationSec();
         if (total > 0) {
-          audio.currentTime = (parseFloat(e.target.value) / 100) * total;
+          seekSongTo((parseFloat(e.target.value) / 100) * total, { reason: 'seek bar' });
           haptic('tap');
           if (state.queue.length) saveServerQueue();
         }
@@ -10721,11 +10957,11 @@
           <div class="settings-row">
             <div class="settings-row-info">
               <div class="settings-row-label">Theme</div>
-              <div class="settings-row-desc">Switch between flat dark mode and clean light mode</div>
+              <div class="settings-row-desc">Paper (warm light) or Night Garden (deep moss dark)</div>
             </div>
             <div class="theme-toggle-group" role="group" aria-label="Color theme">
-              <button type="button" class="theme-toggle-opt${state.theme !== 'light' ? ' active' : ''}" onclick="App.setTheme('dark')">Dark</button>
-              <button type="button" class="theme-toggle-opt${state.theme === 'light' ? ' active' : ''}" onclick="App.setTheme('light')">Light</button>
+              <button type="button" class="theme-toggle-opt${state.theme !== 'light' ? ' active' : ''}" onclick="App.setTheme('dark')">Night</button>
+              <button type="button" class="theme-toggle-opt${state.theme === 'light' ? ' active' : ''}" onclick="App.setTheme('light')">Paper</button>
             </div>
           </div>
         </div>
@@ -11187,9 +11423,9 @@
         state.lastSkipKeyAt = now;
         prevTrack();
       } else if (e.key === 'ArrowRight') {
-        audio.currentTime = Math.min(audio.duration || 9999, (audio.currentTime || 0) + 5);
+        seekSongTo(songPositionSec() + 5, { reason: 'key +5s' });
       } else if (e.key === 'ArrowLeft') {
-        audio.currentTime = Math.max(0, (audio.currentTime || 0) - 5);
+        seekSongTo(Math.max(0, songPositionSec() - 5), { reason: 'key -5s' });
       } else if (e.key.toLowerCase() === 'm') {
         if (e.repeat) return;
         App.toggleMute();
@@ -11395,7 +11631,7 @@
         <button class="icon-btn" title="Close" onclick="App.closeModal()">${ICONS.close}</button>
       </div>
       <div class="share-preview-card">
-        <div class="profile-avatar" style="width:64px;height:64px;font-size:26px;flex-shrink:0;background:${esc(u.avatarColor || '#1ed760')}">${avatarInner(u)}</div>
+        <div class="profile-avatar" style="width:64px;height:64px;font-size:26px;flex-shrink:0;background:${esc(u.avatarColor || 'var(--accent)')}">${avatarInner(u)}</div>
         <div class="share-preview-meta">
           <span class="share-kind-pill">PUBLIC PROFILE LINK</span>
           <div class="share-preview-title">${esc(u.displayName || u.username)}</div>
@@ -11605,7 +11841,7 @@
       };
       state.social.profileData = data;
 
-      const color = u.avatarColor || '#1ed760';
+      const color = u.avatarColor || 'var(--accent)';
       const tabs = [
         ['stats', 'Stats'],
         ['radio', isSelf ? 'Your Radio' : 'Radio'],
@@ -11732,7 +11968,7 @@
     if (!el) return;
     const pending = state.social.editAvatarData;
     const u = state.social.profileData?.user;
-    el.style.background = u?.avatarColor || '#1ed760';
+    el.style.background = u?.avatarColor || 'var(--accent)';
     if (pending && pending !== 'REMOVE') {
       el.innerHTML = `<img class="avatar-img" src="${esc(pending)}" alt="" />`;
     } else if (pending === 'REMOVE') {
@@ -11832,7 +12068,7 @@
       <div class="social-edit-row">
         <label>Profile picture</label>
         <div class="social-avatar-editor">
-          <div class="social-avatar-preview" id="prof-avatar-preview" style="background:${esc(user?.avatarColor || '#1ed760')}">${avatarInner(user || selfAvatarUser())}</div>
+          <div class="social-avatar-preview" id="prof-avatar-preview" style="background:${esc(user?.avatarColor || 'var(--accent)')}">${avatarInner(user || selfAvatarUser())}</div>
           <div class="social-avatar-actions">
             <input type="file" id="prof-avatar-file" accept="image/*" class="hidden" onchange="App.onAvatarFileSelected(event)" />
             <button type="button" class="btn-secondary" onclick="App.pickAvatarFile()">Choose image…</button>
@@ -12290,8 +12526,7 @@
   // Position of the host's audio within the current track. Streams reopened
   // with `?t=` (on-the-fly transcodes) restart their clock at that offset.
   function hostAudioOffsetSec() {
-    const m = /[?&]t=([\d.]+)/.exec(audio.getAttribute('src') || '');
-    return m ? parseFloat(m[1]) || 0 : 0;
+    return streamOffsetSec();
   }
 
   function lobbyPayload() {
@@ -13286,7 +13521,7 @@
       if (Number.isFinite(ms)) {
         haptic('tap');
         state.intentionalPause = false;
-        audio.currentTime = ms / 1000;
+        seekSongTo(ms / 1000, { reason: 'lyric tap' });
         if (audio.paused) audio.play().catch(() => {});
       }
     },
@@ -14235,6 +14470,8 @@
         artist: t.artist || '',
         album: t.album || '',
         coverUrl,
+        positionSec: songPositionSec(),
+        durationSec: songDurationSec(t),
       };
     },
     // Transport controls from the notification, lock screen, headset and car.
@@ -14253,8 +14490,8 @@
           prevTrack();
           return true;
         case 'seekto':
-          if (Number.isFinite(arg) && Number.isFinite(audio.duration)) {
-            audio.currentTime = Math.max(0, Math.min(arg, audio.duration));
+          if (Number.isFinite(arg)) {
+            seekSongTo(arg, { reason: 'native seek' });
             updateMediaPositionState(true);
           }
           return true;

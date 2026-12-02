@@ -6507,6 +6507,29 @@ pub async fn radio(
             )
             .await
     };
+    // Never hand back a song that's already playing or queued under another
+    // spelling (`絆ノ奇跡 - Kizuna No Kiseki` vs `Kizuna No Kiseki`, other casing or
+    // source): ids alone miss those, and the copy plays as a repeat.
+    {
+        let mut taken: HashSet<String> = HashSet::new();
+        let seed_id = q.seed.as_deref().unwrap_or_default();
+        for id in exclude.iter().map(String::as_str).chain(std::iter::once(seed_id)) {
+            if id.is_empty() {
+                continue;
+            }
+            if let Ok(Some(t)) = state.store.get_track(id) {
+                taken.extend(t.song_alias_keys());
+            }
+        }
+        next.retain(|t| {
+            let keys = t.song_alias_keys();
+            if keys.iter().any(|k| taken.contains(k)) {
+                return false;
+            }
+            taken.extend(keys);
+            true
+        });
+    }
     // Hydrate from SQLite first, then enrich any fresh radio tracks (e.g. Deezer
     // artist radio returns tracks without `release_date`) within a tight time
     // budget so Next Up and skipped tracks display their release year immediately.
