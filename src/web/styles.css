@@ -8742,6 +8742,30 @@ html[data-theme="light"] .lobby-hero-art-empty { box-shadow: 0 12px 32px rgba(15
 @media (max-width: 420px) {
   .lobby-link-row { flex-direction: column; align-items: stretch; }
 }
+/* Start page: on desktop the card should fit the window outright, not scroll.
+   As the window gets shorter the layout compresses — tighter card padding,
+   a smaller orb, the three features side by side instead of stacked — and
+   only a genuinely short window falls back to scrolling. */
+@media (min-width: 781px) and (max-height: 860px) {
+  .lobby-start { padding: 26px 36px; gap: 34px; }
+  .lobby-start-visual { max-width: 240px; }
+  .lobby-start-title { font-size: 29px; margin-bottom: 8px; }
+  .lobby-features { flex-direction: row; gap: 10px; margin: 16px 0 18px; }
+  .lobby-features li { flex: 1; align-items: flex-start; padding: 11px 12px; }
+  .lobby-input { padding: 10px 13px; }
+  .lobby-switch-row { padding: 8px 0; }
+  .lobby-start-btn { margin-top: 6px; padding: 11px 22px; }
+}
+@media (min-width: 781px) and (max-height: 730px) {
+  .lobby-start { padding: 20px 32px; gap: 30px; }
+  .lobby-start-visual { max-width: 200px; }
+  .lobby-start-title { font-size: 27px; }
+  .lobby-start-copy { line-height: 1.5; }
+  .lobby-features { margin: 14px 0 16px; }
+  .lobby-features li { padding: 10px; }
+  .lobby-switch-row { padding: 7px 0; }
+  .lobby-start-btn { margin-top: 4px; padding: 10px 20px; }
+}
 @media (prefers-reduced-motion: reduce) {
   .live-dot,
   .lobby-status.live i,
