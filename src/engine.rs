@@ -1976,7 +1976,7 @@ impl StreamEngine {
     /// anywhere in the app can always lend it.
     fn sibling_candidates(&self, track: &Track) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
-        let mut push = |id: &str, out: &mut Vec<String>| {
+        let push = |id: &str, out: &mut Vec<String>| {
             if id != track.id && !out.iter().any(|x| x == id) && out.len() < 16 {
                 out.push(id.to_string());
             }
@@ -2036,7 +2036,9 @@ impl StreamEngine {
     /// borrower sitting on the placeholder.
     async fn borrow_sibling_cover(&self, track: &Track) -> Option<(Vec<u8>, String)> {
         for id in self.sibling_candidates(track) {
-            if let Some(bytes) = self.cover_raster_bytes_inner(&id, false).await {
+            // Boxed: serve -> borrow -> raster -> serve is a static cycle
+            // of futures even though the borrow flag stops it at runtime.
+            if let Some(bytes) = Box::pin(self.cover_raster_bytes_inner(&id, false)).await {
                 return Some(bytes);
             }
         }
@@ -4007,6 +4009,7 @@ mod tests {
 
     #[tokio::test]
     async fn serve_cover_borrows_sibling_served_art() {
+        use axum::body::to_bytes;
         use crate::sources::archive::ArchiveSource;
         use crate::sources::deezer::DeezerSource;
         use crate::sources::local::LocalSource;
