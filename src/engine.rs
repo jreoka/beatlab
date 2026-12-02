@@ -1,4 +1,7 @@
-use crate::models::{err_msg, primary_artist, upgrade_cover_url, AppResult, LyricLine, LyricsData, Track};
+use crate::models::{
+    bilingual_title_parts, core_song_title, err_msg, primary_artist, slug, upgrade_cover_url,
+    AppResult, LyricLine, LyricsData, Track,
+};
 use crate::sources::local::extract_embedded_cover;
 use crate::sources::soulseek::{GrowingFile, SlskFile};
 use crate::sources::SourceRegistry;
@@ -126,6 +129,35 @@ pub struct StreamEngine {
     cache_sem: Arc<Semaphore>,
     stream_proc_sem: Arc<Semaphore>,
     embed_sem: Arc<Semaphore>,
+}
+
+/// Artist credit reduced to its base name for cross-source matching: the
+/// primary artist with any trailing parenthetical/bracketed segment (a
+/// native-script name like "Yorushika (ヨルシカ)", a label tag, ...) cut,
+/// slugged. Two credits that differ only in that segment share a slug.
+fn base_artist_slug(artist: &str) -> String {
+    let pa = primary_artist(artist);
+    let name: &str = if pa.is_empty() { artist } else { &pa };
+    let cut = name.find(" (").or_else(|| name.find(" ["));
+    let base = match cut {
+        Some(i) => name[..i].trim(),
+        None => name.trim(),
+    };
+    slug(if base.is_empty() { name } else { base })
+}
+
+/// The core titles a track answers to: its core title plus each half of a
+/// bilingual title, mirroring the title side of `Track::song_alias_keys`.
+fn core_title_variants(track: &Track) -> Vec<String> {
+    let mut out = vec![core_song_title(&track.title)];
+    for part in bilingual_title_parts(&track.title) {
+        let c = core_song_title(&part);
+        if !c.is_empty() && !out.contains(&c) {
+            out.push(c);
+        }
+    }
+    out.retain(|c| !c.is_empty());
+    out
 }
 
 impl StreamEngine {
@@ -1775,6 +1807,7 @@ impl StreamEngine {
         }
 
         // 2. Check album cover -> albums_meta or first track of album
+        let mut sibling_tried = false;
         let mut label_for_svg = lookup_id.to_string();
         let mut candidate_url = String::new();
         let mut embedded_path: Option<PathBuf> = None;
@@ -1825,6 +1858,7 @@ impl StreamEngine {
                 // No art of its own: borrow a sibling copy's (another version
                 // of the same song, or a track on the same album) before
                 // trying an external lookup.
+                sibling_tried = true;
                 let (sib_path, sib_url) = self.sibling_cover_source(&t);
                 if sib_path.is_some() || !sib_url.is_empty() {
                     embedded_path = sib_path;
@@ -1895,6 +1929,48 @@ impl StreamEngine {
             }
         }
 
+        // Last resort: a track whose own art source existed but failed to
+        // load (dead thumbnail URL, unreadable embedded art) still borrows
+        // a sibling copy's cover before the placeholder.
+        if !sibling_tried
+            && !lookup_id.starts_with("al:")
+            && !lookup_id.starts_with("ar:")
+            && !lookup_id.starts_with("pl-")
+            && !lookup_id.starts_with("auto-")
+        {
+            if let Ok(Some(t)) = self
+                .store
+                .get_track(lookup_id)
+                .or_else(|_| self.store.get_track(raw_id))
+            {
+                let (sib_path, sib_url) = self.sibling_cover_source(&t);
+                if let Some(path) = sib_path {
+                    if let Some((bytes, mime)) = extract_embedded_cover(&path) {
+                        let _ = tokio::fs::write(&cache_file, &bytes).await;
+                        let _ = tokio::fs::write(&meta_file, &mime).await;
+                        self.mirror_asset("cover", lookup_id, bytes.clone(), "img", &mime, "");
+                        return image_response(bytes, &mime);
+                    }
+                }
+                if !sib_url.is_empty() {
+                    if let Some((bytes, mime)) = self.fetch_image_bytes(&sib_url).await {
+                        let _ = tokio::fs::write(&cache_file, &bytes).await;
+                        let _ = tokio::fs::write(&meta_file, &mime).await;
+                        let _ = tokio::fs::write(&src_file, &sib_url).await;
+                        self.mirror_asset(
+                            "cover",
+                            lookup_id,
+                            bytes.clone(),
+                            "img",
+                            &mime,
+                            &sib_url,
+                        );
+                        return image_response(bytes, &mime);
+                    }
+                }
+            }
+        }
+
         svg_cover_response(&label_for_svg)
     }
 
@@ -1941,6 +2017,30 @@ impl StreamEngine {
             for sib in sibs.iter().filter(|s| s.song_key() == key) {
                 if let Some(p) = consider(sib, &track.id, &mut url) {
                     return (Some(p), String::new());
+                }
+            }
+        }
+        if !url.is_empty() {
+            return (None, url);
+        }
+        // Copies credited under a variant of the same artist name — a
+        // native-script parenthetical like "Yorushika (ヨルシカ)", say —
+        // get a different artist id and song key, so the lookups above
+        // miss them. Final pass: scan the catalogue for the same core
+        // title under the same base artist name.
+        let want_artist = base_artist_slug(&track.artist);
+        let want_titles = core_title_variants(track);
+        if !want_artist.is_empty() && want_artist != "unknown" && !want_titles.is_empty() {
+            if let Ok(all) = self.store.all_tracks(8000, 0) {
+                for sib in all.iter().filter(|sib| {
+                    base_artist_slug(&sib.artist) == want_artist
+                        && core_title_variants(sib)
+                            .iter()
+                            .any(|t| want_titles.contains(t))
+                }) {
+                    if let Some(p) = consider(sib, &track.id, &mut url) {
+                        return (Some(p), String::new());
+                    }
                 }
             }
         }
@@ -3815,6 +3915,87 @@ mod tests {
         store.upsert_tracks(&[lonely.clone()]).unwrap();
         let (path, url) = engine.sibling_cover_source(&lonely);
         assert!(path.is_none() && url.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sibling_cover_source_matches_artist_name_variants() {
+        use crate::sources::archive::ArchiveSource;
+        use crate::sources::deezer::DeezerSource;
+        use crate::sources::local::LocalSource;
+        use crate::sources::soulseek::SoulseekSource;
+        use crate::sources::ytm::YtmSource;
+        use crate::sources::SourceRegistry;
+
+        let dir = std::env::temp_dir().join(format!("beatlab_sibcover_var_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open_memory().unwrap();
+        let sources = SourceRegistry::new(
+            DeezerSource::new(),
+            YtmSource::new(),
+            ArchiveSource::new(),
+            Arc::new(LocalSource::new(store.clone(), vec![])),
+            SoulseekSource::new(store.clone(), dir.join("slsk")),
+        );
+        let engine = StreamEngine::new(store.clone(), sources, &dir, 1.0);
+
+        // The lossless copy is credited plainly and sits on a differently
+        // named album; the copy carrying the art uses the native-script
+        // parenthetical credit, so neither the album lookup nor the
+        // artist-id/song-key lookup can see it — only the widened
+        // base-artist + core-title pass can.
+        let artless = Track {
+            id: "slsk:sun-hq".into(),
+            source: "soulseek".into(),
+            title: "Sun".into(),
+            artist: "Yorushika".into(),
+            album: "2025 - Second Person".into(),
+            duration: 265,
+            ..Default::default()
+        };
+        let twin = Track {
+            id: "ytm:sun".into(),
+            source: "ytm".into(),
+            title: "Sun".into(),
+            artist: "Yorushika (ヨルシカ)".into(),
+            album: "second person".into(),
+            duration: 265,
+            cover_url: "https://cdn.example/sun.jpg".into(),
+            ..Default::default()
+        };
+        store.upsert_tracks(&[artless.clone(), twin]).unwrap();
+        assert_ne!(artless.artist_id(), "ar:yorushika-ヨルシカ");
+        assert_ne!(artless.song_key(), twin.song_key());
+
+        let (path, url) = engine.sibling_cover_source(&artless);
+        assert!(path.is_none());
+        assert_eq!(url, "https://cdn.example/sun.jpg");
+
+        // A same-titled track by a genuinely different artist must not match.
+        let other = Track {
+            id: "dz:sun-other".into(),
+            source: "deezer".into(),
+            title: "Sun".into(),
+            artist: "Sun Ra".into(),
+            album: "Singles".into(),
+            duration: 200,
+            cover_url: "https://cdn.example/other-sun.jpg".into(),
+            ..Default::default()
+        };
+        store.upsert_tracks(&[other]).unwrap();
+        let solo = Track {
+            id: "loc:sun-solo".into(),
+            source: "local".into(),
+            title: "Sun".into(),
+            artist: "Yorushika".into(),
+            album: "Unreleased".into(),
+            ..Default::default()
+        };
+        store.upsert_tracks(&[solo.clone()]).unwrap();
+        let (path, url) = engine.sibling_cover_source(&solo);
+        assert!(path.is_none());
+        assert_eq!(url, "https://cdn.example/sun.jpg");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
