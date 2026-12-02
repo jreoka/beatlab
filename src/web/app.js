@@ -692,7 +692,7 @@
             updatePlayButton(true);
             setMediaPlaybackState('playing');
             updateMediaPositionState(true);
-            syncActiveLyricLine((audio.currentTime || 0) * 1000);
+            syncActiveLyricLine(songPositionSec() * 1000);
           } else {
             // Android SystemUI can drop Chrome's idle media notification while backgrounded;
             // force the next play() to republish full metadata & handlers.
@@ -948,10 +948,10 @@
     const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
     if (!force && nowMs - state.lastPositionStateAt < 4000) return;
     const cur = currentTrack();
-    const duration = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : cur ? cur.duration : 0;
+    const duration = songDurationSec(cur);
     const rawPos =
       Number.isFinite(audio.currentTime) && audio.currentTime > 0
-        ? audio.currentTime
+        ? songPositionSec()
         : state.pendingSeekSec > 0
           ? state.pendingSeekSec
           : 0;
@@ -2651,7 +2651,7 @@
       body: JSON.stringify({
         currentId: cur ? cur.id : '',
         currentIndex: Math.max(0, state.queueIndex),
-        positionMs: Math.floor((audio.currentTime || 0) * 1000),
+        positionMs: Math.floor(songPositionSec() * 1000),
         trackIds: state.queue.map((t) => t.id),
       }),
     }).catch(() => {});
@@ -3560,7 +3560,7 @@
             ${
               mix.savedPlaylistId
                 ? `<button class="btn-secondary" onclick="App.navigate('playlist/${navSeg(mix.savedPlaylistId)}')">Saved ✓</button>
-                   <button class="btn-secondary" style="color:#fda4af" onclick="App.deletePlaylist(${esc(JSON.stringify(mix.savedPlaylistId))})">Delete Playlist</button>`
+                   <button class="btn-secondary danger-text" onclick="App.deletePlaylist(${esc(JSON.stringify(mix.savedPlaylistId))})">Delete Playlist</button>`
                 : `<button class="btn-secondary" onclick="App.promptSaveInstantMix()">+ Save to Playlists</button>`
             }
             <button class="btn-secondary" onclick="App.shareCurrentInstantMix()">${ICONS.share} Share Mix</button>
@@ -4980,7 +4980,7 @@
             ${tracks.length && pl.public ? `<button class="btn-secondary" onclick="App.sharePlaylist(${esc(JSON.stringify(pl.id))}, ${esc(JSON.stringify(pl.name))}, ${esc(JSON.stringify(pl.ownerName))}, ${esc(JSON.stringify(pl.coverUrl))})">${ICONS.share} Share</button>` : ''}
             ${d.isOwner && !pl.isAuto ? `<button class="btn-secondary" onclick="App.promptEditPlaylist(${esc(JSON.stringify(pl.id))}, ${esc(JSON.stringify(pl.name))}, ${esc(JSON.stringify(pl.comment || ''))}, ${!!pl.public})">Edit</button>` : ''}
             <button class="btn-secondary" id="pl-hero-pin-btn" onclick="App.togglePinPlaylist(${esc(JSON.stringify(pl.id))})">${ICONS.pin} ${isPlaylistPinned(pl.id) ? 'Pinned' : 'Pin to Sidebar'}</button>
-            ${d.isOwner && !pl.isAuto ? `<button class="btn-secondary" style="color:#fda4af" onclick="App.deletePlaylist(${esc(JSON.stringify(pl.id))})">Delete</button>` : ''}
+            ${d.isOwner && !pl.isAuto ? `<button class="btn-secondary danger-text" onclick="App.deletePlaylist(${esc(JSON.stringify(pl.id))})">Delete</button>` : ''}
           </div>
         </div>
       </div>`;
@@ -5756,6 +5756,8 @@
       if (el === document.body || el === document.documentElement) break;
       if (el.id === 'text-tooltip') return null;
       if (el.hasAttribute('data-no-overflow-tip')) return null;
+      // Page headers clip their decorative shapes, not text.
+      if (el.classList.contains('hero-header')) return null;
       if (typeof el.closest === 'function' && el.closest('.stats-tip-target')) return null;
       const tag = el.tagName;
       if (
@@ -7203,6 +7205,91 @@
     return url;
   }
 
+  // ---------------------------------------------------------------------------
+  // Song position vs. stream position
+  //
+  // Most streams are the file itself: the <audio> clock is the song's clock and
+  // seeking is a byte-range request. Streams the browser can't decode
+  // (`compat=1`) and streams reopened mid-song (`t=`) are live ffmpeg
+  // transcodes instead: their clock restarts at `t`, and they can't be seeked
+  // in place (a range request on a transcode stalls into silence). Everything
+  // that reads or moves the position goes through these helpers.
+  // ---------------------------------------------------------------------------
+  function streamOffsetSec() {
+    const m = /[?&]t=([\d.]+)/.exec(audio.getAttribute('src') || '');
+    return m ? parseFloat(m[1]) || 0 : 0;
+  }
+
+  function isTranscodedStream() {
+    return /[?&](compat=1|t=)/.test(audio.getAttribute('src') || '');
+  }
+
+  function songPositionSec() {
+    const t = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
+    return streamOffsetSec() + t;
+  }
+
+  function songDurationSec(track = currentTrack()) {
+    const offset = streamOffsetSec();
+    const known = track && track.duration > 0 ? track.duration : 0;
+    if (Number.isFinite(audio.duration) && audio.duration > 0) {
+      // A reopened transcode only knows the part that's left.
+      return offset > 0 ? Math.max(known, offset + audio.duration) : audio.duration;
+    }
+    return known;
+  }
+
+  // Diagnostics: the Android app forwards console.warn lines into its
+  // "Share playback log", so note why playback jumped or reopened there.
+  const IS_ANDROID_APP = typeof navigator !== 'undefined' && /BeatlabAndroid\//i.test(navigator.userAgent || '');
+  function playbackNote(msg) {
+    if (IS_ANDROID_APP) {
+      try {
+        console.warn(`[playback] ${msg}`);
+      } catch {}
+    }
+  }
+
+  // Move to `sec` within the current song.
+  function seekSongTo(sec, { reason = 'seek' } = {}) {
+    const cur = currentTrack();
+    if (!cur || !Number.isFinite(sec)) return;
+    const total = songDurationSec(cur);
+    const target = Math.max(0, total > 1 ? Math.min(sec, total - 0.5) : sec);
+    if (!isTranscodedStream()) {
+      audio.currentTime = target;
+      return;
+    }
+    const offset = streamOffsetSec();
+    const within = target - offset;
+    // Inside what this transcode has already buffered: an in-place seek is safe.
+    try {
+      for (let i = 0; i < audio.buffered.length; i++) {
+        if (within >= audio.buffered.start(i) && within <= audio.buffered.end(i) - 0.25) {
+          audio.currentTime = within;
+          return;
+        }
+      }
+    } catch {}
+    // Otherwise ask the server to start a fresh transcode at the target.
+    const wasPlaying = !audio.paused && !state.intentionalPause;
+    playbackNote(`${reason}: reopening transcoded stream at ${target.toFixed(1)}s (was ${songPositionSec().toFixed(1)}s)`);
+    state.pendingSeekSec = 0;
+    state.isSwitchingTrack = true;
+    state.switchGuardUntil = Date.now() + 800;
+    try {
+      audio.src = buildStreamUrl(cur, true, target);
+    } finally {
+      state.isSwitchingTrack = false;
+    }
+    if (wasPlaying) {
+      audio.play().catch((e) => {
+        if (e && e.name === 'AbortError') return;
+        updatePlayButton(false);
+      });
+    }
+  }
+
   function clearPlaybackRecovery() {
     if (state.networkRetryTimer) {
       clearTimeout(state.networkRetryTimer);
@@ -7563,7 +7650,17 @@
       }
     };
 
-    const currentPos = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
+    const currentPos = songPositionSec();
+
+    // A copy whose length differs is a different master or version: the same
+    // timestamp lands on different audio, so swapping mid-song sounds like a
+    // jump. Keep the current stream once the song is under way.
+    const oldDur = oldTrack.duration > 0 ? oldTrack.duration : 0;
+    const newDur = newTrack.duration > 0 ? newTrack.duration : 0;
+    if (currentPos >= 0.5 && oldDur && newDur && Math.abs(oldDur - newDur) > 2) {
+      playbackNote(`quality upgrade for "${oldTrack.title}" skipped mid-song: length ${oldDur}s vs ${newDur}s`);
+      return;
+    }
 
     // If audio was intentionally paused, swap immediately in place without starting playback.
     if (state.intentionalPause && audio.paused) {
@@ -7630,11 +7727,12 @@
       const latest = currentTrack();
       if (!latest || latest.id !== oldTrack.id) return;
 
-      const livePos = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
+      const livePos = songPositionSec();
       const wasPlaying = !audio.paused && !state.intentionalPause;
 
       swapQueueSlot();
       state.compatAttemptedId = '';
+      playbackNote(`quality upgrade for "${oldTrack.title}": swapping stream at ${livePos.toFixed(1)}s`);
       state.pendingSeekSec = livePos > 0.35 ? livePos : 0;
       refreshActiveTrackUpgradeUI(newTrack);
 
@@ -7985,8 +8083,8 @@
       [
         'seekto',
         (details) => {
-          if (details.seekTime != null && Number.isFinite(audio.duration)) {
-            audio.currentTime = details.seekTime;
+          if (details.seekTime != null && Number.isFinite(details.seekTime)) {
+            seekSongTo(details.seekTime, { reason: 'media-session seek' });
             updateMediaPositionState(true);
           }
         },
@@ -8153,7 +8251,7 @@
     const cream = [255, 248, 238];
     let ll = 0.52;
     let accL = hslToRgb(hue, s, ll);
-    while (contrastRatio(accL, cream) < 3.4 && ll > 0.28) {
+    while (contrastRatio(accL, cream) < 4.4 && ll > 0.22) {
       ll -= 0.02;
       accL = hslToRgb(hue, s, ll);
     }
@@ -8793,6 +8891,60 @@
     return appendRadioTracks(cur.id);
   }
 
+  // "Same song" keys, mirroring Track::song_alias_keys on the server: primary
+  // artist + core title, plus each half of a two-script title
+  // (`絆ノ奇跡 - Kizuna No Kiseki` also matches `Kizuna No Kiseki`).
+  const SONG_VERSION_WORDS = new Set([
+    'remaster', 'remastered', 'live', 'acoustic', 'unplugged', 'demo', 'instrumental', 'karaoke', 'version',
+    'edit', 'radio', 'single', 'album', 'explicit', 'clean', 'mono', 'stereo', 'deluxe', 'mix', 'remix', 'cover',
+    'official', 'audio', 'video', 'lyric', 'lyrics', 'hd', '4k', 'hq', 'mv', 'pv', 'ver', 'tv', 'size', 'short',
+  ]);
+  const songWords = (s) => String(s || '').toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+  const isVersionWord = (w) => SONG_VERSION_WORDS.has(w) || /^(19|20)\d\d$/.test(w);
+  function coreSongTitle(title) {
+    const words = songWords(String(title || '').replace(/[([【][^)\]】]*[)\]】]/g, ' '));
+    while (words.length > 1 && isVersionWord(words[words.length - 1])) words.pop();
+    return words.join(' ');
+  }
+  function bilingualTitleParts(title) {
+    const t = String(title || '').trim();
+    let halves = null;
+    const sep = t.match(/^(.+?)\s(?:-|–|—|\/|\|)\s(.+)$/) || t.match(/^(.+?)／(.+)$/);
+    if (sep) halves = [sep[1], sep[2]];
+    else {
+      const br = t.match(/^(.+?)\s*[(（[【「](.+)[)）\]】」]\s*$/);
+      if (br) halves = [br[1], br[2]];
+    }
+    if (!halves) return [];
+    const [a, b] = halves.map((h) => h.trim());
+    const versionOnly = (s) => {
+      const w = songWords(s);
+      return w.length > 0 && w.every(isVersionWord);
+    };
+    if (!a || !b || versionOnly(a) || versionOnly(b)) return [];
+    const latinish = (s) => {
+      const letters = [...s].filter((c) => /\p{L}/u.test(c));
+      if (!letters.length) return null;
+      const latin = letters.filter((c) => c <= 'ɏ').length;
+      return latin > letters.length - latin;
+    };
+    const la = latinish(a);
+    const lb = latinish(b);
+    if (la === null || lb === null || la === lb) return [];
+    return [a, b];
+  }
+  function songAliasKeys(t) {
+    if (!t) return [];
+    const primary = String(t.artist || '').split(/\s*(?:,|&|\/|;|\bfeat\.|\bft\.|\bfeat\b)\s*/i)[0];
+    const artist = songWords(primary).join('-') || 'unknown';
+    const keys = new Set([`${artist}|${coreSongTitle(t.title)}`]);
+    for (const part of bilingualTitleParts(t.title)) {
+      const core = coreSongTitle(part);
+      if (core) keys.add(`${artist}|${core}`);
+    }
+    return [...keys];
+  }
+
   function appendRadioTracks(seedId, { retries = 2 } = {}) {
     if (state.radioInFlight) return state.radioInFlight;
     const reqToken = ++state.radioReqToken;
@@ -8826,16 +8978,22 @@
       const mergeTracks = (tracks) => {
         const recs = cacheTracks(tracks || []);
         const existing = new Set(state.queue.map((t) => t.id));
+        const songs = new Set(state.queue.flatMap(songAliasKeys));
         let added = 0;
         for (const r of recs) {
-          if (r && r.id && !existing.has(r.id)) {
-            state.queue.push(r);
-            if (Array.isArray(state.unshuffledQueue)) {
-              state.unshuffledQueue.push(r);
-            }
-            existing.add(r.id);
-            added++;
+          if (!r || !r.id || existing.has(r.id)) continue;
+          const keys = songAliasKeys(r);
+          if (keys.some((k) => songs.has(k))) {
+            playbackNote(`radio: skipped "${r.title}", already queued under another spelling`);
+            continue;
           }
+          state.queue.push(r);
+          if (Array.isArray(state.unshuffledQueue)) {
+            state.unshuffledQueue.push(r);
+          }
+          existing.add(r.id);
+          for (const k of keys) songs.add(k);
+          added++;
         }
         return added;
       };
@@ -9113,16 +9271,18 @@
     const playToken = state.activeAudioToken;
     const resumePos =
       Number.isFinite(audio.currentTime) && audio.currentTime > 0.5
-        ? audio.currentTime
+        ? songPositionSec()
         : state.pendingSeekSec > 0.5
           ? state.pendingSeekSec
           : 0;
     if (needsReload) {
-      state.pendingSeekSec = resumePos;
+      // Transcodes start server-side at the position; direct files seek after load.
+      const compat = state.compatAttemptedId === cur.id;
+      state.pendingSeekSec = compat ? 0 : resumePos;
       state.isSwitchingTrack = true;
       state.switchGuardUntil = Date.now() + 800;
       try {
-        audio.src = buildStreamUrl(cur, state.compatAttemptedId === cur.id, 0, Date.now() % 10000);
+        audio.src = buildStreamUrl(cur, compat, compat ? resumePos : 0, Date.now() % 10000);
       } finally {
         state.isSwitchingTrack = false;
       }
@@ -9164,9 +9324,10 @@
   function prevTrack() {
     if (!state.queue.length) return;
     haptic('medium');
-    if (audio.currentTime > 4 || (state.queueIndex === 0 && state.repeat !== 'all')) {
+    if (songPositionSec() > 4 || (state.queueIndex === 0 && state.repeat !== 'all')) {
       state.intentionalPause = false;
-      audio.currentTime = 0;
+      playbackNote(`previous: restarting "${currentTrack()?.title || ''}" from ${songPositionSec().toFixed(1)}s`);
+      seekSongTo(0, { reason: 'previous' });
       if (audio.paused) audio.play().catch(() => {});
       return;
     }
@@ -9181,7 +9342,7 @@
       manual &&
       cur &&
       cur.id === state.lastCommittedTrackId &&
-      audio.currentTime < 25 &&
+      songPositionSec() < 25 &&
       state.lastScrobbleCompleteId !== cur.id
     ) {
       state.lastCommittedTrackId = '';
@@ -9366,7 +9527,7 @@
       if (!cur || !audio.error || !audio.getAttribute('src')) return;
       const errToken = state.activeAudioToken;
       const code = audio.error.code;
-      const pos = audio.currentTime || 0;
+      const pos = songPositionSec();
       const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
       if (
         !isOffline &&
@@ -9376,6 +9537,7 @@
       ) {
         state.compatAttemptedId = cur.id;
         state.intentionalPause = false;
+        playbackNote(`decode error ${code} on "${cur.title}": reopening as a transcode at ${pos.toFixed(1)}s`);
         state.isSwitchingTrack = true;
         state.switchGuardUntil = Date.now() + 800;
         try {
@@ -9420,7 +9582,7 @@
         state.intentionalPause = false;
         // Each loop is a fresh listen: let the next pass past 75% count as complete.
         state.lastScrobbleCompleteId = '';
-        audio.currentTime = 0;
+        seekSongTo(0, { reason: 'repeat one' });
         audio.play().catch(() => {});
         return;
       }
@@ -9446,8 +9608,8 @@
         setAudioLoading(false);
       }
       const cur = currentTrack();
-      const total = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : cur ? cur.duration : 0;
-      const pos = audio.currentTime || 0;
+      const total = songDurationSec(cur);
+      const pos = songPositionSec();
       updateMediaPositionState(false);
       maybeSendNowPlayingHeartbeat();
       if (cur && total > 20 && pos / total >= 0.75 && state.lastScrobbleCompleteId !== cur.id) {
@@ -9476,8 +9638,7 @@
       el.addEventListener('input', (e) => {
         state.seeking = true;
         const val = parseFloat(e.target.value) || 0;
-        const cur = currentTrack();
-        const total = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : cur ? cur.duration : 0;
+        const total = songDurationSec();
         if ($('pb-seek') && e.target !== $('pb-seek')) $('pb-seek').value = String(val);
         if ($('fs-seek') && e.target !== $('fs-seek')) $('fs-seek').value = String(val);
         paintSeekFill();
@@ -9489,10 +9650,9 @@
       });
       el.addEventListener('change', (e) => {
         state.seeking = false;
-        const cur = currentTrack();
-        const total = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : cur ? cur.duration : 0;
+        const total = songDurationSec();
         if (total > 0) {
-          audio.currentTime = (parseFloat(e.target.value) / 100) * total;
+          seekSongTo((parseFloat(e.target.value) / 100) * total, { reason: 'seek bar' });
           haptic('tap');
           if (state.queue.length) saveServerQueue();
         }
@@ -11263,9 +11423,9 @@
         state.lastSkipKeyAt = now;
         prevTrack();
       } else if (e.key === 'ArrowRight') {
-        audio.currentTime = Math.min(audio.duration || 9999, (audio.currentTime || 0) + 5);
+        seekSongTo(songPositionSec() + 5, { reason: 'key +5s' });
       } else if (e.key === 'ArrowLeft') {
-        audio.currentTime = Math.max(0, (audio.currentTime || 0) - 5);
+        seekSongTo(Math.max(0, songPositionSec() - 5), { reason: 'key -5s' });
       } else if (e.key.toLowerCase() === 'm') {
         if (e.repeat) return;
         App.toggleMute();
@@ -12366,8 +12526,7 @@
   // Position of the host's audio within the current track. Streams reopened
   // with `?t=` (on-the-fly transcodes) restart their clock at that offset.
   function hostAudioOffsetSec() {
-    const m = /[?&]t=([\d.]+)/.exec(audio.getAttribute('src') || '');
-    return m ? parseFloat(m[1]) || 0 : 0;
+    return streamOffsetSec();
   }
 
   function lobbyPayload() {
@@ -13362,7 +13521,7 @@
       if (Number.isFinite(ms)) {
         haptic('tap');
         state.intentionalPause = false;
-        audio.currentTime = ms / 1000;
+        seekSongTo(ms / 1000, { reason: 'lyric tap' });
         if (audio.paused) audio.play().catch(() => {});
       }
     },
@@ -14311,6 +14470,8 @@
         artist: t.artist || '',
         album: t.album || '',
         coverUrl,
+        positionSec: songPositionSec(),
+        durationSec: songDurationSec(t),
       };
     },
     // Transport controls from the notification, lock screen, headset and car.
@@ -14329,8 +14490,8 @@
           prevTrack();
           return true;
         case 'seekto':
-          if (Number.isFinite(arg) && Number.isFinite(audio.duration)) {
-            audio.currentTime = Math.max(0, Math.min(arg, audio.duration));
+          if (Number.isFinite(arg)) {
+            seekSongTo(arg, { reason: 'native seek' });
             updateMediaPositionState(true);
           }
           return true;

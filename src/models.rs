@@ -542,6 +542,26 @@ impl Track {
         format!("{}|{}", slug(a), core_song_title(&self.title))
     }
 
+    /// Every "same song" key for this track: [`song_key`](Self::song_key) plus one per
+    /// half of a two-script title, so `絆ノ奇跡 - Kizuna No Kiseki` matches a plain
+    /// `Kizuna No Kiseki` (or `絆ノ奇跡`) by the same artist.
+    pub fn song_alias_keys(&self) -> Vec<String> {
+        let mut keys = vec![self.song_key()];
+        let pa = primary_artist(&self.artist);
+        let a = slug(if pa.is_empty() { &self.artist } else { &pa });
+        for part in bilingual_title_parts(&self.title) {
+            let core = core_song_title(&part);
+            if core.is_empty() {
+                continue;
+            }
+            let key = format!("{a}|{core}");
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+        keys
+    }
+
     /// Version-preserving key for tracks within an album: strips release/codec/upload
     /// tags (`[FLAC]`, `(24bit-48kHz)`, `(Official Audio)`) while keeping musical version
     /// qualifiers (`(Instrumental)`, `(TV Size)`, `(Acoustic)`, `(Remix)`, `(Live)`).
@@ -1177,27 +1197,77 @@ pub fn titles_have_version_mismatch(a: &str, b: &str) -> bool {
 }
 
 /// Strips parenthetical suffixes, punctuation, and trailing version words ("remaster", "live", "radio edit", year).
-pub fn core_song_title(s: &str) -> String {
-    let mut stripped = String::with_capacity(s.len());
-    let mut depth = 0i32;
-    for ch in s.chars() {
-        match ch {
-            '(' | '[' | '\u{3010}' => depth += 1,
-            ')' | ']' | '\u{3011}' => {
-                if depth > 0 {
-                    depth -= 1;
-                }
-            }
-            '\u{300c}' | '\u{300d}' | '\u{300e}' | '\u{300f}' => stripped.push(' '),
-            _ => {
-                if depth == 0 {
-                    stripped.push(ch);
+/// Latin vs. other-script letters in `s` (digits and punctuation don't count).
+fn script_letters(s: &str) -> (usize, usize) {
+    let mut latin = 0;
+    let mut other = 0;
+    for ch in s.chars().filter(|c| c.is_alphabetic()) {
+        if ch <= '\u{024F}' {
+            latin += 1;
+        } else {
+            other += 1;
+        }
+    }
+    (latin, other)
+}
+
+/// True when `part` carries only version/upload words (`TV Size`, `Remastered 2011`).
+fn is_version_only(part: &str) -> bool {
+    let mut any = false;
+    for w in part.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()) {
+        let w = w.to_lowercase();
+        let is_year = w.len() == 4 && w.chars().all(|c| c.is_ascii_digit());
+        if !(VERSION_WORDS.contains(&w.as_str()) || is_year) {
+            return false;
+        }
+        any = true;
+    }
+    any
+}
+
+/// The two halves of a title written in two scripts, e.g. `絆ノ奇跡 - Kizuna No Kiseki`
+/// or `紅蓮華 (Gurenge)`. Empty unless one half is Latin and the other isn't, so
+/// `Song - Remastered 2011` or `Song (Live)` never split into "aliases".
+pub fn bilingual_title_parts(title: &str) -> Vec<String> {
+    let t = title.trim();
+    let mut halves: Option<(String, String)> = None;
+    for sep in [" - ", " – ", " — ", " / ", "／", " | "] {
+        if let Some((a, b)) = t.split_once(sep) {
+            halves = Some((a.trim().to_string(), b.trim().to_string()));
+            break;
+        }
+    }
+    if halves.is_none() {
+        for (open, close) in [('(', ')'), ('（', '）'), ('[', ']'), ('【', '】'), ('「', '」')] {
+            if let (Some(i), Some(j)) = (t.find(open), t.rfind(close)) {
+                if i > 0 && j > i {
+                    let main = t[..i].trim().to_string();
+                    let inner = t[i + open.len_utf8()..j].trim().to_string();
+                    halves = Some((main, inner));
+                    break;
                 }
             }
         }
     }
+    let Some((a, b)) = halves else { return Vec::new() };
+    if a.is_empty() || b.is_empty() || is_version_only(&a) || is_version_only(&b) {
+        return Vec::new();
+    }
+    let (al, ao) = script_letters(&a);
+    let (bl, bo) = script_letters(&b);
+    if al + ao == 0 || bl + bo == 0 {
+        return Vec::new();
+    }
+    let a_latin = al > ao;
+    let b_latin = bl > bo;
+    if a_latin == b_latin {
+        return Vec::new();
+    }
+    vec![a, b]
+}
 
-    let version_words: HashSet<&str> = [
+/// Words that mark an upload/version rather than the song itself.
+const VERSION_WORDS: &[&str] = &[
         "remaster",
         "remastered",
         "live",
@@ -1233,9 +1303,29 @@ pub fn core_song_title(s: &str) -> String {
         "tv",
         "size",
         "short",
-    ]
-    .into_iter()
-    .collect();
+];
+
+pub fn core_song_title(s: &str) -> String {
+    let mut stripped = String::with_capacity(s.len());
+    let mut depth = 0i32;
+    for ch in s.chars() {
+        match ch {
+            '(' | '[' | '\u{3010}' => depth += 1,
+            ')' | ']' | '\u{3011}' => {
+                if depth > 0 {
+                    depth -= 1;
+                }
+            }
+            '\u{300c}' | '\u{300d}' | '\u{300e}' | '\u{300f}' => stripped.push(' '),
+            _ => {
+                if depth == 0 {
+                    stripped.push(ch);
+                }
+            }
+        }
+    }
+
+    let version_words: HashSet<&str> = VERSION_WORDS.iter().copied().collect();
 
     let mut tokens: Vec<String> = stripped
         .split(|c: char| !c.is_alphanumeric())
@@ -1593,6 +1683,32 @@ mod tests {
         };
         assert_eq!(t1.song_key(), t2.song_key());
         assert_eq!(t1.song_key(), "kansas|carry on wayward son");
+    }
+
+    #[test]
+    fn song_alias_keys_match_two_script_titles() {
+        let mk = |artist: &str, title: &str| Track {
+            artist: artist.into(),
+            title: title.into(),
+            ..Default::default()
+        };
+        let shares = |a: &Track, b: &Track| {
+            let ka = a.song_alias_keys();
+            b.song_alias_keys().iter().any(|k| ka.contains(k))
+        };
+        // The duplicate seen in Next Up: same song, two spellings and casings.
+        let jp = mk("MAN WITH A MISSION, milet", "絆ノ奇跡 - Kizuna No Kiseki");
+        let en = mk("Man With A Mission, milet", "Kizuna No Kiseki");
+        assert!(shares(&jp, &en));
+        assert!(shares(&jp, &mk("MAN WITH A MISSION", "絆ノ奇跡")));
+        // Bracketed romanisation.
+        assert!(shares(&mk("LiSA", "紅蓮華 (Gurenge)"), &mk("LiSA", "Gurenge")));
+        // Version tags are never aliases: these stay distinct songs.
+        assert!(!shares(&mk("LiSA", "紅蓮華 (TV Size)"), &mk("LiSA", "炎 (TV Size)")));
+        assert!(bilingual_title_parts("Carry On Wayward Son - Remastered 2011").is_empty());
+        assert!(bilingual_title_parts("Hello - Goodbye").is_empty());
+        // Another artist's song with the same romanised title is not a match.
+        assert!(!shares(&jp, &mk("Someone Else", "Kizuna No Kiseki")));
     }
 
     #[test]

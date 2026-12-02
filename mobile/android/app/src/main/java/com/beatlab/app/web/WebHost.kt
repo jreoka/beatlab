@@ -311,8 +311,10 @@ object WebHost {
         id: cur ? String(cur.id || '') : '', liked: !!(cur && cur.liked),
         paused: !!(a.paused || a.ended),
         buffering: !a.paused && a.readyState < 3,
-        position: isFinite(a.currentTime) ? a.currentTime : 0,
-        duration: isFinite(a.duration) ? a.duration : 0
+        // The page's song clock when it has one: streams reopened mid-song
+        // restart the <audio> clock at their start offset.
+        position: cur && isFinite(cur.positionSec) ? cur.positionSec : (isFinite(a.currentTime) ? a.currentTime : 0),
+        duration: cur && isFinite(cur.durationSec) && cur.durationSec > 0 ? cur.durationSec : (isFinite(a.duration) ? a.duration : 0)
       };
     } catch (e) { return null; }
   }
