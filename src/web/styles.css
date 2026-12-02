@@ -11046,10 +11046,14 @@ html[data-theme="light"] .mood-tile-count { background: rgb(255 255 255 / 0.45);
 .panel-backdrop,
 html[data-theme="light"] .modal-backdrop,
 html[data-theme="light"] .ctx-backdrop,
-html[data-theme="light"] .panel-backdrop { background: rgb(36 40 30 / 0.45); }
+html[data-theme="light"] .panel-backdrop { background: rgb(36 40 30 / 0.62); }
 .modal-box {
   background: var(--elevated);
-  border: 0;
+  /* Shadows are off globally, and --elevated sits very close to the app
+     background in Night Garden, so the bright hairline (the same one menus
+     use) is what separates a modal — Settings especially — from the page
+     behind it. Without it the box's edge all but disappears. */
+  border: 1.5px solid var(--border-bright);
   border-radius: 36px 36px 36px 14px;
 }
 .modal-head h2,
