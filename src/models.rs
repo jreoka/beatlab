@@ -779,6 +779,31 @@ pub fn allow_case_insensitive_artist_merge(name: &str) -> bool {
     sl.contains('-') || sl.chars().count() >= 6
 }
 
+/// True when two artist display names plausibly credit the same person in a
+/// short and a long form: equal slugs, or one slug is the other plus a
+/// word-boundary suffix ("Lilas" vs "Lilas Ikuta" -> "lilas" vs
+/// "lilas-ikuta"). Lets an album's confirmed owner outrank a bare-name match
+/// only when the names look like two credits for one artist, never for
+/// unrelated artists who merely share an album title.
+pub fn artist_names_related(a: &str, b: &str) -> bool {
+    let sa = slug(a);
+    let sb = slug(b);
+    if sa.is_empty() || sb.is_empty() {
+        return false;
+    }
+    if sa == sb {
+        return true;
+    }
+    let (short, long) = if sa.len() < sb.len() {
+        (sa.as_str(), sb.as_str())
+    } else {
+        (sb.as_str(), sa.as_str())
+    };
+    long.len() > short.len()
+        && long.starts_with(short)
+        && long.as_bytes()[short.len()] == b'-'
+}
+
 /// Key for per-artist taste maps (affinities, related-artist links, neural links).
 /// Distinctive names collapse to their slug so casing variants merge; short ambiguous
 /// names keep their exact casing (`"asu:ASU"` vs `"asu:Asu"`) so listening to one
