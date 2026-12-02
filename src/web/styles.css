@@ -8247,6 +8247,9 @@ html[data-theme="light"] .stats-portrait-badge {
 /* Page */
 .lobby-page {
   max-width: 1180px;
+  width: 100%;
+  min-height: 100%;
+  margin: 0 auto;
   display: flex;
   flex-direction: column;
   gap: 20px;
@@ -8277,19 +8280,20 @@ html[data-theme="light"] .stats-portrait-badge {
 
 /* Start (no lobby yet) */
 .lobby-start {
+  flex: 1;
   display: grid;
-  grid-template-columns: 260px minmax(0, 1fr);
+  grid-template-columns: minmax(240px, 34%) minmax(0, 1fr);
   gap: 40px;
   align-items: center;
   background: var(--surface);
   border-radius: var(--radius-lg);
   padding: 36px 40px;
-  max-width: 980px;
 }
 .lobby-start-visual {
   position: relative;
-  width: 200px;
-  height: 200px;
+  width: 100%;
+  max-width: 300px;
+  aspect-ratio: 1 / 1;
   margin: 0 auto;
   display: grid;
   place-items: center;
@@ -8297,8 +8301,8 @@ html[data-theme="light"] .stats-portrait-badge {
 .lobby-orb {
   position: relative;
   z-index: 1;
-  width: 128px;
-  height: 128px;
+  width: 52%;
+  aspect-ratio: 1 / 1;
   border-radius: 50%;
   display: grid;
   place-items: center;
@@ -8306,10 +8310,10 @@ html[data-theme="light"] .stats-portrait-badge {
   color: #04120a;
   box-shadow: 0 18px 50px rgb(var(--accent-rgb) / 0.28);
 }
-.lobby-orb svg { width: 58px; height: 58px; }
+.lobby-orb svg { width: 44%; height: 44%; }
 .lobby-orb-ring {
   position: absolute;
-  inset: 36px;
+  inset: 13%;
   border-radius: 50%;
   border: 2px solid var(--accent);
   animation: lobbyRing 2.8s ease-out infinite;
@@ -8322,14 +8326,13 @@ html[data-theme="light"] .stats-portrait-badge {
   line-height: 1.1;
   margin-bottom: 10px;
 }
-.lobby-start-copy { color: var(--text-muted); font-size: 14px; line-height: 1.55; max-width: 560px; }
+.lobby-start-copy { color: var(--text-muted); font-size: 14px; line-height: 1.55; max-width: 640px; }
 .lobby-features {
   list-style: none;
   display: flex;
   flex-direction: column;
   gap: 8px;
   margin: 22px 0 24px;
-  max-width: 560px;
 }
 .lobby-features li {
   display: flex;
@@ -8352,7 +8355,7 @@ html[data-theme="light"] .stats-portrait-badge {
 .lobby-features li > span svg { width: 16px; height: 16px; }
 .lobby-features b { display: block; font-size: 13px; margin-bottom: 2px; }
 .lobby-features small { display: block; font-size: 12px; color: var(--text-muted); line-height: 1.4; }
-.lobby-start-form { display: flex; flex-direction: column; gap: 6px; max-width: 440px; }
+.lobby-start-form { display: flex; flex-direction: column; gap: 6px; max-width: 560px; }
 .lobby-start-btn {
   display: inline-flex;
   align-items: center;
