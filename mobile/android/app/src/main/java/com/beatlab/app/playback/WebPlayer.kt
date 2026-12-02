@@ -121,6 +121,16 @@ class WebPlayer : SimpleBasePlayer(Looper.getMainLooper()) {
         invalidateState()
     }
 
+    /** Clears the optimistic starting state if preparing to play failed before handing off. */
+    fun cancelStarting() {
+        if (wantPlaying != true) return
+        playRequestedAt = 0
+        main.removeCallbacks(retryPlay)
+        main.removeCallbacks(giveUpPlay)
+        wantPlaying = null
+        invalidateState()
+    }
+
     override fun getState(): State {
         val s = web
         val playing = wantPlaying ?: s.playing

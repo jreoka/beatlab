@@ -191,7 +191,7 @@ object WebHost {
             PlaybackLog.log("web", it)
             return
         }
-        if (!pageReady) {
+        if (!pageReady && msg.optBoolean("ready")) {
             pageReady = true
             loadFailed = false
             pending.forEach { webView?.evaluateJavascript(it, null) }
@@ -248,6 +248,7 @@ object WebHost {
 
         override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
             pageReady = false
+            loadFailed = false
         }
 
         override fun onReceivedError(view: WebView, request: WebResourceRequest, error: android.webkit.WebResourceError) {
@@ -338,7 +339,8 @@ object WebHost {
   function report() {
     var token = '';
     try { token = localStorage.getItem('beatlab_token') || ''; } catch (e) {}
-    try { BeatlabAndroid.postMessage(JSON.stringify({ state: read(), token: token, light: pageLight() })); } catch (e) {}
+    var ready = !!(window.BeatlabNative || document.readyState === 'complete');
+    try { BeatlabAndroid.postMessage(JSON.stringify({ ready: ready, state: read(), token: token, light: pageLight() })); } catch (e) {}
   }
   window.__beatlabNative = {
     command: function (action, arg) {
@@ -426,6 +428,7 @@ object WebHost {
     report();
   }, 1000);
   document.addEventListener('DOMContentLoaded', report);
+  window.addEventListener('load', report);
 })();
 """.trimIndent()
 }

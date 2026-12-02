@@ -260,13 +260,31 @@ class PlaybackService : MediaLibraryService() {
         ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> = scope.future {
             // Before any network call: see WebPlayer.prepareToPlay.
             player.prepareToPlay()
-            check(Api.isSignedIn) { "Not signed in" }
-            val key = listOf("librecent", "quick").firstOrNull {
-                runCatching { Catalog.tracks(it, refresh = true) }.getOrDefault(emptyList()).isNotEmpty()
-            } ?: error("Nothing to resume")
-            MediaSession.MediaItemsWithStartPosition(
-                Catalog.tracks(key).map { Catalog.playable(key, it) }, 0, C.TIME_UNSET,
-            )
+            try {
+                check(Api.isSignedIn) { "Not signed in" }
+                val key = findResumableKey() ?: error("Nothing to resume")
+                MediaSession.MediaItemsWithStartPosition(
+                    Catalog.tracks(key).map { Catalog.playable(key, it) }, 0, C.TIME_UNSET,
+                )
+            } catch (t: Throwable) {
+                player.cancelStarting()
+                throw t
+            }
+        }
+
+        private suspend fun findResumableKey(): String? {
+            val keys = listOf("librecent", "quick")
+            // If the phone just left Doze via foreground promotion, the network
+            // can take a moment to come up; retry briefly before giving up.
+            repeat(3) { attempt ->
+                if (attempt > 0) delay(1_500)
+                keys.firstOrNull {
+                    runCatching { Catalog.tracks(it, refresh = true) }.getOrDefault(emptyList()).isNotEmpty()
+                }?.let { return it }
+            }
+            return keys.firstOrNull {
+                runCatching { Catalog.tracks(it, refresh = false) }.getOrDefault(emptyList()).isNotEmpty()
+            }
         }
 
         override fun onGetLibraryRoot(
