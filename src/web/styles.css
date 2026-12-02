@@ -11646,3 +11646,42 @@ html[data-theme="dark"],
 :root:not([data-theme="light"]) { --text-dim: #9b957f; }
 .stats-kpi-label,
 .imix-chips-label { color: var(--text-muted); }
+
+/* ---------------- Settings: padded cards ----------------
+   Sections became filled cards in the redesign; give them real padding so
+   text and controls (theme switch, buttons, toggles, the curator note) sit
+   inside the card instead of on its edge, and drop the old divider lines. */
+.settings-body { padding: 22px 26px 30px; }
+.settings-nav {
+  background: var(--surface);
+  border-right: 0;
+  padding: 18px 14px;
+}
+.settings-section {
+  padding: 18px 24px 16px;
+  border-radius: 26px;
+}
+.settings-section + .settings-section {
+  margin-top: 14px;
+  padding-top: 18px;
+  border-top: 0;
+}
+.settings-section-title { margin-bottom: 4px; font-size: 19px; }
+.settings-row { padding: 12px 0; gap: 18px; }
+.settings-row + .settings-row { border-top: 1px solid var(--border); }
+.settings-row > :last-child { flex-shrink: 0; }
+.settings-actions-row { padding-top: 6px; }
+.curator-note-wrap { gap: 10px; margin-top: 6px; }
+.curator-note-input {
+  background: var(--bg);
+  border: 2px solid transparent;
+  border-radius: 18px;
+  padding: 12px 14px;
+}
+.curator-note-input:focus { border-color: var(--accent); }
+.curator-note-actions { margin-top: 4px; }
+@media (max-width: 780px) {
+  .settings-body { padding: 16px 14px 28px; }
+  .settings-section { padding: 16px 16px 14px; border-radius: 22px; }
+  .settings-row { gap: 12px; }
+}
