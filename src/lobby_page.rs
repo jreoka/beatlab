@@ -1,7 +1,7 @@
 //! Public listener page for "Listen Together" lobbies (`/l/{code}`).
 //!
 //! Self-contained HTML/CSS/JS so friends without a Beatlab account can join
-//! from any browser. Visually it follows the main web player (Geist, flat
+//! from any browser. Visually it follows the main web player (grove theme, flat
 //! surfaces, pill buttons, light/dark themes).
 
 use crate::share_page::html_escape;
@@ -95,13 +95,13 @@ const TEMPLATE: &str = r##"<!DOCTYPE html>
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta name="theme-color" content="#121214" />
+  <meta name="theme-color" content="#1c1f19" />
   <title>__PAGE_TITLE__ — Beatlab</title>
   <link rel="icon" type="image/svg+xml" href="/web/favicon.svg" />
   <link rel="apple-touch-icon" sizes="180x180" href="/web/apple-touch-icon.png" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700;800&display=swap" />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght,SOFT@9..144,400..800,50..100&family=Figtree:wght@400;500;600;700;800&display=swap" />
   <meta property="og:site_name" content="Beatlab" />
   <meta property="og:type" content="website" />
   <meta property="og:title" content="__OG_TITLE__" />
@@ -117,44 +117,45 @@ const TEMPLATE: &str = r##"<!DOCTYPE html>
   <script>try{if(localStorage.getItem('beatlab_theme')==='light')document.documentElement.dataset.theme='light'}catch(e){}</script>
   <style>
     :root {
-      --bg: #121214;
-      --surface: #1b1b1e;
-      --surface-2: #242428;
-      --surface-3: #303035;
-      --border: #232327;
-      --border-bright: #34343a;
-      --text: #f4f4f5;
-      --text-muted: #a0a0ab;
-      --text-dim: #6c6c78;
-      --accent: #1ed760;
-      --accent-hover: #3be477;
-      --accent-soft: rgba(30, 215, 96, 0.12);
-      --accent-ink: #04120a;
-      --accent-blue: #38bdf8;
-      --danger: #f43f5e;
+      --bg: #1c1f19;
+      --surface: #252920;
+      --surface-2: #2e3329;
+      --surface-3: #3a4034;
+      --border: #2c3127;
+      --border-bright: #434a3c;
+      --text: #f1eadb;
+      --text-muted: #b5ae9a;
+      --text-dim: #847f6d;
+      --accent: #e8845c;
+      --accent-hover: #f29b77;
+      --accent-soft: rgb(232 132 92 / 0.14);
+      --accent-ink: #2a1a12;
+      --accent-blue: #8db6cf;
+      --danger: #ef7f73;
       --tint-opacity: 0.34;
-      --shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
-      --font: "Geist", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --shadow: 0 24px 60px rgb(10 12 8 / 0.4);
+      --font: "Figtree", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --font-display: "Fraunces", "Iowan Old Style", Georgia, serif;
       color-scheme: dark;
     }
     html[data-theme="light"] {
-      --bg: #ffffff;
-      --surface: #f4f4f5;
-      --surface-2: #ececef;
-      --surface-3: #e0e0e5;
-      --border: #ececef;
-      --border-bright: #dadade;
-      --text: #111114;
-      --text-muted: #5a5a66;
-      --text-dim: #8a8a96;
-      --accent: #16a34a;
-      --accent-hover: #15803d;
-      --accent-soft: rgba(22, 163, 74, 0.1);
-      --accent-ink: #ffffff;
-      --accent-blue: #0284c7;
-      --danger: #e11d48;
+      --bg: #f6f0e4;
+      --surface: #eee6d6;
+      --surface-2: #e5dcc9;
+      --surface-3: #d8ccb3;
+      --border: #e3d9c6;
+      --border-bright: #cfc2a7;
+      --text: #2a2b22;
+      --text-muted: #686453;
+      --text-dim: #99927c;
+      --accent: #d35f3a;
+      --accent-hover: #ba4e2b;
+      --accent-soft: rgb(211 95 58 / 0.12);
+      --accent-ink: #fff8ee;
+      --accent-blue: #4f7fa0;
+      --danger: #c0443b;
       --tint-opacity: 0.16;
-      --shadow: 0 18px 44px rgba(15, 20, 28, 0.18);
+      --shadow: 0 18px 44px rgb(74 66 44 / 0.16);
       color-scheme: light;
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -237,9 +238,9 @@ const TEMPLATE: &str = r##"<!DOCTYPE html>
     }
     .live-pill.off .live-dot { animation: none; }
     @keyframes livePulse {
-      0% { box-shadow: 0 0 0 0 rgba(30, 215, 96, 0.55); }
-      70% { box-shadow: 0 0 0 7px rgba(30, 215, 96, 0); }
-      100% { box-shadow: 0 0 0 0 rgba(30, 215, 96, 0); }
+      0% { box-shadow: 0 0 0 0 rgb(232 132 92 / 0.55); }
+      70% { box-shadow: 0 0 0 7px rgb(232 132 92 / 0); }
+      100% { box-shadow: 0 0 0 0 rgb(232 132 92 / 0); }
     }
 
     .btn-primary, .btn-secondary {
@@ -381,13 +382,13 @@ const TEMPLATE: &str = r##"<!DOCTYPE html>
     }
     .member-chip span { color: var(--text-muted); }
     .form-error {
-      background: rgba(244, 63, 94, 0.12);
-      color: #fda4af;
+      background: rgb(239 127 115 / 0.12);
+      color: #f0a198;
       padding: 9px 12px;
       border-radius: 10px;
       font-size: 13px;
     }
-    html[data-theme="light"] .form-error { color: #be123c; background: rgba(225, 29, 72, 0.08); }
+    html[data-theme="light"] .form-error { color: #c0443b; background: rgb(192 68 59 / 0.08); }
     .gate-fine { text-align: center; font-size: 12.5px; color: var(--text-dim); }
     .host-note {
       font-size: 12.5px;
@@ -408,7 +409,7 @@ const TEMPLATE: &str = r##"<!DOCTYPE html>
       color: var(--text-muted);
     }
     .notice-icon svg { width: 30px; height: 30px; }
-    .notice-card h1 { font-size: 24px; font-weight: 800; letter-spacing: -0.02em; }
+    .notice-card h1 { font-family: var(--font-display); font-variation-settings: "SOFT" 100; font-size: 26px; font-weight: 600; letter-spacing: -0.01em; }
     .notice-card p { color: var(--text-muted); font-size: 14px; max-width: 340px; }
     .notice-actions { display: flex; gap: 10px; flex-wrap: wrap; justify-content: center; }
 
@@ -476,7 +477,7 @@ const TEMPLATE: &str = r##"<!DOCTYPE html>
       font-size: 10.5px;
       font-weight: 700;
       color: #fff;
-      background: rgba(0, 0, 0, 0.55);
+      background: rgb(20 22 18 / 0.55);
       padding: 1px 7px;
       border-radius: 999px;
       max-width: 110px;
@@ -499,7 +500,7 @@ const TEMPLATE: &str = r##"<!DOCTYPE html>
       gap: 6px;
       padding: 4px 10px;
       border-radius: 999px;
-      background: rgba(0, 0, 0, 0.62);
+      background: rgb(20 22 18 / 0.62);
       color: #fff;
       font-size: 11px;
       font-weight: 700;
@@ -507,9 +508,9 @@ const TEMPLATE: &str = r##"<!DOCTYPE html>
       backdrop-filter: blur(6px);
       -webkit-backdrop-filter: blur(6px);
     }
-    .sync-badge i { width: 7px; height: 7px; border-radius: 50%; background: #1ed760; display: block; }
-    .sync-badge.warn i { background: #fbbf24; }
-    .sync-badge.idle i { background: #a0a0ab; }
+    .sync-badge i { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); display: block; }
+    .sync-badge.warn i { background: #e6b450; }
+    .sync-badge.idle i { background: var(--text-muted); }
 
     /* Positioned so they paint above the cover art's drop shadow (the
        art wrapper is position: relative and would otherwise cover them). */
@@ -530,10 +531,10 @@ const TEMPLATE: &str = r##"<!DOCTYPE html>
       letter-spacing: 0.04em;
       padding: 3px 9px;
       border-radius: 999px;
-      background: rgba(56, 189, 248, 0.14);
+      background: rgb(141 182 207 / 0.14);
       color: var(--accent-blue);
     }
-    .q-badge.lossless { background: rgba(245, 158, 11, 0.16); color: #f59e0b; }
+    .q-badge.lossless { background: rgb(230 180 80 / 0.16); color: #e6b450; }
 
     .progress { display: flex; flex-direction: column; gap: 8px; }
     .bar { height: 5px; border-radius: 999px; background: var(--surface-3); overflow: hidden; }
@@ -672,7 +673,7 @@ const TEMPLATE: &str = r##"<!DOCTYPE html>
       z-index: 50;
       display: grid;
       place-items: center;
-      background: rgba(0, 0, 0, 0.55);
+      background: rgb(20 22 18 / 0.55);
       backdrop-filter: blur(4px);
       -webkit-backdrop-filter: blur(4px);
     }
@@ -775,7 +776,7 @@ const TEMPLATE: &str = r##"<!DOCTYPE html>
       .art-wrap { width: min(100%, 260px); max-width: 100%; margin: 0; }
       .art, .art-empty { border-radius: 12px; }
       .meta { text-align: left; }
-      .t-title { font-size: 22px; }
+      .t-title { font-family: var(--font-display); font-variation-settings: "SOFT" 100; font-weight: 600; font-size: 22px; }
       .t-sub { font-size: 14px; margin-top: 2px; }
       .badges { justify-content: flex-start; margin-top: 8px; }
       .progress { gap: 6px; }
@@ -802,7 +803,7 @@ const TEMPLATE: &str = r##"<!DOCTYPE html>
         padding-bottom: var(--safe-bottom, env(safe-area-inset-bottom, 0px));
         transform: translateY(105%);
         transition: transform 0.32s cubic-bezier(0.2, 0.8, 0.2, 1);
-        box-shadow: 0 -16px 48px rgba(0, 0, 0, 0.45);
+        box-shadow: 0 -16px 48px rgb(20 22 18 / 0.45);
         visibility: hidden;
       }
       .side.open { transform: none; visibility: visible; }
@@ -824,7 +825,7 @@ const TEMPLATE: &str = r##"<!DOCTYPE html>
         position: fixed;
         inset: 0;
         z-index: 39;
-        background: rgba(0, 0, 0, 0.5);
+        background: rgb(20 22 18 / 0.5);
         opacity: 0;
         pointer-events: none;
         transition: opacity 0.25s;
@@ -901,7 +902,7 @@ const TEMPLATE: &str = r##"<!DOCTYPE html>
         background: var(--surface-3);
         color: var(--text);
         text-align: left;
-        box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+        box-shadow: 0 10px 30px rgb(20 22 18 / 0.35);
         animation: tickerIn 0.25s ease;
       }
       .chat-ticker b { font-size: 12.5px; display: block; }
@@ -919,7 +920,7 @@ const TEMPLATE: &str = r##"<!DOCTYPE html>
     /* Short phones (SE-class): tighten the join screen so it fits without scrolling. */
     @media (max-width: 760px) and (max-height: 700px) {
       .gate-card { gap: 10px; padding: 14px 16px; }
-      .gate-title { font-size: 22px; }
+      .gate-title { font-family: var(--font-display); font-variation-settings: "SOFT" 100; font-weight: 600; font-size: 24px; }
       .gate-host .avatar.lg { width: 34px; height: 34px; font-size: 14px; }
       .now-card { gap: 8px; }
       .now-card img, .now-card .now-empty { width: min(64vw, 22dvh, 260px); }
@@ -949,7 +950,7 @@ const TEMPLATE: &str = r##"<!DOCTYPE html>
   <div class="shell">
     <header class="topbar">
       <a class="brand" href="/" aria-label="Beatlab home">
-        <svg viewBox="0 0 32 32" fill="none" aria-hidden="true"><circle cx="16" cy="16" r="15" fill="#1ed760"/><path d="M12 10.5v11l9-5.5-9-5.5z" fill="#08120c"/></svg>
+        <svg viewBox="0 0 32 32" fill="none" aria-hidden="true"><path d="M16.6 2.4c6.9.1 12.6 5 12.9 11.8.4 7.6-5.1 15-13.1 15.4C8.7 30 2.5 24.6 2.5 16.9 2.5 8.7 8.9 2.3 16.6 2.4z" fill="#e8845c"/><path d="M10.6 14.2v4.4M15.8 10.4v12.2M21 12.6v7.4" stroke="#2a1a12" stroke-width="2.9" stroke-linecap="round"/></svg>
         <span>Beatlab</span>
       </a>
       <div class="top-right">
@@ -1214,14 +1215,14 @@ const TEMPLATE: &str = r##"<!DOCTYPE html>
       return (h && (h.displayName || h.username)) || 'The host';
     }
     function avatarHtml(p, cls = '') {
-      const color = (p && p.color) || '#1ed760';
+      const color = (p && p.color) || '#e8845c';
       const name = (p && (p.name || p.displayName || p.username)) || '?';
       const inner = p && p.avatarUrl ? `<img src="${esc(p.avatarUrl)}" alt="" />` : esc((p && p.avatarLetter) || name.trim().charAt(0) || '?');
       return `<span class="avatar ${cls}" style="background:${esc(color)}">${inner}</span>`;
     }
     function hostAvatar(cls) {
       const h = (S.state && S.state.host) || {};
-      return avatarHtml({ name: h.displayName || h.username, avatarUrl: h.avatarUrl, avatarLetter: h.avatarLetter, color: h.avatarColor || '#1ed760' }, cls);
+      return avatarHtml({ name: h.displayName || h.username, avatarUrl: h.avatarUrl, avatarLetter: h.avatarLetter, color: h.avatarColor || '#e8845c' }, cls);
     }
     function curTrack() { return (S.state && S.state.playback && S.state.playback.track) || null; }
 
@@ -2082,7 +2083,7 @@ const TEMPLATE: &str = r##"<!DOCTYPE html>
         if (S.joined) return;
         $('gate-name-wrap').classList.add('hidden');
         const chip = $('gate-member');
-        chip.innerHTML = `${avatarHtml({ name: d.user.username, avatarUrl: d.user.avatarUrl, color: '#1ed760' }, 'sm')}<div><span>Joining as</span> <b>@${esc(d.user.username)}</b></div>`;
+        chip.innerHTML = `${avatarHtml({ name: d.user.username, avatarUrl: d.user.avatarUrl, color: '#e8845c' }, 'sm')}<div><span>Joining as</span> <b>@${esc(d.user.username)}</b></div>`;
         chip.classList.remove('hidden');
         if (S.state && S.state.host && S.state.host.username === d.user.username) $('host-note').classList.remove('hidden');
       } catch {}
