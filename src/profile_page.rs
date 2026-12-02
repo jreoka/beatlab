@@ -438,7 +438,7 @@ fn render_stats_timeline_svg(timeline: &TimelineStats, metric: &str) -> String {
                 String::new()
             };
             let peak_dot = if is_peak {
-                format!(r##"<circle cx="{x:.1}" cy="{y:.1}" r="4.2" fill="#e8845c" stroke="#1c1f19" stroke-width="2" />"##)
+                format!(r##"<circle cx="{x:.1}" cy="{y:.1}" r="4.2" fill="#e8845c" stroke="#1a1a1b" stroke-width="2" />"##)
             } else {
                 String::new()
             };
@@ -529,7 +529,7 @@ fn render_stats_clock_svg(hourly: &[HourStat], metric: &str, peak_hour: Option<u
         .unwrap_or_else(|| "No streams".to_string());
 
     format!(
-        r##"<svg class="stats-clock-svg" viewBox="0 0 {w} {h}"><circle cx="{cx}" cy="{cy}" r="{r_max}" fill="none" stroke="#716c5b" stroke-dasharray="3 4" /><circle cx="{cx}" cy="{cy}" r="{r_mid:.1}" fill="none" stroke="#4c483c" stroke-dasharray="2 4" /><text x="{cx}" y="16" text-anchor="middle" fill="#a39c88" font-size="11" font-weight="700">12 AM</text><text x="{x_r}" y="{y_c}" text-anchor="end" fill="#a39c88" font-size="11" font-weight="700">6 AM</text><text x="{cx}" y="{y_b}" text-anchor="middle" fill="#a39c88" font-size="11" font-weight="700">12 PM</text><text x="8" y="{y_c}" text-anchor="start" fill="#a39c88" font-size="11" font-weight="700">6 PM</text>{wedges}<circle cx="{cx}" cy="{cy}" r="{r_c}" fill="#252920" stroke="#716c5b" /><text x="{cx}" y="{y_t1}" text-anchor="middle" fill="#f1eadb" font-size="15" font-weight="800">{peak_label}</text><text x="{cx}" y="{y_t2}" text-anchor="middle" fill="#a39c88" font-size="10">{peak_pct}</text></svg>"##,
+        r##"<svg class="stats-clock-svg" viewBox="0 0 {w} {h}"><circle cx="{cx}" cy="{cy}" r="{r_max}" fill="none" stroke="#716c5b" stroke-dasharray="3 4" /><circle cx="{cx}" cy="{cy}" r="{r_mid:.1}" fill="none" stroke="#4c483c" stroke-dasharray="2 4" /><text x="{cx}" y="16" text-anchor="middle" fill="#a39c88" font-size="11" font-weight="700">12 AM</text><text x="{x_r}" y="{y_c}" text-anchor="end" fill="#a39c88" font-size="11" font-weight="700">6 AM</text><text x="{cx}" y="{y_b}" text-anchor="middle" fill="#a39c88" font-size="11" font-weight="700">12 PM</text><text x="8" y="{y_c}" text-anchor="start" fill="#a39c88" font-size="11" font-weight="700">6 PM</text>{wedges}<circle cx="{cx}" cy="{cy}" r="{r_c}" fill="#232324" stroke="#716c5b" /><text x="{cx}" y="{y_t1}" text-anchor="middle" fill="#f1eadb" font-size="15" font-weight="800">{peak_label}</text><text x="{cx}" y="{y_t2}" text-anchor="middle" fill="#a39c88" font-size="10">{peak_pct}</text></svg>"##,
         r_mid = (r_inner + r_max) / 2.0,
         x_r = w - 8.0,
         y_c = cy + 4.0,
@@ -743,7 +743,7 @@ fn render_stats_mood_radar_svg(moods: &[MoodStat]) -> String {
             let dot_fill = if m.streams > 0 { safe_color(&m.c1) } else { "#8f8975" };
             let lbl_fill = if m.streams > 0 { "#f1eadb" } else { "#8f8975" };
             format!(
-                r##"<circle class="stats-tip-target" cx="{dx:.1}" cy="{dy:.1}" r="{dot_r}" fill="{dot_fill}" stroke="#1c1f19" stroke-width="1.5" data-tip-title="{}" data-tip-body="{}" /><text x="{lx:.1}" y="{ly_t:.1}" text-anchor="{anchor}" fill="{lbl_fill}" font-size="10.5" font-weight="600">{}</text>"##,
+                r##"<circle class="stats-tip-target" cx="{dx:.1}" cy="{dy:.1}" r="{dot_r}" fill="{dot_fill}" stroke="#1a1a1b" stroke-width="1.5" data-tip-title="{}" data-tip-body="{}" /><text x="{lx:.1}" y="{ly_t:.1}" text-anchor="{anchor}" fill="{lbl_fill}" font-size="10.5" font-weight="600">{}</text>"##,
                 html_escape(&m.label),
                 html_escape(&tip_body),
                 html_escape(&short_lbl),
@@ -1627,7 +1627,7 @@ pub fn render_profile_page(
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta name="theme-color" content="#141612" />
+  <meta name="theme-color" content="#121212" />
   <title>{title}</title>
   <meta name="description" content="{desc}" />
   <link rel="canonical" href="{page_url}" />
@@ -1648,7 +1648,7 @@ pub fn render_profile_page(
   <meta name="twitter:description" content="{desc}" />
   <meta name="twitter:image" content="{og_image}" />
   <style>
-    :root {{ --canvas:#141612; --bg:#1c1f19; --surface:#252920; --surface-2:#2e3329; --border:#2c3127; --border-bright:#434a3c; --text:#f1eadb; --muted:#b5ae9a; --dim:#847f6d; --accent:#e8845c; --accent-soft:rgb(232 132 92 / .12); --accent-line:rgb(232 132 92 / .35); --on-accent:#2a1a12; --sky:#8db6cf; --amber:#e6b450; --violet:#c0a6cc; --pebble:46% 54% 52% 48% / 52% 46% 54% 48%; color-scheme:dark; }}
+    :root {{ --canvas:#121212; --bg:#1a1a1b; --surface:#232324; --surface-2:#2b2b2c; --border:#2c2c2d; --border-bright:#464647; --text:#f1eadb; --muted:#b5ae9a; --dim:#847f6d; --accent:#e8845c; --accent-soft:rgb(232 132 92 / .12); --accent-line:rgb(232 132 92 / .35); --on-accent:#2a1a12; --sky:#8db6cf; --amber:#e6b450; --violet:#c0a6cc; --pebble:46% 54% 52% 48% / 52% 46% 54% 48%; color-scheme:dark; }}
     @media (prefers-color-scheme: light) {{ :root {{ --canvas:#e9e1d1; --bg:#f6f0e4; --surface:#eee6d6; --surface-2:#e5dcc9; --border:#e3d9c6; --border-bright:#cfc2a7; --text:#2a2b22; --muted:#686453; --dim:#99927c; --accent:#d35f3a; --accent-soft:rgb(211 95 58 / .12); --accent-line:rgb(211 95 58 / .35); --on-accent:#fff8ee; --sky:#4f7fa0; --amber:#a97c1c; --violet:#7c5aa0; color-scheme:light; }} .stats-hit-col:hover {{ fill:rgb(42 43 34 / .05); }} .stats-clock-hit:hover {{ fill:rgb(42 43 34 / .06); }} }}
     * {{ box-sizing:border-box; }}
     body {{ margin:0; min-height:100vh; background:var(--canvas); color:var(--text); font-family:"Figtree",system-ui,-apple-system,"Segoe UI",sans-serif; line-height:1.4; }}
@@ -1946,14 +1946,14 @@ pub fn render_profile_not_found_html() -> String {
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta name="theme-color" content="#141612" />
+  <meta name="theme-color" content="#121212" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght,SOFT@9..144,400..800,50..100&family=Figtree:wght@400;500;600;700;800&display=swap" />
   <title>Profile Not Found — Beatlab</title>
   <style>
-    body { margin:0; min-height:100vh; background:#141612; color:#f1eadb; font-family:"Figtree",system-ui,-apple-system,sans-serif; display:grid; place-items:center; padding:20px; }
-    .box { max-width:420px; text-align:center; background:#252920; border:1px solid #434a3c; border-radius:24px 24px 24px 10px; padding:32px 24px; }
+    body { margin:0; min-height:100vh; background:#121212; color:#f1eadb; font-family:"Figtree",system-ui,-apple-system,sans-serif; display:grid; place-items:center; padding:20px; }
+    .box { max-width:420px; text-align:center; background:#232324; border:1px solid #464647; border-radius:24px 24px 24px 10px; padding:32px 24px; }
     h1 { font-family:"Fraunces",Georgia,serif; font-variation-settings:"SOFT" 100; font-size:24px; font-weight:600; margin-bottom:8px; }
     p { color:#b5ae9a; font-size:14px; margin-bottom:20px; }
     a { display:inline-block; background:#e8845c; color:#2a1a12; font-weight:700; padding:10px 20px; border-radius:999px; text-decoration:none; }
