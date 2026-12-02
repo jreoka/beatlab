@@ -123,13 +123,86 @@ fn create_main_window(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
+/// The tray version of the app icon, zoomed to fill its frame.
+///
+/// The app icon's artwork leaves a transparent margin of about 10% on every
+/// side (right for a dock / taskbar tile), but tray icons are only ~16-24px
+/// and neighbouring apps fill their frame, so Beatlab's looked noticeably
+/// smaller than everything around it. Crop to the artwork's bounding box
+/// and resample (bilinear) back to the icon's original size; the window /
+/// dock icon keeps its margin, only the tray copy is enlarged.
+fn tray_icon(app: &AppHandle) -> tauri::image::Image<'static> {
+    let icon = app.default_window_icon().cloned().expect("app icon");
+    let (w, h) = (icon.width() as usize, icon.height() as usize);
+    let rgba = icon.rgba();
+    if w == 0 || h == 0 || rgba.len() < w * h * 4 {
+        return tauri::image::Image::new_owned(rgba.to_vec(), icon.width(), icon.height());
+    }
+
+    // Bounding box of the non-transparent artwork.
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (w, h, 0usize, 0usize);
+    let mut found = false;
+    for y in 0..h {
+        for x in 0..w {
+            if rgba[(y * w + x) * 4 + 3] > 8 {
+                found = true;
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    if !found {
+        return tauri::image::Image::new_owned(rgba.to_vec(), icon.width(), icon.height());
+    }
+
+    // Square crop centred on the artwork, clamped inside the icon.
+    let side = ((max_x - min_x + 1).max(max_y - min_y + 1)).min(w).min(h);
+    let cx = (min_x + max_x) / 2;
+    let cy = (min_y + max_y) / 2;
+    let x0 = cx.saturating_sub(side / 2).min(w - side);
+    let y0 = cy.saturating_sub(side / 2).min(h - side);
+
+    // Bilinear-resample the crop to the icon's full size.
+    let sample = |sx: f32, sy: f32| -> [f32; 4] {
+        let sx = sx.clamp(0.0, (side - 1) as f32);
+        let sy = sy.clamp(0.0, (side - 1) as f32);
+        let (x1, y1) = (sx.floor() as usize, sy.floor() as usize);
+        let (x2, y2) = ((x1 + 1).min(side - 1), (y1 + 1).min(side - 1));
+        let (fx, fy) = (sx - x1 as f32, sy - y1 as f32);
+        let px = |x: usize, y: usize, c: usize| rgba[((y0 + y) * w + (x0 + x)) * 4 + c] as f32;
+        let mut out = [0f32; 4];
+        for (c, v) in out.iter_mut().enumerate() {
+            *v = px(x1, y1, c) * (1.0 - fx) * (1.0 - fy)
+                + px(x2, y1, c) * fx * (1.0 - fy)
+                + px(x1, y2, c) * (1.0 - fx) * fy
+                + px(x2, y2, c) * fx * fy;
+        }
+        out
+    };
+    let mut out = vec![0u8; w * h * 4];
+    for dy in 0..h {
+        for dx in 0..w {
+            let sx = (dx as f32 + 0.5) * side as f32 / w as f32 - 0.5;
+            let sy = (dy as f32 + 0.5) * side as f32 / h as f32 - 0.5;
+            let px = sample(sx, sy);
+            let i = (dy * w + dx) * 4;
+            for (c, v) in px.iter().enumerate() {
+                out[i + c] = v.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    tauri::image::Image::new_owned(out, icon.width(), icon.height())
+}
+
 fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let show = MenuItem::with_id(app, "show", "Show Beatlab", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit Beatlab", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&show, &PredefinedMenuItem::separator(app)?, &quit])?;
 
     TrayIconBuilder::with_id("main")
-        .icon(app.default_window_icon().cloned().expect("app icon"))
+        .icon(tray_icon(app))
         .tooltip("Beatlab")
         .menu(&menu)
         .show_menu_on_left_click(false)
