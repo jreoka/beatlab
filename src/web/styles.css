@@ -11418,3 +11418,77 @@ html[data-theme="light"] { --player-h: 108px; }
   .page-greeting::after { animation: groveSquiggleIn 0.9s cubic-bezier(0.65, 0, 0.35, 1) 0.15s both; }
   .media-card:hover .card-art-wrap.round { animation: groveMorph 3s ease-in-out infinite; }
 }
+
+/* ---------------- Living palette: colours follow the cover that's playing ----------------
+   app.js sets --dyn-* on <html> from the current cover's hue (see
+   applyDynamicPalette). Each theme falls back to terracotta & moss. The
+   registered properties let the whole palette fade between songs. */
+@property --accent { syntax: "<color>"; inherits: true; initial-value: #d35f3a; }
+@property --accent-hover { syntax: "<color>"; inherits: true; initial-value: #ba4e2b; }
+@property --sage { syntax: "<color>"; inherits: true; initial-value: #7f9e72; }
+@property --rail-bg { syntax: "<color>"; inherits: true; initial-value: #2f3b2a; }
+@property --player-bg { syntax: "<color>"; inherits: true; initial-value: #2f3b2a; }
+
+html[data-theme="light"] {
+  --accent: var(--dyn-accent-l, #d35f3a);
+  --accent-hover: var(--dyn-accent-l-hover, #ba4e2b);
+  --accent-rgb: var(--dyn-accent-l-rgb, 211 95 58);
+  --accent-soft: rgb(var(--accent-rgb) / 0.12);
+  --sage: var(--dyn-second-l, #7f9e72);
+  --sage-rgb: var(--dyn-second-l-rgb, 127 158 114);
+  --rail-bg: var(--dyn-moss-l, #2f3b2a);
+  --player-bg: var(--dyn-moss-l, #2f3b2a);
+  --rail-active-text: var(--rail-bg);
+  --player-track: color-mix(in srgb, var(--player-bg) 72%, #ffffff);
+}
+html[data-theme="dark"],
+:root:not([data-theme="light"]) {
+  --accent: var(--dyn-accent-d, #e8845c);
+  --accent-hover: var(--dyn-accent-d-hover, #f29b77);
+  --accent-rgb: var(--dyn-accent-d-rgb, 232 132 92);
+  --accent-soft: rgb(var(--accent-rgb) / 0.14);
+  --sage: var(--dyn-second-d, #93b087);
+  --sage-rgb: var(--dyn-second-d-rgb, 147 176 135);
+  --rail-bg: var(--dyn-moss-d, #262e21);
+  --player-bg: var(--dyn-moss-d, #2a3325);
+  --rail-active-text: var(--rail-bg);
+  --player-track: color-mix(in srgb, var(--player-bg) 72%, #ffffff);
+}
+html {
+  transition: --accent 0.9s ease, --accent-hover 0.9s ease, --sage 0.9s ease,
+    --rail-bg 0.9s ease, --player-bg 0.9s ease;
+}
+@media (prefers-reduced-motion: reduce) {
+  html { transition: none; }
+}
+
+/* The greeting squiggle is a mask so it takes the live accent colour, and it
+   sits inside the title's own padding so nothing below can crowd it. */
+.page-greeting {
+  padding-bottom: 20px;
+}
+.page-greeting,
+.page-greeting.has-edition { margin-bottom: 16px; }
+.page-greeting[style*="margin-bottom:0"] { margin-bottom: 0; }
+.page-greeting::after {
+  bottom: 2px;
+  background: var(--accent);
+  -webkit-mask: no-repeat left center / 100% 12px url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 12' preserveAspectRatio='none'%3E%3Cpath d='M2 7c18-6 34 4 52 0s34-7 52-1 34 5 50 0 26-5 42-1' fill='none' stroke='%23000' stroke-width='3.4' stroke-linecap='round'/%3E%3C/svg%3E");
+  mask: no-repeat left center / 100% 12px url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 12' preserveAspectRatio='none'%3E%3Cpath d='M2 7c18-6 34 4 52 0s34-7 52-1 34 5 50 0 26-5 42-1' fill='none' stroke='%23000' stroke-width='3.4' stroke-linecap='round'/%3E%3C/svg%3E");
+}
+@media (max-width: 780px) {
+  .page-greeting { margin-bottom: 12px; }
+}
+
+/* Mood tiles: the track count never fights the title for space */
+.mood-tile-count { white-space: nowrap; flex-shrink: 0; }
+.mood-tile h3 { min-width: 0; overflow-wrap: anywhere; line-height: 1.12; }
+@media (max-width: 780px) {
+  .mood-tile-top {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+  }
+  .mood-tile { padding: 16px 15px 14px; }
+  .mood-tile h3 { font-size: 18px; }
+}

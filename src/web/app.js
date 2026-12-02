@@ -8110,6 +8110,79 @@
   // average out to grey, then lightness is pinned to a readable range.
   // --fs-tint paints the expanded player; --np-tint / --np-tint-light (on the
   // root) paint the mobile mini player in the dark / light theme.
+  // Living palette: the accent, player capsule and rail follow the colour of
+  // the cover that's playing. Hue comes from the cover; saturation and
+  // lightness are pinned to an earthy range, and lightness is nudged until
+  // the text drawn on the accent stays readable in each theme. Near-grey
+  // covers fall back to the default terracotta / moss palette.
+  const DYN_PALETTE_VARS = [
+    '--dyn-accent-l', '--dyn-accent-l-hover', '--dyn-accent-l-rgb', '--dyn-moss-l', '--dyn-second-l', '--dyn-second-l-rgb',
+    '--dyn-accent-d', '--dyn-accent-d-hover', '--dyn-accent-d-rgb', '--dyn-moss-d', '--dyn-second-d', '--dyn-second-d-rgb',
+  ];
+  function hslToRgb(h, s, l) {
+    const k = (n) => (n + h / 30) % 12;
+    const a = s * Math.min(l, 1 - l);
+    const f = (n) => l - a * Math.max(-1, Math.min(k(n) - 3, Math.min(9 - k(n), 1)));
+    return [f(0), f(8), f(4)].map((v) => Math.round(v * 255));
+  }
+  function relLum([r, g, b]) {
+    const c = (v) => {
+      const x = v / 255;
+      return x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4;
+    };
+    return 0.2126 * c(r) + 0.7152 * c(g) + 0.0722 * c(b);
+  }
+  function contrastRatio(a, b) {
+    const la = relLum(a);
+    const lb = relLum(b);
+    return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+  }
+  function clearDynamicPalette() {
+    const root = document.documentElement.style;
+    for (const v of DYN_PALETTE_VARS) root.removeProperty(v);
+  }
+  function applyDynamicPalette(hue, sat) {
+    if (!Number.isFinite(hue) || sat < 0.07) {
+      clearDynamicPalette();
+      return;
+    }
+    const s = Math.min(0.68, Math.max(0.42, sat * 1.1));
+    const rgbStr = (c) => `rgb(${c[0]}, ${c[1]}, ${c[2]})`;
+    const triple = (c) => `${c[0]} ${c[1]} ${c[2]}`;
+    // Light theme: accent carries cream text, so darken until it reads.
+    const cream = [255, 248, 238];
+    let ll = 0.52;
+    let accL = hslToRgb(hue, s, ll);
+    while (contrastRatio(accL, cream) < 3.4 && ll > 0.28) {
+      ll -= 0.02;
+      accL = hslToRgb(hue, s, ll);
+    }
+    // Dark theme: accent carries dark text, so lighten until it reads.
+    const ink = [42, 26, 18];
+    let ld = 0.64;
+    let accD = hslToRgb(hue, s, ld);
+    while (contrastRatio(accD, ink) < 5.2 && ld < 0.84) {
+      ld += 0.02;
+      accD = hslToRgb(hue, s, ld);
+    }
+    const second = (hue + 38) % 360;
+    const secL = hslToRgb(second, 0.26, 0.56);
+    const secD = hslToRgb(second, 0.28, 0.62);
+    const root = document.documentElement.style;
+    root.setProperty('--dyn-accent-l', rgbStr(accL));
+    root.setProperty('--dyn-accent-l-hover', rgbStr(hslToRgb(hue, s, Math.max(0.2, ll - 0.07))));
+    root.setProperty('--dyn-accent-l-rgb', triple(accL));
+    root.setProperty('--dyn-moss-l', `hsl(${Math.round(hue)} ${Math.round(Math.min(sat, 0.32) * 100)}% 21%)`);
+    root.setProperty('--dyn-second-l', rgbStr(secL));
+    root.setProperty('--dyn-second-l-rgb', triple(secL));
+    root.setProperty('--dyn-accent-d', rgbStr(accD));
+    root.setProperty('--dyn-accent-d-hover', rgbStr(hslToRgb(hue, s, Math.min(0.9, ld + 0.07))));
+    root.setProperty('--dyn-accent-d-rgb', triple(accD));
+    root.setProperty('--dyn-moss-d', `hsl(${Math.round(hue)} ${Math.round(Math.min(sat, 0.28) * 100)}% 17%)`);
+    root.setProperty('--dyn-second-d', rgbStr(secD));
+    root.setProperty('--dyn-second-d-rgb', triple(secD));
+  }
+
   let fsTintUrl = null;
   let fsTintToken = 0;
   function clearNowPlayingTint() {
@@ -8122,6 +8195,7 @@
     root.removeProperty('--np-tint');
     root.removeProperty('--np-tint-light');
     root.removeProperty('--np-tint-glow');
+    clearDynamicPalette();
     syncThemeColorMeta();
   }
   function setFsTint(url) {
@@ -8184,6 +8258,7 @@
         root.setProperty('--np-tint', `hsl(${hue} ${outS}% 21%)`);
         root.setProperty('--np-tint-light', `hsl(${hue} ${Math.min(outS, 45)}% 92%)`);
         root.setProperty('--np-tint-glow', glow);
+        applyDynamicPalette(h, sat);
         syncThemeColorMeta();
       } catch {
         clearNowPlayingTint();
