@@ -133,9 +133,11 @@ const TEMPLATE: &str = r##"<!DOCTYPE html>
       --accent-blue: #8db6cf;
       --danger: #ef7f73;
       --tint-opacity: 0.34;
-      --shadow: 0 24px 60px rgb(10 12 8 / 0.4);
       --font: "Figtree", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       --font-display: "Fraunces", "Iowan Old Style", Georgia, serif;
+      --pebble: 46% 54% 52% 48% / 52% 46% 54% 48%;
+      --leaf: 36px 12px 36px 12px;
+      --leaf-sm: 14px 5px 14px 5px;
       color-scheme: dark;
     }
     html[data-theme="light"] {
@@ -155,7 +157,6 @@ const TEMPLATE: &str = r##"<!DOCTYPE html>
       --accent-blue: #4f7fa0;
       --danger: #c0443b;
       --tint-opacity: 0.16;
-      --shadow: 0 18px 44px rgb(74 66 44 / 0.16);
       color-scheme: light;
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -210,7 +211,7 @@ const TEMPLATE: &str = r##"<!DOCTYPE html>
       justify-content: space-between;
       gap: 12px;
     }
-    .brand { display: inline-flex; align-items: center; gap: 10px; font-weight: 800; font-size: 17px; letter-spacing: -0.02em; }
+    .brand { display: inline-flex; align-items: center; gap: 10px; font-family: var(--font-display); font-variation-settings: "SOFT" 100; font-weight: 600; font-size: 19px; letter-spacing: -0.01em; }
     .brand svg { width: 28px; height: 28px; display: block; }
     .top-right { display: flex; align-items: center; gap: 8px; min-width: 0; }
     .live-pill {
@@ -281,7 +282,7 @@ const TEMPLATE: &str = r##"<!DOCTYPE html>
     .avatar {
       width: 32px;
       height: 32px;
-      border-radius: 50%;
+      border-radius: var(--pebble);
       display: inline-grid;
       place-items: center;
       flex-shrink: 0;
@@ -308,12 +309,12 @@ const TEMPLATE: &str = r##"<!DOCTYPE html>
       width: 100%;
       max-width: 440px;
       background: var(--surface);
-      border-radius: 20px;
+      border: 1px solid var(--border);
+      border-radius: 28px;
       padding: 28px;
       display: flex;
       flex-direction: column;
       gap: 18px;
-      box-shadow: var(--shadow);
       animation: cardIn 0.35s ease;
     }
     @keyframes cardIn {
@@ -323,9 +324,11 @@ const TEMPLATE: &str = r##"<!DOCTYPE html>
     .gate-host { display: flex; align-items: center; gap: 12px; color: var(--text-muted); font-size: 13.5px; }
     .gate-host b { color: var(--text); }
     .gate-title {
+      font-family: var(--font-display);
+      font-variation-settings: "SOFT" 100;
       font-size: clamp(24px, 6vw, 30px);
-      font-weight: 800;
-      letter-spacing: -0.03em;
+      font-weight: 600;
+      letter-spacing: -0.01em;
       line-height: 1.12;
       overflow-wrap: anywhere;
     }
@@ -334,14 +337,14 @@ const TEMPLATE: &str = r##"<!DOCTYPE html>
       align-items: center;
       gap: 14px;
       padding: 12px;
-      border-radius: 14px;
+      border-radius: 18px;
       background: var(--surface-2);
       min-width: 0;
     }
     .now-card img, .now-card .now-empty {
       width: 64px;
       height: 64px;
-      border-radius: 10px;
+      border-radius: var(--leaf-sm);
       object-fit: cover;
       flex-shrink: 0;
       background: var(--surface-3);
@@ -423,7 +426,8 @@ const TEMPLATE: &str = r##"<!DOCTYPE html>
     }
     .stage {
       background: var(--surface);
-      border-radius: 20px;
+      border: 1px solid var(--border);
+      border-radius: 28px;
       padding: 22px 24px 24px;
       display: flex;
       flex-direction: column;
@@ -452,16 +456,15 @@ const TEMPLATE: &str = r##"<!DOCTYPE html>
     .art, .art-empty {
       width: 100%;
       height: 100%;
-      border-radius: 14px;
+      border-radius: var(--leaf);
       object-fit: cover;
       display: block;
       background: var(--surface-2);
-      box-shadow: var(--shadow);
     }
     .art-empty { display: grid; place-items: center; color: var(--text-dim); text-align: center; padding: 24px; }
     .art-empty svg { width: 54px; height: 54px; margin: 0 auto 10px; display: block; opacity: 0.8; }
     .art-empty p { font-size: 13.5px; color: var(--text-muted); max-width: 240px; }
-    .float-layer { position: absolute; inset: 0; pointer-events: none; overflow: hidden; border-radius: 14px; }
+    .float-layer { position: absolute; inset: 0; pointer-events: none; overflow: hidden; border-radius: var(--leaf); }
     .float-emoji {
       position: absolute;
       bottom: 8%;
@@ -512,14 +515,16 @@ const TEMPLATE: &str = r##"<!DOCTYPE html>
     .sync-badge.warn i { background: #e6b450; }
     .sync-badge.idle i { background: var(--text-muted); }
 
-    /* Positioned so they paint above the cover art's drop shadow (the
-       art wrapper is position: relative and would otherwise cover them). */
+    /* Positioned so they paint above the cover art (the art wrapper is
+       position: relative and would otherwise cover them). */
     .meta { position: relative; text-align: center; min-width: 0; }
     .progress, .controls, .reactions { position: relative; }
     .t-title {
+      font-family: var(--font-display);
+      font-variation-settings: "SOFT" 100;
       font-size: clamp(20px, 3.2vw, 28px);
-      font-weight: 800;
-      letter-spacing: -0.03em;
+      font-weight: 600;
+      letter-spacing: -0.01em;
       line-height: 1.15;
       overflow-wrap: anywhere;
     }
@@ -551,9 +556,9 @@ const TEMPLATE: &str = r##"<!DOCTYPE html>
     .play-btn {
       width: 56px;
       height: 56px;
-      border-radius: 50%;
-      background: var(--text);
-      color: var(--bg);
+      border-radius: var(--pebble);
+      background: var(--accent);
+      color: var(--accent-ink);
       display: inline-grid;
       place-items: center;
       transition: transform 0.1s;
@@ -582,7 +587,8 @@ const TEMPLATE: &str = r##"<!DOCTYPE html>
 
     .side {
       background: var(--surface);
-      border-radius: 20px;
+      border: 1px solid var(--border);
+      border-radius: 28px;
       display: flex;
       flex-direction: column;
       /* Size containment: the panel takes the player card's height (grid
@@ -656,7 +662,7 @@ const TEMPLATE: &str = r##"<!DOCTYPE html>
     .chat-off { padding: 14px; border-top: 1px solid var(--border); text-align: center; font-size: 12.5px; color: var(--text-muted); }
 
     .next-row { display: flex; align-items: center; gap: 11px; padding: 7px 6px; border-radius: 10px; }
-    .next-row img { width: 42px; height: 42px; border-radius: 8px; object-fit: cover; background: var(--surface-2); flex-shrink: 0; }
+    .next-row img { width: 42px; height: 42px; border-radius: var(--leaf-sm); object-fit: cover; background: var(--surface-2); flex-shrink: 0; }
     .next-meta { min-width: 0; flex: 1; }
     .next-title { font-weight: 600; font-size: 13.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .next-sub { font-size: 12px; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -740,8 +746,7 @@ const TEMPLATE: &str = r##"<!DOCTYPE html>
         width: min(64vw, 28dvh, 260px);
         height: auto;
         aspect-ratio: 1 / 1;
-        border-radius: 14px;
-        box-shadow: var(--shadow);
+        border-radius: var(--leaf);
       }
       .now-card .now-empty svg { width: 40px; height: 40px; }
       .now-meta { align-items: center; max-width: 100%; }
@@ -774,7 +779,7 @@ const TEMPLATE: &str = r##"<!DOCTYPE html>
         align-items: center;
       }
       .art-wrap { width: min(100%, 260px); max-width: 100%; margin: 0; }
-      .art, .art-empty { border-radius: 12px; }
+      .art, .art-empty { border-radius: var(--leaf); }
       .meta { text-align: left; }
       .t-title { font-family: var(--font-display); font-variation-settings: "SOFT" 100; font-weight: 600; font-size: 22px; }
       .t-sub { font-size: 14px; margin-top: 2px; }
