@@ -7320,6 +7320,23 @@ body:not(.audio-playing) .qp-wave span { animation-play-state: paused; }
    Always dark. The background is one flat colour sampled from the cover art
    (--fs-tint, set by app.js); no blur, no gradients.
    ============================================================================ */
+/* Clip window for the full player: exactly the region above the player
+   bar. The player slides inside this window, so on its way in and out it
+   is cut off cleanly at the bar's top edge — it reads as sliding into
+   the bar's slot, and can neither duck behind the bar (the old z 90
+   under the bar's 95, vanishing mid-travel) nor cover it (raising the
+   player above the bar made the slide wash over the transport). */
+.fs-clip {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: var(--player-h);
+  overflow: hidden;
+  z-index: 96;
+  pointer-events: none;
+}
+
 .fs-player {
   --fs-base: #111114;
   --fs-text: #ffffff;
@@ -7329,15 +7346,11 @@ body:not(.audio-playing) .qp-wave span { animation-play-state: paused; }
   --fs-fill: rgba(255, 255, 255, 0.1);
   --fs-line: rgba(255, 255, 255, 0.1);
   --fs-ease: cubic-bezier(0.32, 0.72, 0, 1);
-  position: fixed;
+  position: absolute;
   top: 0;
   left: 0;
   right: 0;
-  bottom: var(--player-h);
-  /* Above the player bar (95) so the open/close slide passes over it and
-     exits the viewport edge, instead of sliding behind it and vanishing
-     mid-travel. Still below the auth overlay (100) and menus (120+). */
-  z-index: 96;
+  bottom: 0;
   background-color: var(--fs-tint, var(--fs-base));
   color: var(--fs-text);
   display: flex;
@@ -7815,9 +7828,12 @@ body:not(.audio-playing) .fs-player .fs-cover {
 
 /* ---------------- Mobile: full-screen sheet ---------------- */
 @media (max-width: 780px) {
-  .fs-player {
+  .fs-clip {
     bottom: 0;
     z-index: 110;
+  }
+  .fs-player {
+    bottom: 0;
   }
   .fs-inner {
     max-width: 560px;
@@ -11032,7 +11048,7 @@ html[data-theme="light"] .mood-tile-count { background: rgb(255 255 255 / 0.45);
     top: 12px;
     left: calc(var(--sidebar-w));
     right: 12px;
-    bottom: var(--player-h);
+    bottom: 0;
     /* Match .main-column's 34px radius exactly: the player is sized to
        sit precisely on top of the column, and a larger radius bows its
        corners inward past the column's curve, leaving crescents of the
