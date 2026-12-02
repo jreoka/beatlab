@@ -780,19 +780,17 @@ pub fn allow_case_insensitive_artist_merge(name: &str) -> bool {
 }
 
 /// True when two artist display names plausibly credit the same person in a
-/// short and a long form: equal slugs, or one slug is the other plus a
-/// word-boundary suffix ("Lilas" vs "Lilas Ikuta" -> "lilas" vs
-/// "lilas-ikuta"). Lets an album's confirmed owner outrank a bare-name match
-/// only when the names look like two credits for one artist, never for
-/// unrelated artists who merely share an album title.
+/// short and a long form: one slug is the other plus a word-boundary suffix
+/// ("Lilas" vs "Lilas Ikuta" -> "lilas" vs "lilas-ikuta"). Equal slugs do
+/// NOT count: case variants of one short name ("KAI" vs "Kai") are often
+/// different artists, and an exact-name match needs no corroboration
+/// anyway. Lets an album's confirmed owner outrank a bare-name match only
+/// for a genuine short/long credit pair.
 pub fn artist_names_related(a: &str, b: &str) -> bool {
     let sa = slug(a);
     let sb = slug(b);
-    if sa.is_empty() || sb.is_empty() {
+    if sa.is_empty() || sb.is_empty() || sa == sb {
         return false;
-    }
-    if sa == sb {
-        return true;
     }
     let (short, long) = if sa.len() < sb.len() {
         (sa.as_str(), sb.as_str())
