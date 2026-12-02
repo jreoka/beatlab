@@ -1,8 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Adaptive icon foreground: the play mark, sized and placed as in the logo
-     (favicon.svg) so a circular mask shows exactly the Beatlab logo. -->
+<!-- Adaptive icon foreground: the Beatlab pebble (terracotta) with its three
+     sound-wave stems, drawn from the 32-unit logo (favicon.svg) and scaled to
+     sit inside the 66dp safe zone on a paper background. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp" android:height="108dp"
     android:viewportWidth="108" android:viewportHeight="108">
-    <path android:fillColor="#08120C" android:pathData="M44.4,40.8 L44.4,67.2 L66,54 Z" />
+    <group android:scaleX="2.2" android:scaleY="2.2" android:translateX="18.8" android:translateY="18.8">
+        <path android:fillColor="#D35F3A" android:pathData="M16.6,2.4c6.9,0.1 12.6,5 12.9,11.8 0.4,7.6 -5.1,15 -13.1,15.4C8.7,30 2.5,24.6 2.5,16.9 2.5,8.7 8.9,2.3 16.6,2.4z" />
+        <path android:fillColor="#FBF4E8" android:pathData="M9.15,14.2 a1.45,1.45 0 0 1 2.9,0 v4.4 a1.45,1.45 0 0 1 -2.9,0 z M14.35,10.4 a1.45,1.45 0 0 1 2.9,0 v12.2 a1.45,1.45 0 0 1 -2.9,0 z M19.55,12.6 a1.45,1.45 0 0 1 2.9,0 v7.4 a1.45,1.45 0 0 1 -2.9,0 z" />
+    </group>
 </vector>

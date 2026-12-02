@@ -95,7 +95,7 @@ object WebHost {
         val ctx = MutableContextWrapper(appContext.applicationContext)
         context = ctx
         val wv = WebView(ctx)
-        wv.setBackgroundColor(0xFF0B0B0D.toInt())
+        wv.setBackgroundColor(0xFFF6F0E4.toInt())
         wv.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true

@@ -48,9 +48,11 @@ class MainActivity : ComponentActivity() {
             window.isStatusBarContrastEnforced = false
             window.isNavigationBarContrastEnforced = false
         }
+        // Dark icons to start: the default (paper) theme is light. The page
+        // reports its real theme as soon as it loads.
         val barIcons = WindowCompat.getInsetsController(window, window.decorView).apply {
-            isAppearanceLightStatusBars = false
-            isAppearanceLightNavigationBars = false
+            isAppearanceLightStatusBars = true
+            isAppearanceLightNavigationBars = true
         }
         // Dark status/nav icons over a light page (light theme), light icons otherwise.
         WebHost.onPageLightChanged = { light ->
@@ -58,7 +60,7 @@ class MainActivity : ComponentActivity() {
             barIcons.isAppearanceLightNavigationBars = light
         }
 
-        container = FrameLayout(this).apply { setBackgroundColor(0xFF0B0B0D.toInt()) }
+        container = FrameLayout(this).apply { setBackgroundColor(0xFFF6F0E4.toInt()) }
         // The web player draws behind the status and navigation bars; their
         // sizes go to the page as --safe-top / --safe-bottom so its header and
         // bottom bar pad themselves while their colours reach the screen edges.
