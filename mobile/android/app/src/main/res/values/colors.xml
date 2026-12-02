@@ -1,4 +1,8 @@
 <resources>
-    <color name="bg">#0B0B0D</color>
-    <color name="brand">#1ED760</color>
+    <!-- Paper: the default (light) theme's background, shown before the page paints. -->
+    <color name="bg">#F6F0E4</color>
+    <!-- Terracotta accent of the Beatlab logo. -->
+    <color name="brand">#D35F3A</color>
+    <!-- Adaptive launcher icon background behind the pebble. -->
+    <color name="icon_bg">#F6F0E4</color>
 </resources>
