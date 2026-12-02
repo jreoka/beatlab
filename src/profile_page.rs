@@ -790,7 +790,7 @@ fn tiles(items: &[(String, String)]) -> String {
 }
 
 fn cover_url(id: &str) -> String {
-    format!("/api/web/cover/{}?v=2", urlencoding::encode(id))
+    format!("/api/web/cover/{}?v=3", urlencoding::encode(id))
 }
 
 fn track_list(tracks: &[crate::stats::PublicTopTrack]) -> String {
@@ -2252,7 +2252,7 @@ mod tests {
         assert!(html.contains("Currently listening"));
         assert!(html.contains("Night &lt;Flight&gt;"));
         assert!(html.contains("Yorushika · Plagiarism"));
-        assert!(html.contains(r#"src="/api/web/cover/trk%3Alive?v=2""#));
+        assert!(html.contains(r#"src="/api/web/cover/trk%3Alive?v=3""#));
     }
 
     #[test]
@@ -2281,9 +2281,9 @@ mod tests {
         assert!(html.contains("stats-vbar-chart"));
         assert!(html.contains("Night Owl Explorer"));
         // Cover art is rendered for tracks, artists, and albums.
-        assert!(html.contains(r#"src="/api/web/cover/trk%3A42?v=2""#));
-        assert!(html.contains(r#"src="/api/web/cover/ar%3A1?v=2""#));
-        assert!(html.contains(r#"src="/api/web/cover/al%3A7?v=2""#));
+        assert!(html.contains(r#"src="/api/web/cover/trk%3A42?v=3""#));
+        assert!(html.contains(r#"src="/api/web/cover/ar%3A1?v=3""#));
+        assert!(html.contains(r#"src="/api/web/cover/al%3A7?v=3""#));
     }
 
     #[test]
@@ -2303,7 +2303,7 @@ mod tests {
             &ProfileBody::Overview { stats: &stats, playlists: &[] },
             None,
         );
-        assert!(html.contains(r#"class="stats-track-art" src="/api/web/cover/trk%3A99?v=2""#));
+        assert!(html.contains(r#"class="stats-track-art" src="/api/web/cover/trk%3A99?v=3""#));
     }
 
     #[test]
