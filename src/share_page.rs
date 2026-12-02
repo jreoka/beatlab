@@ -254,7 +254,7 @@ pub fn render_share_html(
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta name="theme-color" content="#1c1f19" />
+  <meta name="theme-color" content="#1a1a1b" />
   <title>{esc_page_title} — Beatlab</title>
   <link rel="icon" type="image/svg+xml" href="/web/favicon.svg" />
   <link rel="apple-touch-icon" sizes="180x180" href="/web/apple-touch-icon.png" />
@@ -282,15 +282,15 @@ pub fn render_share_html(
        Garden by default, Paper when the visitor's system is in light mode
        (a share page has no signed-in theme to read). Flat fills only. */
     :root {{
-      --canvas: #141612;
-      --bg: #1c1f19;
-      --surface: #252920;
-      --surface-2: #2e3329;
-      --surface-3: #3a4034;
-      --surface-hover: #2a2e25;
-      --elevated: #262a22;
-      --border: #2c3127;
-      --border-bright: #434a3c;
+      --canvas: #121212;
+      --bg: #1a1a1b;
+      --surface: #232324;
+      --surface-2: #2b2b2c;
+      --surface-3: #373738;
+      --surface-hover: #282829;
+      --elevated: #242425;
+      --border: #2c2c2d;
+      --border-bright: #464647;
       --text: #f1eadb;
       --text-muted: #b5ae9a;
       --text-dim: #847f6d;
@@ -300,7 +300,7 @@ pub fn render_share_html(
       --accent-soft: rgb(232 132 92 / 0.14);
       --on-accent: #2a1a12;
       --accent-blue: #8db6cf;
-      --sage: #93b087;
+      --sage: #9c9c98;
       --mustard: #e6b450;
       --danger: #ef7f73;
       --radius: 18px;
@@ -2315,8 +2315,8 @@ pub fn render_embed_html(origin: &str, share: &ShareRecord, tracks: &[Track]) ->
     /* Grove tokens, same as the share landing page: Night Garden, with
        Paper when the embedding system is in light mode. */
     :root {{
-      --bg: #1c1f19; --surface: #252920; --surface-2: #2e3329;
-      --border: #2c3127; --border-bright: #434a3c;
+      --bg: #1a1a1b; --surface: #232324; --surface-2: #2b2b2c;
+      --border: #2c2c2d; --border-bright: #464647;
       --text: #f1eadb; --text-muted: #b5ae9a;
       --accent: #e8845c; --accent-hover: #f29b77; --on-accent: #2a1a12;
       --leaf: 26px 8px 26px 8px;
@@ -2404,13 +2404,13 @@ pub fn render_share_not_found_html() -> String {
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta name="theme-color" content="#1c1f19" />
+  <meta name="theme-color" content="#1a1a1b" />
   <title>Share Not Found — Beatlab</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght,SOFT@9..144,400..800,50..100&family=Figtree:wght@400;500;600;700;800&display=swap" />
   <style>
-    :root { --canvas:#141612; --bg:#1c1f19; --border-bright:#434a3c; --text:#f1eadb; --text-muted:#b5ae9a; --accent:#e8845c; --accent-hover:#f29b77; --on-accent:#2a1a12; color-scheme:dark; }
+    :root { --canvas:#121212; --bg:#1a1a1b; --border-bright:#464647; --text:#f1eadb; --text-muted:#b5ae9a; --accent:#e8845c; --accent-hover:#f29b77; --on-accent:#2a1a12; color-scheme:dark; }
     @media (prefers-color-scheme: light) { :root { --canvas:#e9e1d1; --bg:#f6f0e4; --border-bright:#cfc2a7; --text:#2a2b22; --text-muted:#686453; --accent:#d35f3a; --accent-hover:#ba4e2b; --on-accent:#fff8ee; color-scheme:light; } }
     body { margin:0; min-height:100vh; background:var(--canvas); color:var(--text); font-family:"Figtree",system-ui,-apple-system,sans-serif; display:grid; place-items:center; padding:20px; }
     .box { max-width:420px; text-align:center; background:var(--bg); border:1.5px solid var(--border-bright); border-radius:36px 36px 36px 14px; padding:32px 24px; }
