@@ -1747,6 +1747,10 @@ impl StreamEngine {
     // -------------------------------------------------------------------------
 
     pub async fn serve_cover(&self, raw_id: &str) -> Response {
+        self.serve_cover_inner(raw_id, true).await
+    }
+
+    async fn serve_cover_inner(&self, raw_id: &str, allow_borrow: bool) -> Response {
         let trimmed_raw = raw_id.trim();
         let id = trimmed_raw
             .trim_start_matches("al-")
@@ -1801,7 +1805,7 @@ impl StreamEngine {
         if lookup_id.starts_with("pl-") || lookup_id.starts_with("auto-") {
             if let Ok(tracks) = self.store.playlist_tracks(lookup_id) {
                 if let Some(first) = tracks.first() {
-                    return Box::pin(self.serve_cover(&first.id)).await;
+                    return Box::pin(self.serve_cover_inner(&first.id, allow_borrow)).await;
                 }
             }
         }
@@ -1855,18 +1859,20 @@ impl StreamEngine {
             } else if !t.cover_url.is_empty() {
                 candidate_url = t.cover_url;
             } else {
-                // No art of its own: borrow a sibling copy's (another version
-                // of the same song, or a track on the same album) before
-                // trying an external lookup.
+                // No art of its own: borrow a sibling copy's served cover
+                // (another version of the same song, or a track on the same
+                // album) before trying an external lookup.
                 sibling_tried = true;
-                let (sib_path, sib_url) = self.sibling_cover_source(&t);
-                if sib_path.is_some() || !sib_url.is_empty() {
-                    embedded_path = sib_path;
-                    candidate_url = sib_url;
-                } else {
-                    // Quick fallback lookup on iTunes Search API if track has no artwork URL.
-                    candidate_url = self.lookup_itunes_cover(&t.artist, &t.title).await;
+                if allow_borrow {
+                    if let Some((bytes, mime)) = self.borrow_sibling_cover(&t).await {
+                        let _ = tokio::fs::write(&cache_file, &bytes).await;
+                        let _ = tokio::fs::write(&meta_file, &mime).await;
+                        self.mirror_asset("cover", lookup_id, bytes.clone(), "img", &mime, "");
+                        return image_response(bytes, &mime);
+                    }
                 }
+                // Quick fallback lookup on iTunes Search API if track has no artwork URL.
+                candidate_url = self.lookup_itunes_cover(&t.artist, &t.title).await;
             }
         }
 
@@ -1931,8 +1937,9 @@ impl StreamEngine {
 
         // Last resort: a track whose own art source existed but failed to
         // load (dead thumbnail URL, unreadable embedded art) still borrows
-        // a sibling copy's cover before the placeholder.
-        if !sibling_tried
+        // a sibling copy's served cover before the placeholder.
+        if allow_borrow
+            && !sibling_tried
             && !lookup_id.starts_with("al:")
             && !lookup_id.starts_with("ar:")
             && !lookup_id.starts_with("pl-")
@@ -1943,30 +1950,11 @@ impl StreamEngine {
                 .get_track(lookup_id)
                 .or_else(|_| self.store.get_track(raw_id))
             {
-                let (sib_path, sib_url) = self.sibling_cover_source(&t);
-                if let Some(path) = sib_path {
-                    if let Some((bytes, mime)) = extract_embedded_cover(&path) {
-                        let _ = tokio::fs::write(&cache_file, &bytes).await;
-                        let _ = tokio::fs::write(&meta_file, &mime).await;
-                        self.mirror_asset("cover", lookup_id, bytes.clone(), "img", &mime, "");
-                        return image_response(bytes, &mime);
-                    }
-                }
-                if !sib_url.is_empty() {
-                    if let Some((bytes, mime)) = self.fetch_image_bytes(&sib_url).await {
-                        let _ = tokio::fs::write(&cache_file, &bytes).await;
-                        let _ = tokio::fs::write(&meta_file, &mime).await;
-                        let _ = tokio::fs::write(&src_file, &sib_url).await;
-                        self.mirror_asset(
-                            "cover",
-                            lookup_id,
-                            bytes.clone(),
-                            "img",
-                            &mime,
-                            &sib_url,
-                        );
-                        return image_response(bytes, &mime);
-                    }
+                if let Some((bytes, mime)) = self.borrow_sibling_cover(&t).await {
+                    let _ = tokio::fs::write(&cache_file, &bytes).await;
+                    let _ = tokio::fs::write(&meta_file, &mime).await;
+                    self.mirror_asset("cover", lookup_id, bytes.clone(), "img", &mime, "");
+                    return image_response(bytes, &mime);
                 }
             }
         }
@@ -1974,77 +1962,85 @@ impl StreamEngine {
         svg_cover_response(&label_for_svg)
     }
 
-    /// Artwork borrowed from a sibling copy when a track has none of its own:
-    /// another track on the same album first (album art is shared), then any
-    /// track by the same artist with the same song key (the same song on a
-    /// different release or from a different source — e.g. a lossless rip
-    /// with no art tag whose streaming twin carries the cover). Mirrors how
-    /// `backfill_track_years` heals missing years across copies. Returns
-    /// (embedded art path, remote cover URL); at most one of them is set.
-    fn sibling_cover_source(&self, track: &Track) -> (Option<PathBuf>, String) {
-        fn consider(
-            sib: &Track,
-            track_id: &str,
-            url: &mut String,
-        ) -> Option<PathBuf> {
-            if sib.id == track_id {
-                return None;
+    /// Sibling copies that might carry this track's artwork, best first:
+    /// tracks on the same album, then tracks by the same artist with the
+    /// same song key, then — for copies credited under a variant of the
+    /// artist's name (a native-script parenthetical like "Yorushika
+    /// (ヨルシカ)" earns a different artist id and song key) — any track in
+    /// the catalogue with the same core title under the same base artist
+    /// name. The variant pass pages through the whole catalogue: it used
+    /// to stop at the first 8000 tracks (newest first), which silently
+    /// hid older copies in big libraries. Only tracks carrying some art
+    /// source of their own are listed; the caller serves each candidate's
+    /// cover through the normal pipeline, so a sibling whose art displays
+    /// anywhere in the app can always lend it.
+    fn sibling_candidates(&self, track: &Track) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut push = |id: &str, out: &mut Vec<String>| {
+            if id != track.id && !out.iter().any(|x| x == id) && out.len() < 16 {
+                out.push(id.to_string());
             }
-            if let Some(p) = sib.cover_url.strip_prefix("local-art:") {
-                return Some(PathBuf::from(p));
-            }
-            if url.is_empty() && sib.cover_url.starts_with("http") {
-                *url = sib.cover_url.clone();
-            }
-            None
-        }
-
-        let mut url = String::new();
+        };
         if !track.album.trim().is_empty() {
             if let Ok(sibs) = self.store.album_tracks(&track.album_id()) {
                 for sib in &sibs {
-                    if let Some(p) = consider(sib, &track.id, &mut url) {
-                        return (Some(p), String::new());
+                    if !sib.cover_url.is_empty() {
+                        push(&sib.id, &mut out);
                     }
-                }
-                if !url.is_empty() {
-                    return (None, url);
                 }
             }
         }
         if let Ok(sibs) = self.store.artist_tracks(&track.artist_id()) {
             let key = track.song_key();
             for sib in sibs.iter().filter(|s| s.song_key() == key) {
-                if let Some(p) = consider(sib, &track.id, &mut url) {
-                    return (Some(p), String::new());
+                if !sib.cover_url.is_empty() {
+                    push(&sib.id, &mut out);
                 }
             }
         }
-        if !url.is_empty() {
-            return (None, url);
-        }
-        // Copies credited under a variant of the same artist name — a
-        // native-script parenthetical like "Yorushika (ヨルシカ)", say —
-        // get a different artist id and song key, so the lookups above
-        // miss them. Final pass: scan the catalogue for the same core
-        // title under the same base artist name.
         let want_artist = base_artist_slug(&track.artist);
         let want_titles = core_title_variants(track);
         if !want_artist.is_empty() && want_artist != "unknown" && !want_titles.is_empty() {
-            if let Ok(all) = self.store.all_tracks(8000, 0) {
-                for sib in all.iter().filter(|sib| {
-                    base_artist_slug(&sib.artist) == want_artist
+            let page = 2000usize;
+            let mut offset = 0usize;
+            loop {
+                let Ok(all) = self.store.all_tracks(page, offset) else {
+                    break;
+                };
+                let n = all.len();
+                for sib in &all {
+                    if !sib.cover_url.is_empty()
+                        && base_artist_slug(&sib.artist) == want_artist
                         && core_title_variants(sib)
                             .iter()
                             .any(|t| want_titles.contains(t))
-                }) {
-                    if let Some(p) = consider(sib, &track.id, &mut url) {
-                        return (Some(p), String::new());
+                    {
+                        push(&sib.id, &mut out);
                     }
                 }
+                if n < page || out.len() >= 16 {
+                    break;
+                }
+                offset += n;
             }
         }
-        (None, url)
+        out
+    }
+
+    /// The first sibling copy's cover that actually serves, as raster
+    /// bytes. Borrowing goes through the sibling's own serve pipeline
+    /// (with borrowing disabled, so copies cannot chase each other in a
+    /// circle) instead of re-fetching the sibling's raw source: the raw
+    /// URL may be long dead even though the sibling's art displays fine
+    /// from the cover cache — exactly the case that used to leave the
+    /// borrower sitting on the placeholder.
+    async fn borrow_sibling_cover(&self, track: &Track) -> Option<(Vec<u8>, String)> {
+        for id in self.sibling_candidates(track) {
+            if let Some(bytes) = self.cover_raster_bytes_inner(&id, false).await {
+                return Some(bytes);
+            }
+        }
+        None
     }
 
     async fn fetch_image_bytes(&self, url: &str) -> Option<(Vec<u8>, String)> {
@@ -2087,7 +2083,15 @@ impl StreamEngine {
     }
 
     pub async fn cover_raster_bytes(&self, raw_id: &str) -> Option<(Vec<u8>, String)> {
-        let resp = self.serve_cover(raw_id).await;
+        self.cover_raster_bytes_inner(raw_id, true).await
+    }
+
+    async fn cover_raster_bytes_inner(
+        &self,
+        raw_id: &str,
+        allow_borrow: bool,
+    ) -> Option<(Vec<u8>, String)> {
+        let resp = self.serve_cover_inner(raw_id, allow_borrow).await;
         if !resp.status().is_success() {
             return None;
         }
@@ -3862,7 +3866,7 @@ mod tests {
     }
 
     #[test]
-    fn sibling_cover_source_borrows_from_other_copy() {
+    fn sibling_candidates_find_other_copy() {
         use crate::sources::archive::ArchiveSource;
         use crate::sources::deezer::DeezerSource;
         use crate::sources::local::LocalSource;
@@ -3905,9 +3909,8 @@ mod tests {
         };
         store.upsert_tracks(&[artless.clone(), twin]).unwrap();
 
-        let (path, url) = engine.sibling_cover_source(&artless);
-        assert!(path.is_none());
-        assert_eq!(url, "https://cdn.example/awake.jpg");
+        let cands = engine.sibling_candidates(&artless);
+        assert_eq!(cands, vec!["dz:123".to_string()]);
 
         // A track with no sibling art anywhere gets nothing.
         let lonely = Track {
@@ -3918,14 +3921,13 @@ mod tests {
             ..Default::default()
         };
         store.upsert_tracks(&[lonely.clone()]).unwrap();
-        let (path, url) = engine.sibling_cover_source(&lonely);
-        assert!(path.is_none() && url.is_empty());
+        assert!(engine.sibling_candidates(&lonely).is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn sibling_cover_source_matches_artist_name_variants() {
+    fn sibling_candidates_match_artist_name_variants() {
         use crate::sources::archive::ArchiveSource;
         use crate::sources::deezer::DeezerSource;
         use crate::sources::local::LocalSource;
@@ -3973,9 +3975,8 @@ mod tests {
         assert_ne!(artless.artist_id(), "ar:yorushika-ヨルシカ");
         assert_ne!(artless.song_key(), twin.song_key());
 
-        let (path, url) = engine.sibling_cover_source(&artless);
-        assert!(path.is_none());
-        assert_eq!(url, "https://cdn.example/sun.jpg");
+        let cands = engine.sibling_candidates(&artless);
+        assert_eq!(cands, vec!["ytm:sun".to_string()]);
 
         // A same-titled track by a genuinely different artist must not match.
         let other = Track {
@@ -3998,9 +3999,83 @@ mod tests {
             ..Default::default()
         };
         store.upsert_tracks(&[solo.clone()]).unwrap();
-        let (path, url) = engine.sibling_cover_source(&solo);
-        assert!(path.is_none());
-        assert_eq!(url, "https://cdn.example/sun.jpg");
+        let cands = engine.sibling_candidates(&solo);
+        assert_eq!(cands, vec!["ytm:sun".to_string()]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn serve_cover_borrows_sibling_served_art() {
+        use crate::sources::archive::ArchiveSource;
+        use crate::sources::deezer::DeezerSource;
+        use crate::sources::local::LocalSource;
+        use crate::sources::soulseek::SoulseekSource;
+        use crate::sources::ytm::YtmSource;
+        use crate::sources::SourceRegistry;
+
+        let dir = std::env::temp_dir().join(format!("beatlab_sibcover_serve_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open_memory().unwrap();
+        let sources = SourceRegistry::new(
+            DeezerSource::new(),
+            YtmSource::new(),
+            ArchiveSource::new(),
+            Arc::new(LocalSource::new(store.clone(), vec![])),
+            SoulseekSource::new(store.clone(), dir.join("slsk")),
+        );
+        let engine = StreamEngine::new(store.clone(), sources, &dir, 1.0);
+
+        // The Sun case end to end: the lossless copy has no art, its
+        // artist credit differs from the art-carrying copy's, and the
+        // twin's raw cover URL is dead — but the twin's cover *serves*
+        // (here, out of the cover cache), so the borrow must land it.
+        let artless = Track {
+            id: "slsk:sun-hq".into(),
+            source: "soulseek".into(),
+            title: "Sun".into(),
+            artist: "Yorushika".into(),
+            album: "2025 - Second Person".into(),
+            duration: 265,
+            ..Default::default()
+        };
+        let twin = Track {
+            id: "ytm:sun".into(),
+            source: "ytm".into(),
+            title: "Sun".into(),
+            artist: "Yorushika (ヨルシカ)".into(),
+            album: "second person".into(),
+            duration: 265,
+            cover_url: "https://cdn.example/sun.jpg".into(),
+            ..Default::default()
+        };
+        store.upsert_tracks(&[artless.clone(), twin.clone()]).unwrap();
+
+        // Seed the twin's served cover: a 300x300 PNG header (the cache's
+        // low-res check reads dimensions only) plus payload bytes.
+        let mut png: Vec<u8> = vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+            0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D', b'R',
+            0x00, 0x00, 0x01, 0x2C, 0x00, 0x00, 0x01, 0x2C,
+            0x08, 0x06, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+        ];
+        png.extend_from_slice(b"beatlab-test-cover");
+        let key = sha1_hex(&twin.id);
+        std::fs::write(engine.cover_dir.join(format!("{key}.img")), &png).unwrap();
+        std::fs::write(engine.cover_dir.join(format!("{key}.mime")), "image/png").unwrap();
+
+        let resp = engine.serve_cover(&artless.id).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let ct = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        assert_eq!(ct, "image/png");
+        let bytes = to_bytes(resp.into_body(), 1024 * 64).await.unwrap();
+        assert_eq!(bytes.as_ref(), png.as_slice());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
