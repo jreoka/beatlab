@@ -1822,8 +1822,17 @@ impl StreamEngine {
             } else if !t.cover_url.is_empty() {
                 candidate_url = t.cover_url;
             } else {
-                // Quick fallback lookup on iTunes Search API if track has no artwork URL.
-                candidate_url = self.lookup_itunes_cover(&t.artist, &t.title).await;
+                // No art of its own: borrow a sibling copy's (another version
+                // of the same song, or a track on the same album) before
+                // trying an external lookup.
+                let (sib_path, sib_url) = self.sibling_cover_source(&t);
+                if sib_path.is_some() || !sib_url.is_empty() {
+                    embedded_path = sib_path;
+                    candidate_url = sib_url;
+                } else {
+                    // Quick fallback lookup on iTunes Search API if track has no artwork URL.
+                    candidate_url = self.lookup_itunes_cover(&t.artist, &t.title).await;
+                }
             }
         }
 
@@ -1887,6 +1896,55 @@ impl StreamEngine {
         }
 
         svg_cover_response(&label_for_svg)
+    }
+
+    /// Artwork borrowed from a sibling copy when a track has none of its own:
+    /// another track on the same album first (album art is shared), then any
+    /// track by the same artist with the same song key (the same song on a
+    /// different release or from a different source — e.g. a lossless rip
+    /// with no art tag whose streaming twin carries the cover). Mirrors how
+    /// `backfill_track_years` heals missing years across copies. Returns
+    /// (embedded art path, remote cover URL); at most one of them is set.
+    fn sibling_cover_source(&self, track: &Track) -> (Option<PathBuf>, String) {
+        fn consider(
+            sib: &Track,
+            track_id: &str,
+            url: &mut String,
+        ) -> Option<PathBuf> {
+            if sib.id == track_id {
+                return None;
+            }
+            if let Some(p) = sib.cover_url.strip_prefix("local-art:") {
+                return Some(PathBuf::from(p));
+            }
+            if url.is_empty() && sib.cover_url.starts_with("http") {
+                *url = sib.cover_url.clone();
+            }
+            None
+        }
+
+        let mut url = String::new();
+        if !track.album.trim().is_empty() {
+            if let Ok(sibs) = self.store.album_tracks(&track.album_id()) {
+                for sib in &sibs {
+                    if let Some(p) = consider(sib, &track.id, &mut url) {
+                        return (Some(p), String::new());
+                    }
+                }
+                if !url.is_empty() {
+                    return (None, url);
+                }
+            }
+        }
+        if let Ok(sibs) = self.store.artist_tracks(&track.artist_id()) {
+            let key = track.song_key();
+            for sib in sibs.iter().filter(|s| s.song_key() == key) {
+                if let Some(p) = consider(sib, &track.id, &mut url) {
+                    return (Some(p), String::new());
+                }
+            }
+        }
+        (None, url)
     }
 
     async fn fetch_image_bytes(&self, url: &str) -> Option<(Vec<u8>, String)> {
@@ -3694,6 +3752,69 @@ mod tests {
         let missing_bytes = to_bytes(missing_resp.into_body(), 1024 * 64).await.unwrap();
         assert_eq!(auto_bytes, track_bytes);
         assert_ne!(auto_bytes, missing_bytes);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sibling_cover_source_borrows_from_other_copy() {
+        use crate::sources::archive::ArchiveSource;
+        use crate::sources::deezer::DeezerSource;
+        use crate::sources::local::LocalSource;
+        use crate::sources::soulseek::SoulseekSource;
+        use crate::sources::ytm::YtmSource;
+        use crate::sources::SourceRegistry;
+
+        let dir = std::env::temp_dir().join(format!("beatlab_sibcover_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open_memory().unwrap();
+        let sources = SourceRegistry::new(
+            DeezerSource::new(),
+            YtmSource::new(),
+            ArchiveSource::new(),
+            Arc::new(LocalSource::new(store.clone(), vec![])),
+            SoulseekSource::new(store.clone(), dir.join("slsk")),
+        );
+        let engine = StreamEngine::new(store.clone(), sources, &dir, 1.0);
+
+        // A lossless copy with no art of its own, and its streaming twin
+        // carrying the cover URL.
+        let artless = Track {
+            id: "slsk:hq".into(),
+            source: "soulseek".into(),
+            title: "Horizon".into(),
+            artist: "Tycho".into(),
+            album: "Awake".into(),
+            duration: 210,
+            ..Default::default()
+        };
+        let twin = Track {
+            id: "dz:123".into(),
+            source: "deezer".into(),
+            title: "Horizon".into(),
+            artist: "Tycho".into(),
+            album: "Awake".into(),
+            duration: 210,
+            cover_url: "https://cdn.example/awake.jpg".into(),
+            ..Default::default()
+        };
+        store.upsert_tracks(&[artless.clone(), twin]).unwrap();
+
+        let (path, url) = engine.sibling_cover_source(&artless);
+        assert!(path.is_none());
+        assert_eq!(url, "https://cdn.example/awake.jpg");
+
+        // A track with no sibling art anywhere gets nothing.
+        let lonely = Track {
+            id: "loc:lonely".into(),
+            source: "local".into(),
+            title: "Untitled".into(),
+            artist: "Nobody".into(),
+            ..Default::default()
+        };
+        store.upsert_tracks(&[lonely.clone()]).unwrap();
+        let (path, url) = engine.sibling_cover_source(&lonely);
+        assert!(path.is_none() && url.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
