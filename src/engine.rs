@@ -3964,7 +3964,7 @@ mod tests {
             cover_url: "https://cdn.example/sun.jpg".into(),
             ..Default::default()
         };
-        store.upsert_tracks(&[artless.clone(), twin]).unwrap();
+        store.upsert_tracks(&[artless.clone(), twin.clone()]).unwrap();
         assert_ne!(artless.artist_id(), "ar:yorushika-ヨルシカ");
         assert_ne!(artless.song_key(), twin.song_key());
 
