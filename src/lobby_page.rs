@@ -95,7 +95,7 @@ const TEMPLATE: &str = r##"<!DOCTYPE html>
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta name="theme-color" content="#1c1f19" />
+  <meta name="theme-color" content="#1a1a1b" />
   <title>__PAGE_TITLE__ — Beatlab</title>
   <link rel="icon" type="image/svg+xml" href="/web/favicon.svg" />
   <link rel="apple-touch-icon" sizes="180x180" href="/web/apple-touch-icon.png" />
@@ -117,12 +117,12 @@ const TEMPLATE: &str = r##"<!DOCTYPE html>
   <script>try{if(localStorage.getItem('beatlab_theme')==='light')document.documentElement.dataset.theme='light'}catch(e){}</script>
   <style>
     :root {
-      --bg: #1c1f19;
-      --surface: #252920;
-      --surface-2: #2e3329;
-      --surface-3: #3a4034;
-      --border: #2c3127;
-      --border-bright: #434a3c;
+      --bg: #1a1a1b;
+      --surface: #232324;
+      --surface-2: #2b2b2c;
+      --surface-3: #373738;
+      --border: #2c2c2d;
+      --border-bright: #464647;
       --text: #f1eadb;
       --text-muted: #b5ae9a;
       --text-dim: #847f6d;

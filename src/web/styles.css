@@ -10119,16 +10119,16 @@ html[data-theme="light"] .imix-art-shimmer {
 :root,
 html[data-theme="dark"] {
   /* Night garden (dark) */
-  --canvas: #141612;
-  --bg: #1c1f19;
-  --surface: #252920;
-  --surface-2: #2e3329;
-  --surface-3: #3a4034;
-  --surface-hover: #2a2e25;
-  --elevated: #262a22;
-  --card: #252920;
-  --border: #2c3127;
-  --border-bright: #434a3c;
+  --canvas: #121212;
+  --bg: #1a1a1b;
+  --surface: #232324;
+  --surface-2: #2b2b2c;
+  --surface-3: #373738;
+  --surface-hover: #282829;
+  --elevated: #242425;
+  --card: #232324;
+  --border: #2c2c2d;
+  --border-bright: #464647;
   --text: #f1eadb;
   --text-muted: #b5ae9a;
   --text-dim: #847f6d;
@@ -10140,30 +10140,30 @@ html[data-theme="dark"] {
   --accent-blue: #8db6cf;
   --danger: #ef7f73;
 
-  --sage: #93b087;
-  --sage-rgb: 147 176 135;
+  --sage: #9c9c98;
+  --sage-rgb: 156 156 152;
   --mustard: #e6b450;
   --sky: #8db6cf;
   --rose: #e8a59a;
   --plum: #b08aa8;
   --clay: #d9b48f;
 
-  --rail-bg: #262e21;
+  --rail-bg: #1f1f20;
   --rail-text: #efe6d2;
-  --rail-muted: #9fa991;
-  --rail-hover: #313a2b;
+  --rail-muted: #9d9d98;
+  --rail-hover: #2b2b2c;
   --rail-active: #efe6d2;
-  --rail-active-text: #262e21;
+  --rail-active-text: #1f1f20;
 
-  --player-bg: #2a3325;
+  --player-bg: #252526;
   --player-text: #f4ecdc;
-  --player-muted: #b6b8a3;
-  --player-track: #46513f;
+  --player-muted: #b4b4ae;
+  --player-track: #454546;
 
-  --chart-grid: #3a4034;
-  --chart-grid-2: #2e3329;
+  --chart-grid: #373738;
+  --chart-grid-2: #2b2b2c;
   --chart-label: #a39d89;
-  --chart-hole: #1c1f19;
+  --chart-hole: #1a1a1b;
 
   --sidebar-w: 96px;
   --rp-w: 332px;
@@ -11473,10 +11473,10 @@ html[data-theme="dark"],
   --accent-hover: var(--dyn-accent-d-hover, #f29b77);
   --accent-rgb: var(--dyn-accent-d-rgb, 232 132 92);
   --accent-soft: rgb(var(--accent-rgb) / 0.14);
-  --sage: var(--dyn-second-d, #93b087);
-  --sage-rgb: var(--dyn-second-d-rgb, 147 176 135);
-  --rail-bg: var(--dyn-moss-d, #262e21);
-  --player-bg: var(--dyn-moss-d, #2a3325);
+  --sage: var(--dyn-second-d, #9c9c98);
+  --sage-rgb: var(--dyn-second-d-rgb, 156 156 152);
+  --rail-bg: var(--dyn-moss-d, #1f1f20);
+  --player-bg: var(--dyn-moss-d, #252526);
   --rail-active-text: var(--rail-bg);
   --player-track: rgb(255 255 255 / 0.2);
 }
