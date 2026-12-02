@@ -481,7 +481,7 @@ fn track_is_popular(meta: &str) -> bool {
 }
 
 pub(crate) fn cover_api_url(id: &str) -> String {
-    format!("/api/web/cover/{}?v=2", urlencoding::encode(id))
+    format!("/api/web/cover/{}?v=3", urlencoding::encode(id))
 }
 
 fn extract_web_token(headers: &HeaderMap, query_token: Option<&str>) -> Option<String> {

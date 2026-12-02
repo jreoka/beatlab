@@ -1795,7 +1795,7 @@ mod tests {
         assert_eq!(body_json(r).await["listenerCount"], 1);
         let snap: Value = serde_json::from_str(&state.lobbies.snapshot_json(&code).unwrap()).unwrap();
         assert_eq!(snap["playback"]["track"]["title"], "Resonance");
-        assert_eq!(snap["playback"]["track"]["coverUrl"], "/api/web/cover/loc%3Aa?v=2");
+        assert_eq!(snap["playback"]["track"]["coverUrl"], "/api/web/cover/loc%3Aa?v=3");
         assert_eq!(snap["playback"]["playing"], true);
         let pos = snap["playback"]["positionMs"].as_f64().unwrap();
         assert!((30_000.0..31_000.0).contains(&pos), "position {pos}");

@@ -201,7 +201,7 @@ pub fn render_share_html(
                 "bitDepth": t.bit_depth,
                 "isLossless": t.is_lossless(),
                 "qualityBadge": t.quality_badge(),
-                "coverUrl": format!("/api/web/cover/{}?v=2", urlencoding::encode(&t.id)),
+                "coverUrl": format!("/api/web/cover/{}?v=3", urlencoding::encode(&t.id)),
                 "streamUrl": format!("/s/{}/stream/{}", share.id, urlencoding::encode(&t.id)),
             })
         })
