@@ -228,7 +228,7 @@ a {
 
 .auth-error {
   background: rgba(244, 63, 94, 0.12);
-  color: #fda4af;
+  color: var(--danger);
   border: 1px solid rgba(244, 63, 94, 0.35);
   border-radius: var(--radius-sm);
   padding: 9px 12px;
@@ -753,7 +753,7 @@ a {
   opacity: 1;
 }
 .pl-del-btn:hover {
-  color: #fda4af;
+  color: var(--danger);
   background: rgba(253, 164, 175, 0.12);
 }
 .pl-pin-btn {
@@ -1354,7 +1354,7 @@ a {
   opacity: 1;
 }
 .card-del-btn:hover {
-  color: #fda4af;
+  color: var(--danger);
   background: rgba(10, 12, 16, 0.92);
 }
 .card-pin-btn {
@@ -2682,7 +2682,7 @@ a {
   flex-shrink: 0;
 }
 .ctx-item.danger {
-  color: #fda4af;
+  color: var(--danger);
 }
 .ctx-item.accent {
   color: var(--accent);
@@ -2918,7 +2918,7 @@ a {
   flex-wrap: wrap;
 }
 .danger-btn {
-  color: #fda4af;
+  color: var(--danger);
   border-color: rgba(253, 164, 175, 0.35);
 }
 .danger-btn:hover:not(:disabled) {
@@ -4028,7 +4028,7 @@ a {
   padding: 2px 8px;
   border-radius: 999px;
   background: rgba(244, 63, 94, 0.14);
-  color: #fda4af;
+  color: var(--danger);
   flex-shrink: 0;
 }
 .stats-act-kind {
@@ -4050,7 +4050,7 @@ a {
 .stats-act-kind.kind-skip {
   background: rgba(244, 63, 94, 0.14);
   border-color: rgba(244, 63, 94, 0.35);
-  color: #fda4af;
+  color: var(--danger);
 }
 .stats-act-kind.kind-star,
 .stats-act-kind.kind-rate {
@@ -5613,7 +5613,7 @@ html, body {
 }
 
 .auth-captcha[data-state="error"] .auth-captcha-sub {
-  color: #fda4af;
+  color: var(--danger);
 }
 
 .auth-captcha-brand {
@@ -8461,7 +8461,7 @@ html[data-theme="light"] .stats-portrait-badge {
   line-height: 1;
 }
 .lobby-hero .hero-actions svg { width: 16px; height: 16px; }
-.lobby-hero .hero-actions .danger-btn { color: #fda4af; }
+.lobby-hero .hero-actions .danger-btn { color: var(--danger); }
 .lobby-hero .hero-actions .danger-btn:hover { background: rgba(248, 113, 113, 0.16); }
 html[data-theme="light"] .lobby-hero .hero-actions .danger-btn { color: #be123c; }
 .lobby-grid {
@@ -9167,7 +9167,7 @@ html[data-theme="light"] .lobby-hero-art-empty { box-shadow: 0 12px 32px rgba(15
 }
 .imix-status-pill.failed {
   background: rgba(24, 12, 16, 0.8);
-  color: #fda4af;
+  color: var(--danger);
   border: 1px solid rgba(244, 63, 94, 0.35);
 }
 
@@ -9297,7 +9297,7 @@ html[data-theme="light"] .lobby-hero-art-empty { box-shadow: 0 12px 32px rgba(15
 }
 
 .danger-text {
-  color: #fda4af !important;
+  color: var(--danger) !important;
 }
 html[data-theme="light"] .danger-text {
   color: #e11d48 !important;
@@ -11113,8 +11113,8 @@ html[data-theme="light"] .panel-backdrop { background: rgb(36 40 30 / 0.45); }
 }
 .stats-kpi-card:nth-child(4n + 1) { background: rgb(var(--accent-rgb) / 0.14); }
 .stats-kpi-card:nth-child(4n + 2) { background: rgb(var(--sage-rgb) / 0.22); }
-.stats-kpi-card:nth-child(4n + 3) { background: color-mix(in srgb, var(--mustard) 22%, transparent); }
-.stats-kpi-card:nth-child(4n + 4) { background: color-mix(in srgb, var(--sky) 26%, transparent); }
+.stats-kpi-card:nth-child(4n + 3) { background: rgb(224 169 58 / 0.22); }
+.stats-kpi-card:nth-child(4n + 4) { background: rgb(141 182 207 / 0.26); }
 .stats-persona-pill,
 html[data-theme="light"] .stats-persona-pill { background: var(--accent); color: var(--on-accent); }
 .profile-avatar { border-radius: var(--pebble) !important; }
@@ -11439,7 +11439,7 @@ html[data-theme="light"] {
   --rail-bg: var(--dyn-moss-l, #2f3b2a);
   --player-bg: var(--dyn-moss-l, #2f3b2a);
   --rail-active-text: var(--rail-bg);
-  --player-track: color-mix(in srgb, var(--player-bg) 72%, #ffffff);
+  --player-track: rgb(255 255 255 / 0.2);
 }
 html[data-theme="dark"],
 :root:not([data-theme="light"]) {
@@ -11452,7 +11452,7 @@ html[data-theme="dark"],
   --rail-bg: var(--dyn-moss-d, #262e21);
   --player-bg: var(--dyn-moss-d, #2a3325);
   --rail-active-text: var(--rail-bg);
-  --player-track: color-mix(in srgb, var(--player-bg) 72%, #ffffff);
+  --player-track: rgb(255 255 255 / 0.2);
 }
 html {
   transition: --accent 0.9s ease, --accent-hover 0.9s ease, --sage 0.9s ease,
@@ -11492,3 +11492,157 @@ html {
   .mood-tile { padding: 16px 15px 14px; }
   .mood-tile h3 { font-size: 18px; }
 }
+
+/* Keyboard focus: one soft accent ring everywhere (mouse clicks don't show it) */
+button:focus-visible,
+a:focus-visible,
+[role="tab"]:focus-visible,
+[tabindex]:focus-visible,
+.qp-tile:focus-visible,
+.media-card:focus-visible {
+  outline: 2.5px solid var(--accent);
+  outline-offset: 2px;
+}
+.player-bar button:focus-visible { outline-color: var(--mustard); }
+
+/* ---------------- Short wide screens (phones in landscape, small windows) ----------------
+   The desktop layout kicks in from 780px wide, which includes landscape
+   phones only ~390px tall. Tighten the player, top bar and rail so the
+   content keeps most of the height. */
+@media (min-width: 780.02px) and (max-height: 560px) {
+  :root,
+  html[data-theme="dark"],
+  html[data-theme="light"] {
+    --player-h: 78px;
+    --topbar-h: 58px;
+    --sidebar-w: 76px;
+  }
+  .app-shell { padding-top: 6px; }
+  .player-bar {
+    height: calc(var(--player-h) - 12px);
+    margin: 6px 8px 6px var(--sidebar-w);
+  }
+  .player-bar .pb-cover { width: 46px; height: 46px; }
+  .player-bar .play-main-btn { width: 38px; height: 38px; }
+  .player-bar .pb-center { gap: 2px; }
+  .topbar { padding: 8px 20px 4px; }
+  .search-box input,
+  html[data-theme="light"] .search-box input { height: 40px; }
+  .main-view { padding: 8px 22px 32px; }
+  .page-greeting { font-size: 30px; margin-top: 4px; }
+  .hero-header { padding: 20px 22px; }
+  .hero-art,
+  .hero-collage { width: 150px; height: 150px; }
+
+  .brand-row { margin-bottom: 10px; }
+  .brand-name { display: none; }
+  .brand-row .brand-mark.small,
+  .brand-row .brand-mark.small svg { width: 36px; height: 36px; }
+  .sidebar .nav-item { width: 60px; padding: 5px 2px; }
+  .sidebar .nav-item span { display: none; }
+  .sidebar .nav-item svg { width: 44px; height: 32px; }
+  .sidebar .nav-item.active svg { width: 48px; }
+  .sidebar-section-head { padding-top: 10px; }
+  .sidebar-section-head > span { display: none; }
+  .lib-badge,
+  .pl-link-cover,
+  .lib-row,
+  .pl-link { width: 40px; height: 40px; }
+  .sidebar-pin-empty { display: none; }
+  .fs-player { top: 6px; left: var(--sidebar-w); right: 8px; border-radius: 28px; }
+  .right-panel { border-radius: 26px; }
+}
+
+/* Player capsule on narrow desktop widths (tablets, small windows): let the
+   side columns shrink and drop the volume slider (mute stays). */
+@media (min-width: 780.02px) and (max-width: 1100px) {
+  .player-bar {
+    grid-template-columns: minmax(0, 1fr) minmax(240px, auto) minmax(0, 1fr);
+    gap: 10px;
+    padding-right: 14px;
+  }
+  .pb-vol-wrap { display: none; }
+  .pb-right { justify-content: flex-end; gap: 2px; }
+  .pb-transport { gap: 10px; }
+  .pb-left { gap: 10px; }
+  .pb-left .pb-more-btn { display: none; }
+}
+
+@media (min-width: 780.02px) and (max-height: 560px) {
+  /* Expanded player: size the cover from the height that's really there */
+  .fs-player .fs-art-col {
+    --cover: clamp(96px, calc(100dvh - var(--player-h) - 200px), 420px);
+  }
+  .fs-inner { padding-top: 10px; padding-bottom: 14px; }
+  .fs-topbar { margin-bottom: 4px; }
+  #fs-title, .fs-info h2 { font-size: 20px; }
+  /* Rail: fit every destination without scrolling */
+  .nav-list { gap: 0; }
+  .sidebar .nav-item { padding: 3px 2px; }
+  .sidebar .nav-item svg { height: 30px; padding: 6px 10px; }
+  .brand-row { margin-bottom: 6px; }
+}
+@media (min-width: 780.02px) and (max-height: 560px) {
+  /* The cover shrinks here, but the title strip keeps a readable width */
+  .fs-player .fs-info-row { width: min(100%, 340px); }
+}
+
+/* Destructive actions and the connection banner, readable in both themes */
+.danger-text,
+html[data-theme="light"] .danger-text { color: var(--danger) !important; }
+.btn-secondary.danger-text:hover { background: rgb(192 68 59 / 0.12); }
+.offline-banner,
+.offline-banner.is-online,
+.auth-offline-banner {
+  background: rgb(192 68 59 / 0.12);
+  border: 0;
+  color: var(--danger);
+  font-weight: 700;
+  border-radius: 999px;
+  margin: 2px 32px 6px;
+  padding: 8px 18px;
+}
+html[data-theme="light"] .offline-banner { color: #9e2f28; }
+.offline-banner.is-online,
+html[data-theme="light"] .offline-banner.is-online {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.auth-offline-banner { margin: 0 0 16px; }
+@media (max-width: 780px) {
+  .offline-banner { margin: 0 14px 6px; }
+}
+
+/* Long page titles: balance the lines, cap at three (the overflow tooltip
+   reveals the rest on hover) and step the size down. */
+.hero-title {
+  text-wrap: balance;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+  font-size: clamp(32px, 3.8vw, 58px);
+  padding-bottom: 0.06em;
+}
+@media (max-width: 780px) {
+  .hero-title { font-size: clamp(28px, 8vw, 38px); }
+}
+
+/* Narrow phones: the Home tab already exists, give the search box the room */
+@media (max-width: 380px) {
+  .mobile-brand { display: none !important; }
+}
+
+/* Contrast pass (light): deeper terracotta so accent text and labels stay
+   readable on paper, and a darker "dim" grey for secondary text. */
+html[data-theme="light"] {
+  --text-dim: #7f7864;
+  --text-muted: #625e4e;
+  --accent: var(--dyn-accent-l, #b8502c);
+  --accent-hover: var(--dyn-accent-l-hover, #9c4222);
+  --accent-rgb: var(--dyn-accent-l-rgb, 184 80 44);
+}
+html[data-theme="dark"],
+:root:not([data-theme="light"]) { --text-dim: #9b957f; }
+.stats-kpi-label,
+.imix-chips-label { color: var(--text-muted); }
