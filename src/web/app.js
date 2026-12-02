@@ -129,7 +129,8 @@
       .map(
         (p) => `
           <div class="pl-link-row">
-            <button class="pl-link" data-share-kind="playlist" data-share-id="${esc(p.id)}" data-share-title="${esc(p.name)}" data-share-sub="${esc(`${p.trackCount} tracks · ${p.ownerName}`)}" data-share-cover="${esc(p.coverUrl)}" onclick="App.navigate('playlist/${navSeg(p.id)}')">
+            <button class="pl-link" title="${esc(p.name)}" data-share-kind="playlist" data-share-id="${esc(p.id)}" data-share-title="${esc(p.name)}" data-share-sub="${esc(`${p.trackCount} tracks · ${p.ownerName}`)}" data-share-cover="${esc(p.coverUrl)}" onclick="App.navigate('playlist/${navSeg(p.id)}')">
+              <img class="pl-link-cover" src="${esc(p.coverUrl)}" loading="lazy" alt="" />
               <span class="pl-link-name">${esc(p.name)}</span>
               ${p.isAuto ? '<span class="pl-auto-pill">Mix</span>' : ''}
             </button>
@@ -175,7 +176,7 @@
     repeat: 'off', // off | all | one
     autoplay: localStorage.getItem('beatlab_autoplay') !== 'false',
     hapticsEnabled: localStorage.getItem('beatlab_haptics') !== 'false',
-    theme: localStorage.getItem('beatlab_theme') === 'light' ? 'light' : 'dark',
+    theme: localStorage.getItem('beatlab_theme') === 'dark' ? 'dark' : 'light',
     desktopRightPanelClosed: loadDesktopRightPanelClosed(),
     radioReqToken: 0,
     radioLoading: false,
@@ -320,7 +321,7 @@
       meta.setAttribute('content', tint || '#111114');
       return;
     }
-    meta.setAttribute('content', state.theme === 'light' ? '#ffffff' : '#0b0b0d');
+    meta.setAttribute('content', state.theme === 'light' ? '#f6f0e4' : '#1c1f19');
   }
 
   function applyTheme(theme) {
@@ -1212,7 +1213,7 @@
       c.height = 16;
       const ctx = c.getContext && c.getContext('2d');
       if (!ctx) return false;
-      ctx.fillStyle = '#1ed760';
+      ctx.fillStyle = '#d9663f';
       ctx.fillRect(2, 2, 12, 12);
       const data = ctx.getImageData(4, 4, 1, 1).data;
       return data && data.length === 4 && data[3] > 0;
@@ -3302,7 +3303,7 @@
         html += `<section class="section">
           <div class="section-head"><h2>Scenes &amp; Genres</h2></div>
           <div class="llm-genre-grid">${featuredGenres.map((g) => `
-            <div class="llm-genre-card" style="background:${esc(g.c2 || '#1e293b')};border-color:${esc(g.c1 || '#38bdf8')}55;border-left:4px solid ${esc(g.c1 || '#38bdf8')}" onclick="App.navigate('genre/${navSeg(g.name)}')">
+            <div class="llm-genre-card" style="background:${esc(g.c2 || '#1e293b')};border-color:${esc(g.c1 || 'var(--sage)')}55;border-left:4px solid ${esc(g.c1 || 'var(--sage)')}" onclick="App.navigate('genre/${navSeg(g.name)}')">
               <div class="llm-genre-name">${esc(g.name)}</div>
               ${g.subtitle ? `<div class="llm-genre-sub">${esc(g.subtitle)}</div>` : ''}
             </div>`).join('')}</div>
@@ -5904,7 +5905,7 @@
       .map((t) => {
         const y = baseY - t * plotH;
         const val = Math.round(t * maxVal);
-        return `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="#232834" stroke-dasharray="${t === 0 ? '0' : '3 4'}" stroke-width="1" />
+        return `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="var(--chart-grid)" stroke-dasharray="${t === 0 ? '0' : '3 4'}" stroke-width="1" />
           <text x="${padL - 8}" y="${(y + 4).toFixed(1)}" text-anchor="end" fill="#6b7485" font-size="10.5">${val}${metric === 'mins' ? 'm' : ''}</text>`;
       })
       .join('');
@@ -5941,10 +5942,10 @@
             ? `<text x="${c.x.toFixed(1)}" y="${H - 8}" text-anchor="middle" fill="#6b7485" font-size="10.5">${esc(c.p.shortLabel)}</text>`
             : '';
         const peakDot = isPeak
-          ? `<circle cx="${c.x.toFixed(1)}" cy="${c.y.toFixed(1)}" r="4.2" fill="#1ed760" stroke="#0c0e13" stroke-width="2" />`
+          ? `<circle cx="${c.x.toFixed(1)}" cy="${c.y.toFixed(1)}" r="4.2" fill="var(--accent)" stroke="var(--chart-hole)" stroke-width="2" />`
           : '';
         return `
-          <rect x="${bx.toFixed(1)}" y="${c.y.toFixed(1)}" width="${barW.toFixed(1)}" height="${barH.toFixed(1)}" rx="2" fill="${isPeak ? '#1ed760' : 'rgba(56, 189, 248, 0.38)'}" />
+          <rect x="${bx.toFixed(1)}" y="${c.y.toFixed(1)}" width="${barW.toFixed(1)}" height="${barH.toFixed(1)}" rx="2" fill="${isPeak ? 'var(--accent)' : 'rgb(var(--sage-rgb) / 0.5)'}" />
           ${peakDot}
           ${xLabel}
           <rect class="stats-hit-col stats-tip-target" x="${(padL + i * slotW).toFixed(1)}" y="${padT}" width="${slotW.toFixed(1)}" height="${plotH}" fill="transparent" data-tip-title="${esc(tipTitle)}" data-tip-body="${esc(tipBody)}" />
@@ -5955,13 +5956,13 @@
     return `<svg class="stats-svg-chart" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">
       <defs>
         <linearGradient id="statsTimelineGrad" x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stop-color="#1ed760" stop-opacity="0.28" />
-          <stop offset="100%" stop-color="#1ed760" stop-opacity="0.01" />
+          <stop offset="0%" stop-color="var(--accent)" stop-opacity="0.28" />
+          <stop offset="100%" stop-color="var(--accent)" stop-opacity="0.01" />
         </linearGradient>
       </defs>
       ${gridSvg}
       ${areaPath ? `<path d="${areaPath}" fill="url(#statsTimelineGrad)" />` : ''}
-      ${linePath ? `<path d="${linePath}" fill="none" stroke="#1ed760" stroke-width="2.2" stroke-linecap="round" />` : ''}
+      ${linePath ? `<path d="${linePath}" fill="none" stroke="var(--accent)" stroke-width="2.2" stroke-linecap="round" />` : ''}
       ${barsAndHits}
     </svg>`;
   }
@@ -5984,20 +5985,20 @@
         const v = vals[i] || 0;
         const ratio = v / maxVal;
         const rOuter = v > 0 ? rInner + 10 + ratio * (rMax - rInner - 10) : rInner + 4;
-        let fill = '#232834';
+        let fill = 'var(--chart-grid)';
         let opacity = 0.85;
         if (v > 0) {
           if (i === peakHour) {
-            fill = '#1ed760';
+            fill = 'var(--accent)';
             opacity = 1;
           } else if (i >= 22 || i <= 4) {
-            fill = '#38bdf8';
+            fill = 'var(--sage)';
             opacity = 0.35 + 0.65 * ratio;
           } else if (i >= 17 && i <= 21) {
-            fill = '#a855f7';
+            fill = 'var(--mustard)';
             opacity = 0.35 + 0.65 * ratio;
           } else {
-            fill = '#1ed760';
+            fill = 'var(--accent)';
             opacity = 0.3 + 0.6 * ratio;
           }
         }
@@ -6014,16 +6015,16 @@
     const peakPct = peakHour != null && hrs[peakHour] ? `${hrs[peakHour].pct}% of plays` : 'No streams';
 
     return `<svg class="stats-clock-svg" viewBox="0 0 ${W} ${H}">
-      <circle cx="${cx}" cy="${cy}" r="${rMax}" fill="none" stroke="#232834" stroke-dasharray="3 4" />
-      <circle cx="${cx}" cy="${cy}" r="${((rInner + rMax) / 2).toFixed(1)}" fill="none" stroke="#1e2330" stroke-dasharray="2 4" />
-      <text x="${cx}" y="16" text-anchor="middle" fill="#98a2b3" font-size="11" font-weight="700">12 AM</text>
-      <text x="${W - 8}" y="${cy + 4}" text-anchor="end" fill="#98a2b3" font-size="11" font-weight="700">6 AM</text>
-      <text x="${cx}" y="${H - 8}" text-anchor="middle" fill="#98a2b3" font-size="11" font-weight="700">12 PM</text>
-      <text x="8" y="${cy + 4}" text-anchor="start" fill="#98a2b3" font-size="11" font-weight="700">6 PM</text>
+      <circle cx="${cx}" cy="${cy}" r="${rMax}" fill="none" stroke="var(--chart-grid)" stroke-dasharray="3 4" />
+      <circle cx="${cx}" cy="${cy}" r="${((rInner + rMax) / 2).toFixed(1)}" fill="none" stroke="var(--chart-grid-2)" stroke-dasharray="2 4" />
+      <text x="${cx}" y="16" text-anchor="middle" fill="var(--chart-label)" font-size="11" font-weight="700">12 AM</text>
+      <text x="${W - 8}" y="${cy + 4}" text-anchor="end" fill="var(--chart-label)" font-size="11" font-weight="700">6 AM</text>
+      <text x="${cx}" y="${H - 8}" text-anchor="middle" fill="var(--chart-label)" font-size="11" font-weight="700">12 PM</text>
+      <text x="8" y="${cy + 4}" text-anchor="start" fill="var(--chart-label)" font-size="11" font-weight="700">6 PM</text>
       ${wedges}
-      <circle cx="${cx}" cy="${cy}" r="${rInner - 4}" fill="#12151c" stroke="#232834" />
+      <circle cx="${cx}" cy="${cy}" r="${rInner - 4}" fill="var(--chart-hole)" stroke="var(--chart-grid)" />
       <text x="${cx}" y="${cy - 3}" text-anchor="middle" fill="#f3f5f8" font-size="15" font-weight="800">${esc(peakLabel)}</text>
-      <text x="${cx}" y="${cy + 14}" text-anchor="middle" fill="#98a2b3" font-size="10">${esc(peakPct)}</text>
+      <text x="${cx}" y="${cy + 14}" text-anchor="middle" fill="var(--chart-label)" font-size="10">${esc(peakPct)}</text>
     </svg>`;
   }
 
@@ -6150,14 +6151,14 @@
     const rings = [0.25, 0.5, 0.75, 1]
       .map((frac) => {
         const pts = list.map((_, i) => pointAt(i, rMax * frac).slice(0, 2).map((v) => v.toFixed(1)).join(',')).join(' ');
-        return `<polygon points="${pts}" fill="none" stroke="#232834" stroke-width="1" />`;
+        return `<polygon points="${pts}" fill="none" stroke="var(--chart-grid)" stroke-width="1" />`;
       })
       .join('');
 
     const spokes = list
       .map((_, i) => {
         const [x, y] = pointAt(i, rMax);
-        return `<line x1="${cx}" y1="${cy}" x2="${x.toFixed(1)}" y2="${y.toFixed(1)}" stroke="#1e2330" stroke-width="1" />`;
+        return `<line x1="${cx}" y1="${cy}" x2="${x.toFixed(1)}" y2="${y.toFixed(1)}" stroke="var(--chart-grid-2)" stroke-width="1" />`;
       })
       .join('');
 
@@ -6176,7 +6177,7 @@
         const shortLbl = m.label.replace(' & Lo-Fi', '').replace(' & Dance', '').replace(' & Indie', '');
         const tipBody = `${m.streams} stream${m.streams === 1 ? '' : 's'} (${m.pct}%) · ${fmtStatsDuration(m.secs)}`;
         return `
-          <circle class="stats-tip-target" cx="${dx.toFixed(1)}" cy="${dy.toFixed(1)}" r="${m.streams > 0 ? 4.2 : 2.5}" fill="${m.streams > 0 ? esc(m.c1) : '#475569'}" stroke="#0c0e13" stroke-width="1.5" data-tip-title="${esc(m.label)}" data-tip-body="${esc(tipBody)}" />
+          <circle class="stats-tip-target" cx="${dx.toFixed(1)}" cy="${dy.toFixed(1)}" r="${m.streams > 0 ? 4.2 : 2.5}" fill="${m.streams > 0 ? esc(m.c1) : 'var(--chart-grid)'}" stroke="var(--chart-hole)" stroke-width="1.5" data-tip-title="${esc(m.label)}" data-tip-body="${esc(tipBody)}" />
           <text class="stats-radar-lbl" x="${lx.toFixed(1)}" y="${(ly + 3.5).toFixed(1)}" text-anchor="${anchor}" fill="${m.streams > 0 ? '#f3f5f8' : '#6b7485'}" font-size="10.5" font-weight="600" onclick="App.navigate('mood/${navSeg(m.slug)}')">${esc(shortLbl)}</text>
         `;
       })
@@ -6185,7 +6186,7 @@
     return `<svg class="stats-radar-svg" viewBox="0 0 ${W} ${H}">
       ${rings}
       ${spokes}
-      ${hasAny ? `<polygon points="${polyStr}" fill="rgba(30, 215, 96, 0.22)" stroke="#1ed760" stroke-width="2.1" stroke-linejoin="round" />` : ''}
+      ${hasAny ? `<polygon points="${polyStr}" fill="rgb(var(--accent-rgb) / 0.22)" stroke="var(--accent)" stroke-width="2.1" stroke-linejoin="round" />` : ''}
       ${labelsAndDots}
     </svg>`;
   }
@@ -6563,7 +6564,7 @@
                           <span class="stats-hbar-val">${g.streams} · ${fmtStatsDuration(g.secs)} (${g.pct}%)</span>
                         </div>
                         <div class="stats-hbar-track">
-                          <div class="stats-hbar-fill" style="width:${wPct.toFixed(1)}%;background:${idx === 0 ? '#1ed760' : idx < 3 ? '#38bdf8' : '#a855f7'}"></div>
+                          <div class="stats-hbar-fill" style="width:${wPct.toFixed(1)}%;background:${idx === 0 ? 'var(--accent)' : idx < 3 ? 'var(--sage)' : 'var(--mustard)'}"></div>
                         </div>
                       </div>`;
                   })
@@ -10721,11 +10722,11 @@
           <div class="settings-row">
             <div class="settings-row-info">
               <div class="settings-row-label">Theme</div>
-              <div class="settings-row-desc">Switch between flat dark mode and clean light mode</div>
+              <div class="settings-row-desc">Paper (warm light) or Night Garden (deep moss dark)</div>
             </div>
             <div class="theme-toggle-group" role="group" aria-label="Color theme">
-              <button type="button" class="theme-toggle-opt${state.theme !== 'light' ? ' active' : ''}" onclick="App.setTheme('dark')">Dark</button>
-              <button type="button" class="theme-toggle-opt${state.theme === 'light' ? ' active' : ''}" onclick="App.setTheme('light')">Light</button>
+              <button type="button" class="theme-toggle-opt${state.theme !== 'light' ? ' active' : ''}" onclick="App.setTheme('dark')">Night</button>
+              <button type="button" class="theme-toggle-opt${state.theme === 'light' ? ' active' : ''}" onclick="App.setTheme('light')">Paper</button>
             </div>
           </div>
         </div>
@@ -11395,7 +11396,7 @@
         <button class="icon-btn" title="Close" onclick="App.closeModal()">${ICONS.close}</button>
       </div>
       <div class="share-preview-card">
-        <div class="profile-avatar" style="width:64px;height:64px;font-size:26px;flex-shrink:0;background:${esc(u.avatarColor || '#1ed760')}">${avatarInner(u)}</div>
+        <div class="profile-avatar" style="width:64px;height:64px;font-size:26px;flex-shrink:0;background:${esc(u.avatarColor || 'var(--accent)')}">${avatarInner(u)}</div>
         <div class="share-preview-meta">
           <span class="share-kind-pill">PUBLIC PROFILE LINK</span>
           <div class="share-preview-title">${esc(u.displayName || u.username)}</div>
@@ -11605,7 +11606,7 @@
       };
       state.social.profileData = data;
 
-      const color = u.avatarColor || '#1ed760';
+      const color = u.avatarColor || 'var(--accent)';
       const tabs = [
         ['stats', 'Stats'],
         ['radio', isSelf ? 'Your Radio' : 'Radio'],
@@ -11732,7 +11733,7 @@
     if (!el) return;
     const pending = state.social.editAvatarData;
     const u = state.social.profileData?.user;
-    el.style.background = u?.avatarColor || '#1ed760';
+    el.style.background = u?.avatarColor || 'var(--accent)';
     if (pending && pending !== 'REMOVE') {
       el.innerHTML = `<img class="avatar-img" src="${esc(pending)}" alt="" />`;
     } else if (pending === 'REMOVE') {
@@ -11832,7 +11833,7 @@
       <div class="social-edit-row">
         <label>Profile picture</label>
         <div class="social-avatar-editor">
-          <div class="social-avatar-preview" id="prof-avatar-preview" style="background:${esc(user?.avatarColor || '#1ed760')}">${avatarInner(user || selfAvatarUser())}</div>
+          <div class="social-avatar-preview" id="prof-avatar-preview" style="background:${esc(user?.avatarColor || 'var(--accent)')}">${avatarInner(user || selfAvatarUser())}</div>
           <div class="social-avatar-actions">
             <input type="file" id="prof-avatar-file" accept="image/*" class="hidden" onchange="App.onAvatarFileSelected(event)" />
             <button type="button" class="btn-secondary" onclick="App.pickAvatarFile()">Choose image…</button>
