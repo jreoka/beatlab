@@ -37,6 +37,8 @@ data class Collection(
     val title: String,
     val subtitle: String,
     val coverUrl: String,
+    /** Every candidate cover (mixes carry up to four); [coverUrl] is the first. */
+    val coverUrls: List<String> = emptyList(),
 )
 
 data class Home(
@@ -203,8 +205,12 @@ object Api {
 
     private fun mixes(a: JSONArray?) = a.mapObjects { o ->
         val covers = o.optJSONArray("covers")
+        val coverUrls = (0 until (covers?.length() ?: 0))
+            .map { absolute(covers!!.optString(it)) }
+            .filter { it.isNotEmpty() }
+            .distinct()
         Collection(CollectionKind.PLAYLIST, o.optString("id"), o.optString("title"), o.optString("subtitle"),
-            absolute(covers?.optString(0).orEmpty()))
+            coverUrls.firstOrNull().orEmpty(), coverUrls)
     }
 
     private fun albums(a: JSONArray?) = a.mapObjects { o ->

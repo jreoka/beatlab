@@ -182,7 +182,7 @@ object Catalog {
                         CollectionKind.PLAYLIST -> MediaMetadata.MEDIA_TYPE_PLAYLIST
                     }
                 )
-                .setArtworkUri(ArtworkProvider.uriFor(c.coverUrl))
+                .setArtworkUri(ArtworkProvider.uriFor(c.coverUrls.ifEmpty { listOf(c.coverUrl) }))
                 .setExtras(style(LIST).group(group))
                 .build()
         ).build()
