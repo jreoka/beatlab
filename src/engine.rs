@@ -3199,10 +3199,15 @@ fn svg_cover_response(label: &str) -> Response {
 </svg>"#,
         c1, c2, initial
     );
+    // A placeholder means "no art yet", not "no art ever": art can appear
+    // at any time (a sibling copy ingested, a backfill, a borrow fix), so
+    // browsers must not sit on this tile for long. One minute absorbs the
+    // burst of requests from a single page render and still self-heals
+    // almost immediately once real art exists.
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "image/svg+xml")
-        .header(header::CACHE_CONTROL, "public, max-age=86400")
+        .header(header::CACHE_CONTROL, "public, max-age=60")
         .body(Body::from(svg))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
