@@ -5953,13 +5953,34 @@
     ovfPlace();
   }
 
+  let pbMeasureCtx = null;
+
+  // Is the bar line's text actually wider than its box? scrollWidth
+  // cannot answer this for a small truncation: the ellipsis that
+  // replaces the cut characters is nearly as wide as what it hides, so
+  // when only a character or two is cut (a year's last digit was
+  // enough) scrollWidth - clientWidth comes out around zero and both
+  // tooltip gates stayed shut, while a bigger cut cleared them. Canvas
+  // metrics measure the text itself in the element's own font, at
+  // sub-pixel precision, so any real overflow registers.
+  function pbTextOverflows(el) {
+    if (!el || !el.clientWidth) return false;
+    const text = el.textContent || '';
+    if (!text.trim()) return false;
+    pbMeasureCtx = pbMeasureCtx || document.createElement('canvas').getContext('2d');
+    if (!pbMeasureCtx) return el.scrollWidth > el.clientWidth + 1;
+    const cs = getComputedStyle(el);
+    pbMeasureCtx.font = cs.font || `${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
+    return pbMeasureCtx.measureText(text).width > el.clientWidth + 0.5;
+  }
+
   function pbTipText(el) {
     if (!el || !el.clientWidth) return '';
     if (el.classList.contains('is-marquee')) {
       const first = el.querySelector('.marquee-inner > span');
       return first ? (first.textContent || '').replace(/\s+/g, ' ').trim() : '';
     }
-    if (el.scrollWidth <= el.clientWidth + 1) return '';
+    if (!pbTextOverflows(el)) return '';
     return (el.textContent || '').replace(/\s+/g, ' ').trim();
   }
 
@@ -8550,7 +8571,7 @@
       // the year tag at the clipped end), and some clients only look at
       // the hovered element's own title, never an ancestor's.
       const kids = artistEl.querySelectorAll('*');
-      if (track && artistEl.clientWidth && artistEl.scrollWidth > artistEl.clientWidth + 1) {
+      if (track && pbTextOverflows(artistEl)) {
         const names = trackArtists(track).map((a) => a.name).join(', ');
         const parts = [names, track.album, track.year ? String(track.year) : ''].filter(Boolean);
         const full = parts.join(' · ');
@@ -8564,7 +8585,7 @@
     const titleEl = $('pb-title');
     // A marqueeing title already carries its title from setMarqueeText.
     if (titleEl && track && !titleEl.classList.contains('is-marquee')) {
-      if (titleEl.clientWidth && titleEl.scrollWidth > titleEl.clientWidth + 1) {
+      if (pbTextOverflows(titleEl)) {
         titleEl.title = track.title;
       } else if (titleEl.title === track.title) {
         titleEl.removeAttribute('title');
