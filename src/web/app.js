@@ -2557,6 +2557,7 @@
     wireIntentWarm();
     wireStatsTooltips();
     wireOverflowTooltips();
+    window.addEventListener('resize', syncPlayerBarTitles);
     window.addEventListener('hashchange', () => renderCurrentHash());
 
     if (state.token) {
@@ -7015,6 +7016,7 @@
     const cur = currentTrack();
     if (cur && cur.id === id) {
       $('pb-artist').innerHTML = playerBarSubHtml(cur);
+      syncPlayerBarTitles();
       $('fs-artist').innerHTML = fsArtistHtml(cur);
       if ($('fs-mini-artist')) $('fs-mini-artist').innerHTML = `${esc(cur.artist)}${yearTag(cur.year)}`;
     }
@@ -8434,6 +8436,33 @@
     el.classList.add('is-marquee');
   }
 
+  // The custom overflow tooltip misses the player bar in some clients, so
+  // the bar's text also carries a native title — the browser's own tooltip —
+  // while it is actually cut off. Set only while clipped (fitting text would
+  // tooltip for no reason) and refreshed on resize via the wiring below.
+  function syncPlayerBarTitles() {
+    const track = currentTrack();
+    const artistEl = $('pb-artist');
+    if (artistEl) {
+      if (track && artistEl.clientWidth && artistEl.scrollWidth > artistEl.clientWidth + 1) {
+        const names = trackArtists(track).map((a) => a.name).join(', ');
+        const parts = [names, track.album, track.year ? String(track.year) : ''].filter(Boolean);
+        artistEl.title = parts.join(' · ');
+      } else {
+        artistEl.removeAttribute('title');
+      }
+    }
+    const titleEl = $('pb-title');
+    // A marqueeing title already carries its title from setMarqueeText.
+    if (titleEl && track && !titleEl.classList.contains('is-marquee')) {
+      if (titleEl.clientWidth && titleEl.scrollWidth > titleEl.clientWidth + 1) {
+        titleEl.title = track.title;
+      } else if (titleEl.title === track.title) {
+        titleEl.removeAttribute('title');
+      }
+    }
+  }
+
   function updateNowPlayingUI(track, active, skipHeavy = false) {
     if (!track) return;
     if (!skipHeavy) {
@@ -8444,6 +8473,7 @@
     }
     setMarqueeText($('pb-title'), track.title);
     $('pb-artist').innerHTML = playerBarSubHtml(track);
+    syncPlayerBarTitles();
     ensureTrackArtists(track);
     $('pb-like').classList.toggle('active', !!track.isStarred);
     setQualityMark($('pb-quality'), track);
