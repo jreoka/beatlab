@@ -11667,11 +11667,21 @@ a:focus-visible,
   .fs-inner { padding-top: 10px; padding-bottom: 14px; }
   .fs-topbar { margin-bottom: 4px; }
   #fs-title, .fs-info h2 { font-size: 20px; }
-  /* Rail: fit every destination without scrolling */
+  /* Rail: tighten the destinations */
   .nav-list { gap: 0; }
   .sidebar .nav-item { padding: 3px 2px; }
   .sidebar .nav-item svg { height: 30px; padding: 6px 10px; }
   .brand-row { margin-bottom: 6px; }
+  /* Even tightened, the rail's fixed sections (brand, eight destinations,
+     Pinned head, Liked/History/Mixes) are taller than a landscape phone, so
+     the desktop split — library flexes, playlists scroll inside it —
+     squeezes the playlist list to zero height and strands the pins below
+     content that can never scroll out of the way. At this height the rail
+     scrolls as one column instead: the library takes its natural height,
+     the playlist list flows with it, and the sidebar's own overflow
+     reaches everything, Settings included. */
+  .sidebar-library { flex: none; }
+  .sidebar-library > .sidebar-playlists { flex: none; overflow: visible; }
 }
 @media (min-width: 780.02px) and (max-height: 560px) {
   /* The cover shrinks here, but the title strip keeps a readable width */
