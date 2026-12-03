@@ -22,15 +22,17 @@ import java.util.concurrent.Executors
  * doing, for tracking down music stopping in the background. It is written
  * line by line so it survives the process being frozen or killed, and the
  * user shares it from the launcher shortcut "Share playback log".
+ * Only the recent past is kept (see MAX_BYTES / SHARE_CHARS) so a share
+ * stays a few hundred lines instead of thousands.
  *
  * Nothing secret goes in here: no session token, no stream URLs.
  */
 object PlaybackLog {
     private const val FILE = "playback-log.txt"
-    private const val MAX_BYTES = 512 * 1024L
-    private const val KEEP_BYTES = 256 * 1024
-    /** What a share sends (characters), well under the intent size limit. */
-    private const val SHARE_CHARS = 150_000
+    private const val MAX_BYTES = 128 * 1024L
+    private const val KEEP_BYTES = 64 * 1024
+    /** What a share sends (characters): only the newest chunk, a few hundred lines. */
+    private const val SHARE_CHARS = 30_000
 
     private val io = Executors.newSingleThreadExecutor { r -> Thread(r, "PlaybackLog").apply { isDaemon = true } }
     private val time = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US)
