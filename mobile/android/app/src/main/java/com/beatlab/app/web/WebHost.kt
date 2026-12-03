@@ -71,11 +71,11 @@ object WebHost {
         }
     private var pageLight: Boolean? = null
 
-    /** Sets --safe-top / --safe-bottom (CSS px) on the page; re-applied on every page load. */
+    /** Sets --safe-top / --safe-bottom / --safe-left / --safe-right (CSS px) on the page; re-applied on every page load. */
     private var safeAreaJs: String? = null
 
-    fun setSafeArea(topPx: Float, bottomPx: Float) {
-        val js = "(function(s){s.setProperty('--safe-top','${topPx}px');s.setProperty('--safe-bottom','${bottomPx}px');})(document.documentElement.style)"
+    fun setSafeArea(topPx: Float, bottomPx: Float, leftPx: Float, rightPx: Float) {
+        val js = "(function(s){s.setProperty('--safe-top','${topPx}px');s.setProperty('--safe-bottom','${bottomPx}px');s.setProperty('--safe-left','${leftPx}px');s.setProperty('--safe-right','${rightPx}px');})(document.documentElement.style)"
         safeAreaJs = js
         main.post { webView?.evaluateJavascript(js, null) }
     }
