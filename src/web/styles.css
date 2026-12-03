@@ -4170,7 +4170,7 @@ a {
     grid-template-columns: 1fr;
     height: calc(100vh - var(--mobile-nav-h) - var(--mobile-player-h));
     height: calc(100dvh - var(--mobile-nav-h) - var(--mobile-player-h) - var(--safe-bottom, env(safe-area-inset-bottom, 0px)));
-    padding: 0;
+    padding: 0 var(--safe-right, env(safe-area-inset-right, 0px)) 0 var(--safe-left, env(safe-area-inset-left, 0px));
   }
   .sidebar,
   .right-panel,
@@ -10340,7 +10340,10 @@ html[data-theme="light"] .brand-mark .bm-wave { stroke: #fff8ee; }
   html, body { background: var(--canvas); }
   .app-shell {
     grid-template-columns: var(--sidebar-w) 1fr auto;
-    padding: 12px 12px 0 0;
+    /* Side safe areas (a landscape phone's cutout / side bar) pad the shell
+       itself, so the canvas paints that strip in the app's own colours while
+       the rail and workspace stay clear of the cutout. */
+    padding: 12px calc(12px + var(--safe-right, env(safe-area-inset-right, 0px))) 0 var(--safe-left, env(safe-area-inset-left, 0px));
   }
   .main-column {
     margin-left: 0;
