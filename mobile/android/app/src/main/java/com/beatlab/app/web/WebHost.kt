@@ -46,6 +46,8 @@ data class WebPlayerState(
 @SuppressLint("StaticFieldLeak") // Holds the application context only while detached.
 object WebHost {
     private const val ORIGIN = Api.SERVER
+    /** No state report for this long means the hidden page has been frozen. */
+    private const val STALE_PAGE_MS = 20_000L
     private val main = Handler(Looper.getMainLooper())
 
     private var context: MutableContextWrapper? = null
@@ -167,6 +169,25 @@ object WebHost {
     private fun run(js: String) {
         main.post {
             val wv = webView
+            // A hidden page that sits paused is frozen by Chromium after a
+            // minute or two (the playback log shows the freeze event, then
+            // reports stopping entirely): a frozen page silently swallows
+            // evaluateJavascript, so play presses from the car or headset did
+            // nothing until the phone was unlocked and the page thawed. The
+            // service stays awake the whole time — only the page is stuck.
+            // If the page has gone quiet, reload it before sending: the web
+            // player restores its queue and position, and the command queues
+            // below and runs on the fresh page. While the page is alive it
+            // reports every second (timer throttling in the background tops
+            // out around 12 s), so the threshold only trips on a frozen page.
+            if (wv != null && pageReady && state.reportedAt > 0) {
+                val quietMs = System.currentTimeMillis() - state.reportedAt
+                if (quietMs > STALE_PAGE_MS) {
+                    PlaybackLog.log("web", "page quiet for ${quietMs / 1000}s; reloading so the command can run")
+                    pageReady = false
+                    wv.loadUrl("$ORIGIN/")
+                }
+            }
             if (wv == null || !pageReady) {
                 pending += js
                 // The car started the app while the phone had no network and
