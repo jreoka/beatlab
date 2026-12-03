@@ -9759,19 +9759,28 @@ html[data-theme="light"] .imix-art-shimmer {
     --mobile-player-gap: 8px;
   }
 
-  /* Full-height canvas so content glides smoothly under frosted bars */
+  /* The shell stops above the fixed bottom bars instead of running full
+     height underneath them. Clearance used to live in .main-view's bottom
+     padding, but in the real shells (Android WebView, mobile browsers) that
+     padding did not hold — the last rows and the lobby's Start button stayed
+     trapped under the mini-player pill even with 76px of slack. Sizing the
+     shell itself to end where the pill begins makes the trap impossible:
+     the scroll area's box physically ends above the bars. When nothing is
+     playing the pill is hidden, so its strip is handed back to the shell. */
   .app-shell {
-    height: 100vh;
-    height: 100dvh;
+    height: calc(100vh - var(--mobile-nav-h) - var(--mobile-player-h) - var(--mobile-player-gap) - var(--safe-bottom, env(safe-area-inset-bottom, 0px)));
+    height: calc(100dvh - var(--mobile-nav-h) - var(--mobile-player-h) - var(--mobile-player-gap) - var(--safe-bottom, env(safe-area-inset-bottom, 0px)));
+    grid-template-rows: minmax(0, 1fr);
   }
+  body:has(#player-bar.hidden) .app-shell {
+    height: calc(100vh - var(--mobile-nav-h) - var(--safe-bottom, env(safe-area-inset-bottom, 0px)));
+    height: calc(100dvh - var(--mobile-nav-h) - var(--safe-bottom, env(safe-area-inset-bottom, 0px)));
+  }
+  .main-column { min-height: 0; }
   .main-view {
-    /* The bottom clearance is deliberately generous: the formula's 28px
-       slack was not enough in the real shells (Android WebView and mobile
-       browsers report a slightly taller layout viewport than is visible,
-       which eats the slack and left the last track rows trapped under the
-       mini-player pill). 76px keeps the final row comfortably clear. */
-    padding: 14px 16px calc(var(--mobile-nav-h) + var(--mobile-player-h) + var(--mobile-player-gap) + var(--safe-bottom, env(safe-area-inset-bottom, 0px)) + 76px);
-    scroll-padding-bottom: calc(var(--mobile-nav-h) + var(--mobile-player-h) + var(--mobile-player-gap) + var(--safe-bottom, env(safe-area-inset-bottom, 0px)) + 76px);
+    min-height: 0;
+    padding: 14px 16px 24px;
+    scroll-padding-bottom: 24px;
   }
 
   /* ---- Frosted translucent top header ---- */
