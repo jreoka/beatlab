@@ -307,6 +307,18 @@
       return ['default', 'familiar', 'discover'].includes(m) ? m : 'default';
     })(),
     radioPlaylistId: null,
+    // The first song of the current listening session. Radio refills seed
+    // from it instead of from whatever happens to be playing when the queue
+    // runs dry, so a long session's curation stays anchored to where it
+    // started instead of drifting from batch to batch. Persisted because
+    // the queue itself survives a reload, and the anchor should too.
+    radioAnchorId: (() => {
+      try {
+        return localStorage.getItem('beatlab_radio_anchor') || null;
+      } catch {
+        return null;
+      }
+    })(),
     // Tracks the listener queued by hand ("Play next" / "Add to queue"); switching the
     // Upcoming mode replaces radio picks but keeps these.
     userQueuedIds: new Set(),
@@ -1695,6 +1707,7 @@
     state.radioError = false;
     state.queueRestoreFailed = false;
     state.radioPlaylistId = null;
+    setRadioAnchor(null);
     state.compatAttemptedId = '';
     state.lastScrobbleCompleteId = '';
     state.lyrics = { synced: false, plain: '', lines: [] };
@@ -2601,6 +2614,11 @@
           if (byId >= 0) idx = byId;
         }
         state.queueIndex = idx;
+        // If the saved anchor isn't part of the restored queue, that session
+        // is gone (the queue was replaced elsewhere) — drop the anchor.
+        if (state.radioAnchorId && !state.queue.some((t) => t.id === state.radioAnchorId)) {
+          setRadioAnchor(null);
+        }
         if (reconcileRestoredQueueShuffle()) saveServerQueue();
         const cur = currentTrack();
         const savedSec = q.positionMs > 1000 ? q.positionMs / 1000 : 0;
@@ -7973,6 +7991,7 @@
       syncShuffleUI();
       state.unshuffledQueue = ordered;
       state.queue = shuffleArray(ordered);
+      setRadioAnchor(state.queue[0].id);
       return 0;
     }
     if (state.shuffle && ordered.length > 1) {
@@ -7981,11 +8000,14 @@
       const pinned = ordered[idx];
       const rest = ordered.filter((_, i) => i !== idx);
       state.queue = [pinned, ...shuffleArray(rest)];
+      setRadioAnchor(pinned.id);
       return 0;
     }
     state.unshuffledQueue = null;
     state.queue = ordered;
-    return Math.max(0, Math.min(startIndex, ordered.length - 1));
+    const startIdx = Math.max(0, Math.min(startIndex, ordered.length - 1));
+    setRadioAnchor(ordered[startIdx].id);
+    return startIdx;
   }
 
   function syncPlayingTrackRows(trackId) {
@@ -8042,7 +8064,7 @@
     syncPlayingTrackRows(track.id);
 
     if (needsAutoRadio) {
-      appendRadioTracks(track.id);
+      appendRadioTracks(radioSeedId(track.id));
     }
 
     if (!isBurst) {
@@ -8681,6 +8703,7 @@
     state.radioPlaylistId = null;
     state.unshuffledQueue = null;
     state.queue = [t];
+    setRadioAnchor(t.id);
     playQueueAt(0);
     if (state.autoplay) {
       appendRadioTracks(t.id);
@@ -8894,6 +8917,20 @@
     navigate(`search?q=${encodeURIComponent(q)}`);
   }
 
+  function setRadioAnchor(id) {
+    state.radioAnchorId = id || null;
+    try {
+      if (id) localStorage.setItem('beatlab_radio_anchor', id);
+      else localStorage.removeItem('beatlab_radio_anchor');
+    } catch {}
+  }
+
+  // The seed a radio refill should use: the session's anchor when there is
+  // one, otherwise the track that triggered the refill (the old behaviour).
+  function radioSeedId(fallbackId) {
+    return state.radioAnchorId || fallbackId;
+  }
+
   function needsUpcomingAutofill() {
     const cur = currentTrack();
     if (!cur || !state.autoplay) return false;
@@ -8905,7 +8942,7 @@
     const cur = currentTrack();
     if (!cur || state.radioInFlight || state.radioLoading) return null;
     if (!needsUpcomingAutofill()) return null;
-    return appendRadioTracks(cur.id);
+    return appendRadioTracks(radioSeedId(cur.id));
   }
 
   // "Same song" keys, mirroring Track::song_alias_keys on the server: primary
@@ -8965,6 +9002,7 @@
   function appendRadioTracks(seedId, { retries = 2 } = {}) {
     if (state.radioInFlight) return state.radioInFlight;
     const reqToken = ++state.radioReqToken;
+    const anchorAtStart = state.radioAnchorId;
     state.radioLoading = true;
     state.radioError = false;
     renderQueuePanel();
@@ -9038,7 +9076,13 @@
           if (attempt < retries) {
             await new Promise((r) => setTimeout(r, (attempt + 1) * 1500));
             if (reqToken !== state.radioReqToken) return 0;
-            if (seedId && currentTrack()?.id && currentTrack().id !== seedId) {
+            // Anchored session: only a new session (the anchor moved) makes
+            // this run stale — the current track is *expected* to differ
+            // from the anchor. Unanchored: the seed track itself moved on.
+            const stale = anchorAtStart
+              ? state.radioAnchorId !== anchorAtStart
+              : seedId && currentTrack()?.id && currentTrack().id !== seedId;
+            if (stale) {
               seedChanged = true;
               return 0;
             }
@@ -9132,6 +9176,7 @@
         const upcoming = state.shuffle ? shuffleArray(filtered) : filtered;
         state.unshuffledQueue = state.shuffle ? unshuffled : null;
         state.queue = [cur, ...upcoming];
+        setRadioAnchor(seedId);
         state.queueIndex = 0;
         renderQueuePanel();
         saveServerQueue();
@@ -9186,7 +9231,7 @@
         if (state.radioPlaylistId) {
           params.set('playlist', state.radioPlaylistId);
         } else if (cur?.id) {
-          params.set('seed', cur.id);
+          params.set('seed', radioSeedId(cur.id));
         }
         const playedIds = state.queue
           .slice(0, state.queueIndex + 1)
@@ -9394,7 +9439,7 @@
       if (inFlight) {
         await inFlight;
       } else {
-        await appendRadioTracks(cur.id);
+        await appendRadioTracks(radioSeedId(cur.id));
       }
       if (state.queueIndex === idxBefore && state.queueIndex + 1 < state.queue.length) {
         return playQueueAt(state.queueIndex + 1, { fromAutoSkip });
@@ -13421,7 +13466,7 @@
       const cur = currentTrack();
       if (!cur || state.radioLoading) return;
       state.radioError = false;
-      appendRadioTracks(cur.id);
+      appendRadioTracks(radioSeedId(cur.id));
     },
     playListByIds,
     playShuffledIds,
