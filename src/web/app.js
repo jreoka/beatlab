@@ -8439,17 +8439,27 @@
   // The custom overflow tooltip misses the player bar in some clients, so
   // the bar's text also carries a native title — the browser's own tooltip —
   // while it is actually cut off. Set only while clipped (fitting text would
-  // tooltip for no reason) and refreshed on resize via the wiring below.
+  // tooltip for no reason) and refreshed on resize via the wiring below —
+  // and after every re-render of the line, including the late year patch
+  // in applyTrackYearUpdate, which is what adds the clipped year.
   function syncPlayerBarTitles() {
     const track = currentTrack();
     const artistEl = $('pb-artist');
     if (artistEl) {
+      // The title goes on every child span too, not just the container:
+      // the bit actually under the cursor is a child (the album span, or
+      // the year tag at the clipped end), and some clients only look at
+      // the hovered element's own title, never an ancestor's.
+      const kids = artistEl.querySelectorAll('*');
       if (track && artistEl.clientWidth && artistEl.scrollWidth > artistEl.clientWidth + 1) {
         const names = trackArtists(track).map((a) => a.name).join(', ');
         const parts = [names, track.album, track.year ? String(track.year) : ''].filter(Boolean);
-        artistEl.title = parts.join(' · ');
+        const full = parts.join(' · ');
+        artistEl.title = full;
+        kids.forEach((k) => { k.title = full; });
       } else {
         artistEl.removeAttribute('title');
+        kids.forEach((k) => { k.removeAttribute('title'); });
       }
     }
     const titleEl = $('pb-title');
@@ -8554,6 +8564,11 @@
     const cur = currentTrack();
     if (cur && cur.id === trackId) {
       $('pb-artist').innerHTML = playerBarSubHtml(cur);
+      // The year this patch adds is usually what pushes the line into
+      // clipping ("… · 20…"), and this re-render is the one site that
+      // rebuilt the line without re-syncing its tooltip — so a track
+      // whose year arrived late got no tooltip at all.
+      syncPlayerBarTitles();
       $('fs-artist').innerHTML = fsArtistHtml(cur);
       if ($('fs-mini-artist')) $('fs-mini-artist').innerHTML = `${esc(cur.artist)}${yearTag(cur.year)}`;
     }
