@@ -61,17 +61,25 @@ class MainActivity : ComponentActivity() {
         }
 
         container = FrameLayout(this).apply { setBackgroundColor(0xFFF6F0E4.toInt()) }
-        // The web player draws behind the status and navigation bars; their
-        // sizes go to the page as --safe-top / --safe-bottom so its header and
-        // bottom bar pad themselves while their colours reach the screen edges.
-        // Only side cutouts and the keyboard shrink the view itself.
+        // The web player draws behind the status and navigation bars and the
+        // display cutout; their sizes go to the page as --safe-top /
+        // --safe-bottom / --safe-left / --safe-right so the page pads its own
+        // content while its colours reach every screen edge. (Padding the
+        // view itself for a side cutout instead left a strip of this
+        // container's paper background showing beside the app in landscape.)
+        // Only the keyboard shrinks the view itself.
         ViewCompat.setOnApplyWindowInsetsListener(container) { v, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
             val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
             val keyboard = ime.bottom > bars.bottom
-            v.setPadding(bars.left, 0, bars.right, if (keyboard) ime.bottom else 0)
+            v.setPadding(0, 0, 0, if (keyboard) ime.bottom else 0)
             val density = resources.displayMetrics.density
-            WebHost.setSafeArea(bars.top / density, if (keyboard) 0f else bars.bottom / density)
+            WebHost.setSafeArea(
+                bars.top / density,
+                if (keyboard) 0f else bars.bottom / density,
+                bars.left / density,
+                bars.right / density,
+            )
             WindowInsetsCompat.CONSUMED
         }
         setContentView(container)
