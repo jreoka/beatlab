@@ -5916,8 +5916,10 @@
       clearTimeout(pbTipTimer);
       pbTipTimer = 0;
     }
-    if (pbTipStripped && pbTipEl && pbTipEl.isConnected && !pbTipEl.hasAttribute('title')) {
-      pbTipEl.setAttribute('title', pbTipStripped);
+    if (pbTipStripped) {
+      pbTipStripped.forEach(([n, t]) => {
+        if (n.isConnected && !n.hasAttribute('title')) n.setAttribute('title', t);
+      });
     }
     pbTipStripped = null;
     if (pbTipEl && ovfTip) {
@@ -5937,10 +5939,19 @@
     }
     ovfTarget = null;
     ovfText = '';
-    if (el.hasAttribute('title')) {
-      pbTipStripped = el.getAttribute('title');
-      el.removeAttribute('title');
-    }
+    // Strip the native title from the element AND every titled child.
+    // syncPlayerBarTitles puts the same title on the child spans, and
+    // the bit actually under the cursor is a child (the year tag at the
+    // clipped end) — the browser shows the hovered node's own title, so
+    // leaving the children's in place lets a plain OS tooltip pop up on
+    // top of this box a second into the hover. Everything stripped
+    // here is restored by pbTipHide.
+    pbTipStripped = [];
+    [el, ...el.querySelectorAll('[title]')].forEach((n) => {
+      pbTipStripped.push([n, n.getAttribute('title')]);
+      n.removeAttribute('title');
+    });
+    if (!pbTipStripped.length) pbTipStripped = null;
     ovfTip.textContent = text;
     ovfTip.classList.remove('hidden');
     // A client that misreports its pointer as hover:none (a webview on a
