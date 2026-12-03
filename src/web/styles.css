@@ -9959,6 +9959,18 @@ html[data-theme="light"] .imix-art-shimmer {
     margin-top: 1px;
     color: var(--mini-fg-muted);
   }
+  /* In the little player the artist and album are plain text, not links:
+     no underline (a tap otherwise leaves a sticky :hover underline on
+     touch) and no tap target of their own — taps land on the bar and
+     expand the player, like everywhere else on the pill. The desktop bar
+     keeps its clickable artist/album. */
+  .player-bar .pb-artist-name,
+  .player-bar .pb-artist-link,
+  .player-bar .pb-album-name {
+    pointer-events: none;
+    cursor: default;
+    text-decoration: none;
+  }
 
   .player-bar #pb-like,
   .player-bar .pb-next-btn {
