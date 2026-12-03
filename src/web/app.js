@@ -2557,6 +2557,7 @@
     wireIntentWarm();
     wireStatsTooltips();
     wireOverflowTooltips();
+    wirePlayerBarTooltips();
     window.addEventListener('resize', syncPlayerBarTitles);
     window.addEventListener('hashchange', () => renderCurrentHash());
 
@@ -5893,6 +5894,104 @@
     document.addEventListener('pointerdown', ovfHideBox, true);
     window.addEventListener('scroll', ovfHide, true);
     window.addEventListener('blur', ovfHide);
+  }
+
+  // The player bar gets its own tooltip wiring, on top of the general
+  // system above, because in Cross's desktop app neither mechanism ever
+  // reached the bar: the general system is gated on a hover/pointer media
+  // query and a target search, and the native-title fallback from
+  // syncPlayerBarTitles produced nothing there either (retests of #72
+  // and #73 both failed in that client while a desktop browser worked).
+  // This wiring is deliberately plain and self-sufficient: it listens on
+  // the two bar text elements themselves — no media-query gate, no
+  // ancestor walk — and it decides clipping and text at hover time, so
+  // no render-time sync can be stale or missing. It shows the same
+  // #text-tooltip box, positioned by the same ovfPlace().
+  let pbTipTimer = 0;
+  let pbTipEl = null;
+  let pbTipStripped = null;
+
+  function pbTipHide() {
+    if (pbTipTimer) {
+      clearTimeout(pbTipTimer);
+      pbTipTimer = 0;
+    }
+    if (pbTipStripped && pbTipEl && pbTipEl.isConnected && !pbTipEl.hasAttribute('title')) {
+      pbTipEl.setAttribute('title', pbTipStripped);
+    }
+    pbTipStripped = null;
+    if (pbTipEl && ovfTip) {
+      ovfTip.classList.add('hidden');
+      ovfTip.style.removeProperty('display');
+    }
+    pbTipEl = null;
+  }
+
+  function pbTipShow(el, text) {
+    if (!ovfTip || !text) return;
+    // Stand the general system down for this hover so the two never
+    // fight over the shared box or the element's native title.
+    if (ovfTimer) {
+      clearTimeout(ovfTimer);
+      ovfTimer = 0;
+    }
+    ovfTarget = null;
+    ovfText = '';
+    if (el.hasAttribute('title')) {
+      pbTipStripped = el.getAttribute('title');
+      el.removeAttribute('title');
+    }
+    ovfTip.textContent = text;
+    ovfTip.classList.remove('hidden');
+    // A client that misreports its pointer as hover:none (a webview on a
+    // touch-capable machine can) also gets the box CSS-killed by the
+    // "@media (hover: none)" rule — but this show was triggered by a real
+    // mouse/pen hover, so override that when it applies.
+    if (getComputedStyle(ovfTip).display === 'none') ovfTip.style.setProperty('display', 'block', 'important');
+    ovfW = ovfTip.offsetWidth;
+    ovfH = ovfTip.offsetHeight;
+    ovfPlace();
+  }
+
+  function pbTipText(el) {
+    if (!el || !el.clientWidth) return '';
+    if (el.classList.contains('is-marquee')) {
+      const first = el.querySelector('.marquee-inner > span');
+      return first ? (first.textContent || '').replace(/\s+/g, ' ').trim() : '';
+    }
+    if (el.scrollWidth <= el.clientWidth + 1) return '';
+    return (el.textContent || '').replace(/\s+/g, ' ').trim();
+  }
+
+  function wirePlayerBarTooltips() {
+    ovfTip = ovfTip || $('text-tooltip');
+    if (!ovfTip) return;
+    const bind = (el) => {
+      if (!el) return;
+      el.addEventListener('pointerenter', (e) => {
+        if (e.pointerType && e.pointerType !== 'mouse' && e.pointerType !== 'pen') return;
+        ovfX = e.clientX;
+        ovfY = e.clientY;
+        pbTipHide();
+        const text = pbTipText(el);
+        if (!text) return;
+        pbTipEl = el;
+        pbTipTimer = setTimeout(() => {
+          pbTipTimer = 0;
+          if (pbTipEl === el && el.isConnected && el.matches(':hover')) pbTipShow(el, text);
+        }, OVF_SHOW_DELAY);
+      });
+      el.addEventListener('pointermove', (e) => {
+        ovfX = e.clientX;
+        ovfY = e.clientY;
+        if (pbTipEl === el && ovfTip && !ovfTip.classList.contains('hidden')) ovfPlace();
+      });
+      el.addEventListener('pointerleave', pbTipHide);
+    };
+    bind($('pb-title'));
+    bind($('pb-artist'));
+    document.addEventListener('pointerdown', pbTipHide, true);
+    window.addEventListener('blur', pbTipHide);
   }
 
   function svgDonutSlicePath(cx, cy, rOuter, rInner, startDeg, endDeg) {
