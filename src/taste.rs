@@ -6156,15 +6156,9 @@ impl TasteEngine {
         // 2. For Deezer/local/archive seeds (or when YTM radio yielded almost nothing),
         //    match an exact Deezer artist and pull artist radio.
         if (!is_ytm_seed || out.len() < 4) && !pa.is_empty() {
-            let resolved_dz_id = match seed.deezer_artist_id() {
-                Some(id) => Some(id),
-                None => {
-                    let artists = self.sources.deezer.search_artists(&pa, 5).await;
-                    crate::models::pick_deezer_artist_by_name(&artists, &pa, !is_ytm_seed)
-                        .map(|a| a.deezer_id.clone())
-                        .filter(|id| !id.is_empty())
-                }
-            };
+            let resolved_dz_id = self
+                .resolve_seed_deezer_artist_id(seed, !is_ytm_seed)
+                .await;
             if let Some(dz_id) = resolved_dz_id {
                 let radio = self.sources.deezer.fetch_artist_radio(&dz_id).await;
                 self.push_radio_tracks(&mut seen_keys, &mut out, radio);
@@ -7959,6 +7953,37 @@ struct VerifiedNeighborhood {
 ///    the verified artist set, not in the locked scene's script/genre, and not
 ///    corroborated) are dropped so single-source autoplay drift (e.g. Phix or
 ///    American rap in a J-rock radio) cannot slip into the queue.
+/// True when a Deezer track is evidence that its artist performs the seed:
+/// same primary-artist slug and the same core title, or — when `album_ok`
+/// (the track comes from one candidate artist's own top tracks, so the
+/// artist is already given) — a track from the seed's album.
+fn deezer_track_matches_seed(t: &Track, seed: &Track, album_ok: bool) -> bool {
+    let pa = slug(&primary_artist(&seed.artist));
+    if pa.is_empty() || slug(&primary_artist(&t.artist)) != pa {
+        return false;
+    }
+    let want_title = crate::models::core_song_title(&seed.title);
+    if !want_title.is_empty() && crate::models::core_song_title(&t.title) == want_title {
+        return true;
+    }
+    album_ok && !seed.album.trim().is_empty() && slug(&t.album) == slug(&seed.album)
+}
+
+/// The Deezer artist id a track search actually credits for the seed song,
+/// restricted to the same-name candidates: this is what tells the Japanese
+/// Eve (whose catalogue contains "Shinkai") apart from the US rapper Eve
+/// (whose does not), when both are named exactly "Eve".
+fn deezer_artist_id_from_search(
+    found: &[Track],
+    seed: &Track,
+    exact_ids: &HashSet<String>,
+) -> Option<String> {
+    found
+        .iter()
+        .filter(|t| deezer_track_matches_seed(t, seed, false))
+        .find_map(|t| t.deezer_artist_id().filter(|id| exact_ids.contains(id)))
+}
+
 fn build_verified_neighborhood(
     seed: &Track,
     raw: RawSeedNeighborhood,
@@ -8895,6 +8920,103 @@ impl TasteEngine {
         enriched
     }
 
+    /// Resolves the Deezer artist id for a seed track. The seed's own stored
+    /// id wins; then a cached artist-meta id — but only when the name is
+    /// unambiguous. When several Deezer artists share the seed artist's
+    /// exact name (e.g. "Eve" is both the US rapper, Deezer 837, and the
+    /// Japanese singer, Deezer 69128312), a name-only pick silently chooses
+    /// the more famous namesake and the whole radio is built on the wrong
+    /// artist's graph: name order must not decide. In that case the seed
+    /// track itself arbitrates — whichever candidate Deezer actually
+    /// credits for this song (track search), or whose top tracks contain
+    /// this song or album, is the seed's artist. With no evidence either
+    /// way, fall back to the previous behaviour (cached id, then name pick).
+    async fn resolve_seed_deezer_artist_id(
+        &self,
+        seed: &Track,
+        allow_first: bool,
+    ) -> Option<String> {
+        if let Some(id) = seed.deezer_artist_id() {
+            return Some(id);
+        }
+        let pa = primary_artist(&seed.artist);
+        if pa.is_empty() {
+            return None;
+        }
+        let artists = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            self.sources.deezer.search_artists(&pa, 8),
+        )
+        .await
+        .unwrap_or_default();
+        let pa_slug = slug(&pa);
+        let exact: Vec<&ArtistSummary> = artists
+            .iter()
+            .filter(|a| !a.deezer_id.is_empty() && slug(&a.name) == pa_slug)
+            .collect();
+        if exact.len() > 1 {
+            if let Some(id) = self.deezer_artist_evidence_for_seed(seed, &exact).await {
+                return Some(id);
+            }
+        }
+        let cached = self
+            .store
+            .get_artist_meta(&seed.artist_id())
+            .ok()
+            .flatten()
+            .map(|a| a.deezer_id)
+            .filter(|id| !id.is_empty());
+        if cached.is_some() {
+            return cached;
+        }
+        crate::models::pick_deezer_artist_by_name(&artists, &pa, allow_first)
+            .map(|a| a.deezer_id.clone())
+            .filter(|id| !id.is_empty())
+    }
+
+    /// Evidence that one of several same-name Deezer artists is the seed
+    /// track's artist: a Deezer track search for this song crediting that
+    /// artist, or the song/album appearing in that artist's top tracks.
+    async fn deezer_artist_evidence_for_seed(
+        &self,
+        seed: &Track,
+        exact: &[&ArtistSummary],
+    ) -> Option<String> {
+        let pa = primary_artist(&seed.artist);
+        let exact_ids: HashSet<String> = exact.iter().map(|a| a.deezer_id.clone()).collect();
+
+        let query = format!("{} {}", pa, seed.title);
+        let found = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            self.sources.deezer.search_tracks(&query, 10),
+        )
+        .await
+        .unwrap_or_default();
+        if let Some(id) = deezer_artist_id_from_search(&found, seed, &exact_ids) {
+            return Some(id);
+        }
+
+        let futs = exact.iter().map(|a| {
+            let dz = self.sources.deezer.clone();
+            let id = a.deezer_id.clone();
+            async move {
+                let tops = tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    dz.fetch_artist_top_tracks(&id, 50),
+                )
+                .await
+                .unwrap_or_default();
+                (id, tops)
+            }
+        });
+        for (id, tops) in futures::future::join_all(futs).await {
+            if tops.iter().any(|t| deezer_track_matches_seed(t, seed, true)) {
+                return Some(id);
+            }
+        }
+        None
+    }
+
     /// Gathers multi-source live signals (YTM track radio, Deezer artist radio,
     /// Deezer curated related-artist graph, and user playlist co-occurrence) in
     /// parallel so upcoming radio can cross-verify neighbors instead of trusting
@@ -8926,31 +9048,9 @@ impl TasteEngine {
             if pa.is_empty() {
                 return (Vec::new(), Vec::new());
             }
-            let resolved_dz_id = match seed.deezer_artist_id() {
-                Some(id) => Some(id),
-                None => {
-                    let cached = self
-                        .store
-                        .get_artist_meta(&seed.artist_id())
-                        .ok()
-                        .flatten()
-                        .map(|a| a.deezer_id)
-                        .filter(|id| !id.is_empty());
-                    if cached.is_some() {
-                        cached
-                    } else {
-                        let artists = tokio::time::timeout(
-                            std::time::Duration::from_secs(3),
-                            self.sources.deezer.search_artists(&pa, 5),
-                        )
-                        .await
-                        .unwrap_or_default();
-                        crate::models::pick_deezer_artist_by_name(&artists, &pa, !is_ytm_seed)
-                            .map(|a| a.deezer_id.clone())
-                            .filter(|id| !id.is_empty())
-                    }
-                }
-            };
+            let resolved_dz_id = self
+                .resolve_seed_deezer_artist_id(seed, !is_ytm_seed)
+                .await;
             let Some(dz_id) = resolved_dz_id else {
                 return (Vec::new(), Vec::new());
             };
@@ -15824,6 +15924,65 @@ mod tests {
         let kana = mk("ytm:kana", "ドライフラワー", "優里", "");
         assert!(!jp_scope.is_off_topic_or_clashing(&kana));
         assert!(jp_scope.is_off_topic_or_clashing(&untagged_rap));
+    }
+
+    #[test]
+    fn deezer_search_evidence_disambiguates_same_name_artists() {
+        let mk = |id: &str, title: &str, artist: &str, album: &str, dz_artist: &str| {
+            let mut t = Track {
+                id: id.into(),
+                source: "deezer".into(),
+                title: title.into(),
+                artist: artist.into(),
+                album: album.into(),
+                ..Default::default()
+            };
+            t.set_deezer_artist_id(dz_artist);
+            t
+        };
+        // Cross's report: "Shinkai" by Eve (the Japanese singer, Deezer
+        // 69128312) got a Next Up full of US hip-hop, because Deezer artist
+        // search returns the rapper Eve (837) first and both are named
+        // exactly "Eve", so a name-only pick chose the rapper and her
+        // artist radio/related graph became the seed's "verified"
+        // neighbourhood.
+        let seed = Track {
+            id: "slsk:shinkai".into(),
+            source: "slsk".into(),
+            title: "Shinkai".into(),
+            artist: "Eve".into(),
+            album: "Kaikai Kitan Ao No Waltz".into(),
+            ..Default::default()
+        };
+        let exact_ids: HashSet<String> = ["837".to_string(), "69128312".to_string()]
+            .into_iter()
+            .collect();
+        // What Deezer's track search for "Eve Shinkai" actually returns:
+        // the song credited to the Japanese Eve, plus unrelated namesakes.
+        let found = vec![
+            mk("dz:1", "Shinkai", "Eve", "Shinkai", "69128312"),
+            mk("dz:2", "Let Me Blow Ya Mind", "Eve", "Scorpion", "837"),
+            mk("dz:3", "Shinkai", "Someone Else", "Shinkai", "555"),
+        ];
+        assert_eq!(
+            deezer_artist_id_from_search(&found, &seed, &exact_ids).as_deref(),
+            Some("69128312")
+        );
+        // The rapper's top tracks contain neither the song nor its album.
+        let rapper_tops = vec![mk("dz:2", "Let Me Blow Ya Mind", "Eve", "Scorpion", "837")];
+        assert!(!rapper_tops
+            .iter()
+            .any(|t| deezer_track_matches_seed(t, &seed, true)));
+        // The Japanese Eve's do (title match, and album match).
+        let jp_tops = vec![
+            mk("dz:1", "Shinkai", "Eve", "Shinkai", "69128312"),
+            mk("dz:4", "Kaikai Kitan", "Eve", "Kaikai Kitan Ao No Waltz", "69128312"),
+        ];
+        assert!(jp_tops
+            .iter()
+            .any(|t| deezer_track_matches_seed(t, &seed, true)));
+        // No evidence anywhere: no id, so the caller falls back as before.
+        assert!(deezer_artist_id_from_search(&rapper_tops, &seed, &exact_ids).is_none());
     }
 
     #[test]
