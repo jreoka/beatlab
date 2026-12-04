@@ -11837,3 +11837,17 @@ html[data-theme="dark"],
 .stats-hm-cell.lv-4 { background: var(--accent); }
 .stats-hm-cell.stats-tip-target:hover { outline: 2px solid var(--text); outline-offset: 1px; }
 .stats-hm-legend .stats-hm-cell { width: 12px; height: 12px; }
+
+/* The phone bottom sheet's safe-area padding, re-asserted last on
+   purpose: the global "Menus, modals, toasts" polish rule
+   (.context-menu, .user-menu, .recent-searches { padding: 8px }) sits
+   after the phone sheet rules in this file with equal specificity, so
+   it silently flattened the sheet's bottom padding to 8px at every
+   width — the sheet's last item ("+ New Playlist with Song") ended up
+   under the phone's navigation bar, whatever --safe-bottom said.
+   Keep this block after that rule. */
+@media (max-width: 780px) {
+  .context-menu {
+    padding: 8px 14px calc(20px + var(--safe-bottom, env(safe-area-inset-bottom, 0px)));
+  }
+}
