@@ -2446,9 +2446,13 @@ a {
   letter-spacing: 0.01em;
 }
 
-/* Each credited artist underlines on its own, not the whole "A, B" group. */
-.pb-title:hover, .pb-artist-link:hover, .pb-album-name:hover {
-  text-decoration: underline;
+/* Each credited artist underlines on its own, not the whole "A, B" group.
+   Gated to real hover devices: on touch, a tap leaves a sticky :hover on
+   the title/artist/album and the underline just stays there. */
+@media (hover: hover) and (pointer: fine) {
+  .pb-title:hover, .pb-artist-link:hover, .pb-album-name:hover {
+    text-decoration: underline;
+  }
 }
 .pb-artist {
   width: fit-content;
@@ -9959,11 +9963,12 @@ html[data-theme="light"] .imix-art-shimmer {
     margin-top: 1px;
     color: var(--mini-fg-muted);
   }
-  /* In the little player the artist and album are plain text, not links:
-     no underline (a tap otherwise leaves a sticky :hover underline on
-     touch) and no tap target of their own — taps land on the bar and
+  /* In the little player the title, artist and album are plain text, not
+     links: no underline (a tap otherwise leaves a sticky :hover underline
+     on touch) and no tap target of their own — taps land on the bar and
      expand the player, like everywhere else on the pill. The desktop bar
-     keeps its clickable artist/album. */
+     keeps its clickable title/artist/album. */
+  .player-bar .pb-title,
   .player-bar .pb-artist-name,
   .player-bar .pb-artist-link,
   .player-bar .pb-album-name {
