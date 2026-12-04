@@ -11129,9 +11129,16 @@ html[data-theme="light"] .mood-tile-count { background: rgb(255 255 255 / 0.45);
   border-radius: 14px;
   font-weight: 600;
 }
-.ctx-item:hover,
-.user-menu-item:hover,
-.recent-search-item:hover,
+/* The :hover paints are gated to real hover devices: on touch, a tap's
+   compatibility mouse events (and the WebView's sticky tap hover) would
+   otherwise light up whichever menu item sits under the finger when a
+   long-press menu opens, and keep it lit. The class-driven .active
+   highlight below is not a pseudo-class and stays ungated. */
+@media (hover: hover) and (pointer: fine) {
+  .ctx-item:hover,
+  .user-menu-item:hover,
+  .recent-search-item:hover { background: var(--surface-2); }
+}
 .recent-search-item.active { background: var(--surface-2); }
 .ctx-sep { border-color: var(--border); margin: 6px 8px; }
 .user-menu-name { font-family: var(--font-display); font-variation-settings: "SOFT" 100; font-size: 17px; font-weight: 600; }
