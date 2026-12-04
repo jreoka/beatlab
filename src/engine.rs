@@ -123,8 +123,10 @@ pub struct StreamEngine {
     in_flight_resolutions: Arc<StdMutex<HashMap<String, Arc<Notify>>>>,
     in_flight_downloads: Arc<StdMutex<HashSet<String>>>,
     in_flight_warms: Arc<StdMutex<HashSet<String>>>,
+    in_flight_cover_refreshes: Arc<StdMutex<HashSet<String>>>,
     in_flight_embeds: Arc<StdMutex<HashMap<String, Arc<Notify>>>>,
     warm_sem: Arc<Semaphore>,
+    cover_refresh_sem: Arc<Semaphore>,
     light_warm_sem: Arc<Semaphore>,
     cache_sem: Arc<Semaphore>,
     stream_proc_sem: Arc<Semaphore>,
@@ -288,8 +290,10 @@ impl StreamEngine {
             in_flight_resolutions: Arc::new(StdMutex::new(HashMap::new())),
             in_flight_downloads: Arc::new(StdMutex::new(HashSet::new())),
             in_flight_warms: Arc::new(StdMutex::new(HashSet::new())),
+            in_flight_cover_refreshes: Arc::new(StdMutex::new(HashSet::new())),
             in_flight_embeds: Arc::new(StdMutex::new(HashMap::new())),
             warm_sem: Arc::new(Semaphore::new(2)),
+            cover_refresh_sem: Arc::new(Semaphore::new(2)),
             light_warm_sem: Arc::new(Semaphore::new(1)),
             cache_sem: Arc::new(Semaphore::new(2)),
             stream_proc_sem: Arc::new(Semaphore::new(8)),
@@ -1747,10 +1751,48 @@ impl StreamEngine {
     // -------------------------------------------------------------------------
 
     pub async fn serve_cover(&self, raw_id: &str) -> Response {
-        self.serve_cover_inner(raw_id, true).await
+        self.serve_cover_inner(raw_id, true, false).await
     }
 
-    async fn serve_cover_inner(&self, raw_id: &str, allow_borrow: bool) -> Response {
+    /// Background re-check of a cached cover whose last fetch is older
+    /// than the refresh TTL: the caller has already been served the cached
+    /// copy, so this runs the normal cover pipeline in `refresh` mode and
+    /// only replaces the cache when the source yields art at least as
+    /// good. Deduplicated per cover and bounded like the warm tasks.
+    pub fn spawn_cover_refresh(&self, lookup_id: String) {
+        let Ok(permit) = self.cover_refresh_sem.clone().try_acquire_owned() else {
+            return;
+        };
+        {
+            let mut set = self
+                .in_flight_cover_refreshes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if !set.insert(lookup_id.clone()) {
+                return;
+            }
+        }
+        let this = self.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let _guard = InFlightSetGuard {
+                set: Arc::clone(&this.in_flight_cover_refreshes),
+                key: lookup_id.clone(),
+            };
+            let _ = tokio::time::timeout(
+                Duration::from_secs(60),
+                this.serve_cover_inner(&lookup_id, true, true),
+            )
+            .await;
+        });
+    }
+
+    async fn serve_cover_inner(
+        &self,
+        raw_id: &str,
+        allow_borrow: bool,
+        refresh: bool,
+    ) -> Response {
         let trimmed_raw = raw_id.trim();
         let id = trimmed_raw
             .trim_start_matches("al-")
@@ -1769,6 +1811,7 @@ impl StreamEngine {
         let cache_file = self.cover_dir.join(format!("{}.img", cache_key));
         let meta_file = self.cover_dir.join(format!("{}.mime", cache_key));
         let src_file = self.cover_dir.join(format!("{}.src", cache_key));
+        let time_file = self.cover_dir.join(format!("{}.time", cache_key));
 
         let mut stale_cached: Option<(Vec<u8>, String)> = None;
         if cache_file.exists() {
@@ -1778,11 +1821,26 @@ impl StreamEngine {
                         .await
                         .unwrap_or_else(|_| "image/jpeg".to_string());
                     if !is_low_res_cover(&bytes) {
-                        touch_file_mtime(&cache_file);
-                        let _ = self.store.touch_asset_cache_entry("cover", lookup_id);
-                        return image_response(bytes, &mime);
+                        if refresh {
+                            // Background re-check: keep the cached copy as
+                            // the fallback and run the pipeline below.
+                            stale_cached = Some((bytes, mime));
+                        } else {
+                            // Serve the cached copy as-is; if its last
+                            // fetch is past the refresh TTL, queue a
+                            // background re-check so upstream art that
+                            // changed or improved is picked up within a
+                            // day of the TTL passing, not never.
+                            if cover_fetch_expired(&time_file) {
+                                self.spawn_cover_refresh(lookup_id.to_string());
+                            }
+                            touch_file_mtime(&cache_file);
+                            let _ = self.store.touch_asset_cache_entry("cover", lookup_id);
+                            return image_response(bytes, &mime);
+                        }
+                    } else {
+                        stale_cached = Some((bytes, mime));
                     }
-                    stale_cached = Some((bytes, mime));
                 }
             }
         } else if let Some((bytes, mime, src)) = self.rehydrate_asset("cover", lookup_id).await {
@@ -1798,6 +1856,7 @@ impl StreamEngine {
             if !src.is_empty() {
                 let _ = tokio::fs::write(&src_file, &src).await;
             }
+            stamp_cover_fetch_time(&time_file);
             return image_response(bytes, &mime);
         }
 
@@ -1805,7 +1864,7 @@ impl StreamEngine {
         if lookup_id.starts_with("pl-") || lookup_id.starts_with("auto-") {
             if let Ok(tracks) = self.store.playlist_tracks(lookup_id) {
                 if let Some(first) = tracks.first() {
-                    return Box::pin(self.serve_cover_inner(&first.id, allow_borrow)).await;
+                    return Box::pin(self.serve_cover_inner(&first.id, allow_borrow, refresh)).await;
                 }
             }
         }
@@ -1867,6 +1926,7 @@ impl StreamEngine {
                     if let Some((bytes, mime)) = self.borrow_sibling_cover(&t).await {
                         let _ = tokio::fs::write(&cache_file, &bytes).await;
                         let _ = tokio::fs::write(&meta_file, &mime).await;
+                        stamp_cover_fetch_time(&time_file);
                         self.mirror_asset("cover", lookup_id, bytes.clone(), "img", &mime, "");
                         return image_response(bytes, &mime);
                     }
@@ -1880,6 +1940,7 @@ impl StreamEngine {
             if let Some((bytes, mime)) = extract_embedded_cover(&path) {
                 let _ = tokio::fs::write(&cache_file, &bytes).await;
                 let _ = tokio::fs::write(&meta_file, &mime).await;
+                stamp_cover_fetch_time(&time_file);
                 self.mirror_asset("cover", lookup_id, bytes.clone(), "img", &mime, "");
                 return image_response(bytes, &mime);
             }
@@ -1890,13 +1951,23 @@ impl StreamEngine {
         if let Some((stale_bytes, stale_mime)) = stale_cached {
             let prev_src = tokio::fs::read_to_string(&src_file).await.unwrap_or_default();
             if upgraded_url.starts_with("http://") || upgraded_url.starts_with("https://") {
-                if prev_src.trim() != upgraded_url {
+                // A background refresh re-fetches even when the URL is
+                // unchanged: the image behind it may have been replaced
+                // or upgraded in place. The synchronous low-res path keeps
+                // its cheaper rule — only a changed URL can improve it.
+                if prev_src.trim() != upgraded_url || refresh {
                     let fetched = self.fetch_image_bytes(&upgraded_url).await;
                     let _ = tokio::fs::write(&src_file, &upgraded_url).await;
                     if let Some((bytes, mime)) = fetched {
-                        if !is_low_res_cover(&bytes) || bytes.len() > stale_bytes.len() {
+                        // Never let a refresh downgrade a good cached
+                        // cover to a low-res one; a low-res stale copy
+                        // still accepts anything better than itself.
+                        if !is_low_res_cover(&bytes)
+                            || (is_low_res_cover(&stale_bytes) && bytes.len() > stale_bytes.len())
+                        {
                             let _ = tokio::fs::write(&cache_file, &bytes).await;
                             let _ = tokio::fs::write(&meta_file, &mime).await;
+                            stamp_cover_fetch_time(&time_file);
                             self.mirror_asset(
                                 "cover",
                                 lookup_id,
@@ -1909,6 +1980,12 @@ impl StreamEngine {
                         }
                     }
                 }
+            }
+            if refresh {
+                // The source was checked just now, whatever it yielded:
+                // stamp the check so a dead or unchanged source is not
+                // re-fetched on every view for another TTL.
+                stamp_cover_fetch_time(&time_file);
             }
             return image_response(stale_bytes, &stale_mime);
         }
@@ -1923,6 +2000,7 @@ impl StreamEngine {
                 let _ = tokio::fs::write(&cache_file, &bytes).await;
                 let _ = tokio::fs::write(&meta_file, &mime).await;
                 let _ = tokio::fs::write(&src_file, &upgraded_url).await;
+                stamp_cover_fetch_time(&time_file);
                 self.mirror_asset(
                     "cover",
                     lookup_id,
@@ -1953,6 +2031,7 @@ impl StreamEngine {
                 if let Some((bytes, mime)) = self.borrow_sibling_cover(&t).await {
                     let _ = tokio::fs::write(&cache_file, &bytes).await;
                     let _ = tokio::fs::write(&meta_file, &mime).await;
+                    stamp_cover_fetch_time(&time_file);
                     self.mirror_asset("cover", lookup_id, bytes.clone(), "img", &mime, "");
                     return image_response(bytes, &mime);
                 }
@@ -2093,7 +2172,7 @@ impl StreamEngine {
         raw_id: &str,
         allow_borrow: bool,
     ) -> Option<(Vec<u8>, String)> {
-        let resp = self.serve_cover_inner(raw_id, allow_borrow).await;
+        let resp = self.serve_cover_inner(raw_id, allow_borrow, false).await;
         if !resp.status().is_success() {
             return None;
         }
@@ -3165,10 +3244,39 @@ fn is_low_res_cover(bytes: &[u8]) -> bool {
         .unwrap_or(false)
 }
 
+/// How long a cached cover is trusted before a background re-check of
+/// its source: a week, matching the browser cache lifetime this replaces.
+/// The fetch/check time lives in a `<hash>.time` sidecar rather than the
+/// image's mtime, which is bumped on every serve for LRU pruning. Covers
+/// cached before the sidecar existed have no stamp and count as expired,
+/// so the whole existing cache re-checks itself once after this ships.
+const COVER_REFRESH_AFTER_SECS: i64 = 7 * 24 * 3600;
+
+fn cover_fetch_expired(time_file: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(time_file) else {
+        return true;
+    };
+    let Ok(fetched_at) = text.trim().parse::<i64>() else {
+        return true;
+    };
+    Utc::now().timestamp() - fetched_at >= COVER_REFRESH_AFTER_SECS
+}
+
+fn stamp_cover_fetch_time(time_file: &Path) {
+    let _ = std::fs::write(time_file, Utc::now().timestamp().to_string());
+}
+
 fn image_response(bytes: Vec<u8>, mime: &str) -> Response {
     let mut builder = Response::builder()
         .status(StatusCode::OK)
-        .header(header::CACHE_CONTROL, "public, max-age=604800");
+        // One day of hard caching, then stale-while-revalidate: a cover
+        // the server refreshed (weekly background re-check above) reaches
+        // browsers within about a day instead of being pinned for a week
+        // — or forever, when a client ignores expiry — by the old header.
+        .header(
+            header::CACHE_CONTROL,
+            "public, max-age=86400, stale-while-revalidate=604800",
+        );
     if let Ok(hv) = HeaderValue::from_str(mime) {
         builder = builder.header(header::CONTENT_TYPE, hv);
     } else {
@@ -3239,7 +3347,8 @@ fn dir_total_bytes(dir: &Path) -> i64 {
 /// Prunes a local auxiliary cache directory (`covers` or `embeds`) by file
 /// modification time when it exceeds `max_bytes`, trimming down to 80% of
 /// `max_bytes`. When `remove_cover_sidecars` is true, removing `<hash>.img`
-/// also removes its companion `<hash>.mime` and `<hash>.src` files.
+/// also removes its companion `<hash>.mime`, `<hash>.src` and
+/// `<hash>.time` files.
 fn prune_dir_by_mtime(dir: &Path, max_bytes: i64, remove_cover_sidecars: bool) -> usize {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
@@ -3262,7 +3371,9 @@ fn prune_dir_by_mtime(dir: &Path, max_bytes: i64, remove_cover_sidecars: bool) -
         if name.contains(".part") || name.contains(".r2part") || name.ends_with(".cover") {
             continue;
         }
-        if remove_cover_sidecars && (name.ends_with(".mime") || name.ends_with(".src")) {
+        if remove_cover_sidecars
+            && (name.ends_with(".mime") || name.ends_with(".src") || name.ends_with(".time"))
+        {
             continue;
         }
         let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
@@ -3282,7 +3393,7 @@ fn prune_dir_by_mtime(dir: &Path, max_bytes: i64, remove_cover_sidecars: bool) -
             total -= len;
             removed += 1;
             if remove_cover_sidecars {
-                for ext in ["mime", "src"] {
+                for ext in ["mime", "src", "time"] {
                     let sidecar = path.with_extension(ext);
                     if let Ok(m) = std::fs::metadata(&sidecar) {
                         if std::fs::remove_file(&sidecar).is_ok() {
@@ -3306,9 +3417,11 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let old_img = dir.join("aaa.img");
         let old_mime = dir.join("aaa.mime");
+        let old_time = dir.join("aaa.time");
         let new_img = dir.join("bbb.img");
         std::fs::write(&old_img, vec![1u8; 600]).unwrap();
         std::fs::write(&old_mime, b"image/jpeg").unwrap();
+        std::fs::write(&old_time, b"123").unwrap();
         std::fs::write(&new_img, vec![2u8; 600]).unwrap();
         // Force old_img to have an older mtime than new_img.
         let older = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
@@ -3323,7 +3436,34 @@ mod tests {
         assert_eq!(removed, 1);
         assert!(!old_img.exists());
         assert!(!old_mime.exists());
+        assert!(!old_time.exists());
         assert!(new_img.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cover_fetch_expires_after_the_refresh_ttl() {
+        let dir = std::env::temp_dir().join(format!("beatlab_cover_ttl_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let time_file = dir.join("abc.time");
+        let now = Utc::now().timestamp();
+
+        // No stamp (a cover cached before stamps existed) counts as expired.
+        assert!(cover_fetch_expired(&time_file));
+
+        std::fs::write(&time_file, now.to_string()).unwrap();
+        assert!(!cover_fetch_expired(&time_file));
+
+        std::fs::write(
+            &time_file,
+            (now - COVER_REFRESH_AFTER_SECS - 1).to_string(),
+        )
+        .unwrap();
+        assert!(cover_fetch_expired(&time_file));
+
+        std::fs::write(&time_file, "not-a-timestamp").unwrap();
+        assert!(cover_fetch_expired(&time_file));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
