@@ -10855,7 +10855,7 @@ html[data-theme="light"] .mood-tile-count { background: rgb(255 255 255 / 0.45);
 .mixfor-card { border-radius: 28px; }
 .explore-mix-art,
 .mixfor-art { border-radius: var(--leaf); }
-.mixfor-overlay { background: rgb(28 31 25 / 0.78); }
+.mixfor-overlay { background: rgb(28 28 28 / 0.78); }
 .llm-genre-card { border-radius: 28px 28px 28px 10px; border: 0; }
 
 /* ---------------- Track rows ---------------- */
@@ -11140,7 +11140,7 @@ html[data-theme="light"] .mood-tile-count { background: rgb(255 255 255 / 0.45);
 .panel-backdrop,
 html[data-theme="light"] .modal-backdrop,
 html[data-theme="light"] .ctx-backdrop,
-html[data-theme="light"] .panel-backdrop { background: rgb(36 40 30 / 0.62); }
+html[data-theme="light"] .panel-backdrop { background: rgb(36 36 36 / 0.62); }
 .modal-box {
   background: var(--elevated);
   /* Shadows are off globally, and --elevated sits very close to the app
@@ -11226,7 +11226,7 @@ html[data-theme="light"] .stats-persona-pill { background: var(--accent); color:
     width: 52px;
     height: 52px;
     border-radius: 50%;
-    background: rgb(28 31 25 / 0.5);
+    background: rgb(28 28 28 / 0.5);
   }
   .qp-wave span { background: var(--mustard); }
   .fs-player .q-item img,
@@ -11276,7 +11276,7 @@ html[data-theme="light"] .stats-persona-pill { background: var(--accent); color:
     transform: none !important;
   }
   .qp-pager .qp-info {
-    background: rgb(28 31 25 / 0.62);
+    background: rgb(28 28 28 / 0.62);
     padding: 6px 9px 8px;
   }
   .qp-pager .qp-tile.playing .qp-title { color: #fff; }
