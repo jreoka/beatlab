@@ -40,7 +40,7 @@ VOLUME ["/data"]
 EXPOSE 4533
 
 ENV BEATLAB_ADDR="0.0.0.0:4533"
-ENV BEATLAB_CACHE_GB="5"
+ENV BEATLAB_CACHE_GB="10"
 ENV URL="https://beatlab.dill.moe"
 ENV BEATLAB_ORIGIN="https://beatlab.dill.moe"
 ENV ADMIN_USERNAME="cross"
