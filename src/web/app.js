@@ -333,7 +333,7 @@
       meta.setAttribute('content', tint || '#111114');
       return;
     }
-    meta.setAttribute('content', state.theme === 'light' ? '#f6f0e4' : '#1c1f19');
+    meta.setAttribute('content', state.theme === 'light' ? '#f6f0e4' : '#1a1a1b');
   }
 
   function applyTheme(theme) {
